@@ -6,8 +6,8 @@
   "vendor_version": "615.71.09",
   "vendor_source_members_verified": 4231,
   "changed_source_members": {
-    "kernel-illumos/nvidia/nvidia_mem.c": "49c5a2052c8a3675995c0e98f93caabc2c3a59f767b895ca081343d454307f62",
-    "kernel-illumos/nvidia/nv-illumos.h": "96aeadd2417fee89399a795529fd85ccad6cbd1b3de9023e78b35ed51685dec8",
+    "kernel-illumos/nvidia/nvidia_mem.c": "1b634a1e9c2bc92419db179782c808ec3d89ad9e24acb48881ac5702bef4b28d",
+    "kernel-illumos/nvidia/nv-illumos.h": "507913850810ca5fd093ac784fe33cc925c90864fd8f41d215be1163e05b23a8",
     "kernel-illumos/nvidia/nvidia_dma.c": "b51f2b73231adbf5e6d39a2ff5f76e485095b29fd762d6e66a88cbd254c7be1a",
     "kernel-illumos/nvidia/nvidia_dma_unmap_impl.h": "28bb546bd0baf4cd70bb875a54b609c150d7bd88581a3b594d252780952cb993",
     "src/nvidia/inc/kernel/gpu/mem_mgr/mem_desc.h": "4e6994035d87283dd76cf8b7473e5ce8d50cb4c06177e2cf98be5e85331dc2ea",
@@ -36,10 +36,22 @@
   "Linux615_archive_sha256": "cdceed22bbeb61248d1a6deabc2596673e3a6501698ee71ac8d2fdc28f3b70fe",
   "pending": [
     "Outer shutdown/init-abort/last-close/detach retry propagation",
-    "Coordinated nativeUC/WC primary and KPM policy transaction and qualifying HAT provider",
-    "Final complete module/image build and actual RTX renderer/pixels/cleanup"
+    "Normal physical GSP-client sysmem resource retirement/abort paths",
+    "Actual HAT57 image exports and private dual-alias UC/WC runtime qualification",
+    "Final coherent module/image build and actual RTX renderer/pixels/cleanup"
   ],
   "runtime_accepted": false,
-  "source_ready_only": true,
-  "retained_sealed_input_whitespace_note": "kernel-illumos/nvidia/nvidia_dma_unmap_impl.h:39: new blank line at EOF."
+  "retained_sealed_input_whitespace_note": "kernel-illumos/nvidia/nvidia_dma_unmap_impl.h:39: new blank line at EOF.",
+  "CPU_cache_review": "4865f2be8c264d4a3c59f86e2d2aa3cedcb143f9",
+  "CPU_cache_patch_sha256": "814b83b8d04f0ed1bc055b82dd6dc89356f176ed7be56199594f08f2bf968c8f",
+  "required_HAT_API": [
+    "hat_kpm_cache_va",
+    "hat_kpm_prepare_cache",
+    "hat_kpm_set_cache",
+    "hat_kva_set_cache"
+  ],
+  "HAT_source_proposal_parent": "0358b969d66910fbe2519c262bdfd6ced13b8936",
+  "HAT_source_proposal_sha256": "cb3a98a4373b2c5630f9c6ce0b0593b96aef51182bc8fafad5e2211500c60ae2",
+  "build_ready": false,
+  "source_checkpoint_verified": true
 }

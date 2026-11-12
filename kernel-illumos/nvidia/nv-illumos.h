@@ -144,8 +144,10 @@ typedef struct nvidia_pte_s {
     NvU64       phys_addr;      /* CPU physical address */
     NvU64       dma_addr;       /* bus address from the DMA bind, if bound */
     caddr_t     virt_addr;      /* kernel virtual address */
-    NvBool kpm_wc;
-    NvBool kpm_changed;
+    uint_t primary_policy;
+    uint_t kpm_policy;
+    NvBool primary_known;
+    NvBool kpm_known;
 } nvidia_pte_t;
 
 /*
@@ -184,8 +186,13 @@ typedef struct nv_illumos_alloc_s {
         NvBool kpm_wc       : 1;
         NvBool kpm_quarantine : 1;
         NvBool release_pending : 1;
+        NvBool cache_prepared : 1;
+        NvBool cache_touched : 1;
+        NvBool cache_ready : 1;
+        NvBool kva_coalesced : 1;
     } flags;
     NvU32               cache_type;
+    NvU32               cache_pages;    /* owned payload PFNs prepared */
     NvU32               num_pages;      /* in OS pages */
     NvU64               size;           /* in bytes */
     nvidia_pte_t       *page_table;
@@ -210,6 +217,7 @@ typedef struct nv_dma_chunk {
     ddi_acc_handle_t    acc_handle;
     caddr_t             kva;
     size_t              len;
+    size_t              real_len;       /* actual returned DDI extent */
 } nv_dma_chunk_t;
 
 typedef struct nv_illumos_state_s nv_illumos_state_t;

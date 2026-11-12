@@ -49,15 +49,13 @@
 #include <sys/ddi_impldefs.h>
 #include <sys/pci_impl.h>
 #include <vm/hat.h>
+#include <vm/hat_i86.h>
 #include <vm/as.h>
 #include <vm/seg.h>
 #include <vm/seg_kmem.h>
 #include <vm/page.h>
 
-/* Private x86 HAT interfaces from the matching illumos kernel. */
-extern caddr_t hat_kpm_pfn2va(pfn_t);
-extern int hat_kpm_prepare_cache(pfn_t);
-extern int hat_kpm_set_cache(pfn_t, uint_t, uint_t);
+/* HAT57 declarations come from the genuine proposed hat_i86.h. */
 
 NvU32 nv_dma_remap_peer_mmio = NV_DMA_REMAP_PEER_MMIO_ENABLE;
 
@@ -215,7 +213,8 @@ nvos_create_alloc(dev_info_t *dip, NvU64 num_pages)
     nv_illumos_alloc_t *at;
 
     if (num_pages == 0 || num_pages > (NvU64)(UINT32_MAX) ||
-        num_pages > (SIZE_MAX / sizeof (nvidia_pte_t)))
+        num_pages > (SIZE_MAX / sizeof (nvidia_pte_t)) ||
+        num_pages > SIZE_MAX / MMU_PAGESIZE)
         return NULL;
 
     at = kmem_zalloc(sizeof (*at), KM_NOSLEEP);
@@ -270,6 +269,7 @@ static void
 nv_kpm_wc_flush_all(void)
 {
     ulong_t set[CPUSET_WORDS];
+    ASSERT(MUTEX_HELD(&cpu_lock));
     size_t i;
 
     for (i = 0; i < CPUSET_WORDS; i++)
@@ -279,280 +279,373 @@ nv_kpm_wc_flush_all(void)
     kpreempt_enable();
 }
 
-/* Prepare 4 KiB KPM leaves before changing driver-owned WC pages. */
-static NvBool
-nv_kpm_wc_preflight(nv_illumos_alloc_t *at)
+/* Canonical native policies, not truth-valued: HAT_STRICTORDER (UC) is zero. */
+static uint_t
+nv_cache_policy(NvU32 cache_type)
 {
-    NvU32 i;
+    if (cache_type == NV_MEMORY_CACHED)
+        return HAT_STORECACHING_OK;
+    if (cache_type == NV_MEMORY_WRITECOMBINED)
+        return HAT_MERGING_OK;
+    return HAT_STRICTORDER;
+}
 
-    for (i = 0; i < at->num_pages; i++)
+/* Geometry/protection only. hat_getattr() is NOT a cache-policy query. */
+static NvBool
+nv_cache_geometry(caddr_t va, pfn_t pfn)
+{
+    uint_t prot;
+    if (((uintptr_t)va & MMU_PAGEOFFSET) != 0 ||
+        hat_getpagesize(kas.a_hat, va) != MMU_PAGESIZE ||
+        hat_getpfnum(kas.a_hat, va) != pfn ||
+        hat_getattr(kas.a_hat, va, &prot) != 0 ||
+        (prot & (PROT_READ | PROT_WRITE | PROT_USER)) !=
+            (PROT_READ | PROT_WRITE))
+        return NV_FALSE;
+    return NV_TRUE;
+}
+
+/* No policy changes or target-page accesses here. DDI backing is still WB.
+ * KPM topology preparation may allocate/reap/sleep: NEVER hold cpu_lock here.
+ * No tracked/private primary-table demotion is attempted. */
+static NvBool
+nv_cache_prepare(nv_illumos_alloc_t *at)
+{
+    NvU32 i, page = 0;
+    ASSERT(!MUTEX_HELD(&cpu_lock));
+    if (at->flags.cache_prepared)
+        return NV_TRUE;
+    if (at->flags.cache_touched)
+        return NV_FALSE;
+    for (i = 0; i < at->num_chunks; i++)
+    {
+        nv_dma_chunk_t *c = &at->chunks[i];
+        size_t off;
+        if (c->acc_handle == NULL) {
+            if (c->kva != NULL) return NV_FALSE; /* incomplete ownership */
+            continue;
+        }
+        if (c->kva == NULL || ((uintptr_t)c->kva & MMU_PAGEOFFSET) != 0 ||
+            c->len == 0 || (c->len & MMU_PAGEOFFSET) != 0 ||
+            c->real_len < c->len || (c->real_len & MMU_PAGEOFFSET) != 0 ||
+            c->real_len > UINTPTR_MAX - (uintptr_t)c->kva)
+            return NV_FALSE;
+        for (off = 0; off < c->len; off += MMU_PAGESIZE)
+        {
+            nvidia_pte_t *p;
+            pfn_t pfn;
+            uintptr_t kpm;
+            if (page >= at->num_pages) return NV_FALSE;
+            p = &at->page_table[page];
+            pfn = hat_getpfnum(kas.a_hat, c->kva + off);
+            if (pfn == PFN_INVALID || pfn > mmu_btop(UINT64_MAX) ||
+                hat_kpm_cache_va(pfn, &kpm) != 0 ||
+                !nv_cache_geometry(c->kva + off, pfn))
+                return NV_FALSE;
+            if (at->flags.contig && page != 0 &&
+                pfn != mmu_btop(at->page_table[page - 1].phys_addr) + 1)
+                return NV_FALSE;
+            p->virt_addr = c->kva + off;
+            p->phys_addr = (NvU64)mmu_ptob(pfn);
+            /* Explicit initial WB expectation; no zero-value UC inference. */
+            p->primary_policy = HAT_STORECACHING_OK;
+            p->kpm_policy = HAT_STORECACHING_OK;
+            p->primary_known = NV_TRUE;
+            p->kpm_known = NV_TRUE;
+            page++;
+        }
+    }
+    at->cache_pages = page;
+    for (i = 0; i < page; i++)
     {
         pfn_t pfn = mmu_btop(at->page_table[i].phys_addr);
-        caddr_t va = hat_kpm_pfn2va(pfn);
-        int error = hat_kpm_prepare_cache(pfn);
-        ssize_t pagesize = hat_getpagesize(kas.a_hat, va);
-
-        if (error != 0 || pagesize != MMU_PAGESIZE)
-        {
-            if (pagesize > MMU_PAGESIZE)
-                atomic_inc_64(&nv_kpm_wc_skip_large);
-            else
-                atomic_inc_64(&nv_kpm_wc_skip_missing);
+        if (hat_kpm_prepare_cache(pfn) != 0)
             return NV_FALSE;
-        }
-        if (hat_getpfnum(kas.a_hat, va) != pfn)
-        {
-            atomic_inc_64(&nv_kpm_wc_skip_pfn);
-            return NV_FALSE;
-        }
     }
+    at->flags.cache_prepared = NV_TRUE;
     return NV_TRUE;
 }
 
+/* A same-policy setter is a genuine checked PTE/PFN/cache/protection probe.
+ * Unknown policies are recovered ONLY through successful no-op native probes.
+ * No mutation is issued with a guessed expected policy. */
 static NvBool
-nv_kpm_wc_set(nv_illumos_alloc_t *at, NvBool wc)
+nv_cache_observe(nvidia_pte_t *p, NvBool primary, NvBool recover)
+{
+    const uint_t policies[] = { HAT_STORECACHING_OK, HAT_STRICTORDER,
+        HAT_MERGING_OK };
+    uint_t *policy = primary ? &p->primary_policy : &p->kpm_policy;
+    NvBool *known = primary ? &p->primary_known : &p->kpm_known;
+    pfn_t pfn = mmu_btop(p->phys_addr);
+    uintptr_t kpm;
+    NvU32 i;
+    if (hat_kpm_cache_va(pfn, &kpm) != 0 ||
+        !nv_cache_geometry(primary ? p->virt_addr : (caddr_t)kpm, pfn))
+    {
+        *known = NV_FALSE;
+        return NV_FALSE;
+    }
+    if (*known)
+    {
+        int error = primary ? hat_kva_set_cache((uintptr_t)p->virt_addr,
+            pfn, *policy, *policy) : hat_kpm_set_cache(pfn, *policy, *policy);
+        if (error == 0) return NV_TRUE;
+        *known = NV_FALSE;
+    }
+    if (!recover) return NV_FALSE;
+    for (i = 0; i < sizeof(policies) / sizeof(policies[0]); i++)
+    {
+        uint_t value = policies[i];
+        int error = primary ? hat_kva_set_cache((uintptr_t)p->virt_addr,
+            pfn, value, value) : hat_kpm_set_cache(pfn, value, value);
+        if (error == 0) {
+            *policy = value;
+            *known = NV_TRUE;
+            return NV_TRUE;
+        }
+    }
+    return NV_FALSE;
+}
+
+/* Caller owns unpublished backing or has drained real refs under existing RM
+ * final-release gates. cpu_lock excludes CPU topology changes, NOT GPU work.
+ * Only nonallocating HAT57 setters/no-op probes and real all-CPU maintenance
+ * execute while holding it. Never dereference payload in a mixed-alias state.
+ * Restore retries retain successful WB progress and reconcile unknown entries. */
+static NvBool
+nv_cache_change(nv_illumos_alloc_t *at, uint_t desired, NvBool recover)
 {
     NvU32 i;
-    NvBool rollback_failed = NV_FALSE;
-    for (i = 0; i < at->num_pages; i++)
-        at->page_table[i].kpm_changed = NV_FALSE;
-    for (i = 0; i < at->num_pages; i++)
+    NvBool ok = NV_FALSE;
+    at->flags.cache_ready = NV_FALSE;
+    if (!nv_cache_prepare(at)) goto failed;
+    mutex_enter(&cpu_lock);
+    nv_kpm_wc_flush_all();
+    for (i = 0; i < at->cache_pages; i++)
     {
         nvidia_pte_t *p = &at->page_table[i];
-        uint_t before, after;
-        before = p->kpm_wc ? HAT_MERGING_OK : HAT_STORECACHING_OK;
-        after = wc ? HAT_MERGING_OK : HAT_STORECACHING_OK;
-        if (hat_kpm_set_cache(mmu_btop(p->phys_addr), before, after) != 0)
-        {
-            while (i != 0)
-            {
-                nvidia_pte_t *r = &at->page_table[--i];
-                if (!r->kpm_changed)
-                    continue;
-                if (hat_kpm_set_cache(mmu_btop(r->phys_addr), after,
-                    wc ? HAT_STORECACHING_OK : HAT_MERGING_OK) != 0)
-                    rollback_failed = NV_TRUE;
-                else
-                    r->kpm_wc = !wc;
-                r->kpm_changed = NV_FALSE;
-            }
-            if (rollback_failed)
-                at->flags.kpm_quarantine = NV_TRUE;
-            nv_kpm_wc_flush_all();
-            return NV_FALSE;
-        }
-        p->kpm_changed = p->kpm_wc != wc;
-        p->kpm_wc = wc;
+        if (!nv_cache_observe(p, NV_TRUE, recover) ||
+            !nv_cache_observe(p, NV_FALSE, recover)) goto done;
     }
-    for (i = 0; i < at->num_pages; i++)
-        at->page_table[i].kpm_changed = NV_FALSE;
-    at->flags.kpm_wc = wc;
-    at->flags.kpm_quarantine = NV_FALSE;
+    for (i = 0; i < at->cache_pages; i++)
+    {
+        nvidia_pte_t *p = &at->page_table[i];
+        pfn_t pfn = mmu_btop(p->phys_addr);
+        if (hat_kva_set_cache((uintptr_t)p->virt_addr, pfn,
+            p->primary_policy, desired) != 0) {
+            p->primary_known = NV_FALSE;
+            goto done;
+        }
+        if (p->primary_policy != desired) at->flags.cache_touched = NV_TRUE;
+        p->primary_policy = desired;
+        if (hat_kpm_set_cache(pfn, p->kpm_policy, desired) != 0) {
+            p->kpm_known = NV_FALSE;
+            goto done;
+        }
+        if (p->kpm_policy != desired) at->flags.cache_touched = NV_TRUE;
+        p->kpm_policy = desired;
+    }
+    for (i = 0; i < at->cache_pages; i++)
+    {
+        nvidia_pte_t *p = &at->page_table[i];
+        if (!nv_cache_observe(p, NV_TRUE, NV_FALSE) ||
+            !nv_cache_observe(p, NV_FALSE, NV_FALSE) ||
+            p->primary_policy != desired || p->kpm_policy != desired)
+            goto done;
+    }
+    ok = NV_TRUE;
+done:
+    /* Flush even on a partial transition; no target access has occurred. */
     nv_kpm_wc_flush_all();
-    return NV_TRUE;
+    mutex_exit(&cpu_lock);
+failed:
+    at->flags.kpm_quarantine = !ok;
+    at->flags.kpm_wc = ok && desired == HAT_MERGING_OK; /* legacy summary only */
+    at->flags.cache_ready = ok;
+    return ok;
 }
 
+/* Private coalesced alias: reserve/map outside cpu_lock; explicitly create
+ * individual NOSYNC 4K leaves. Generic gfxp_load_kernel_space lacks NOSYNC
+ * for RAM and cannot satisfy the deliberately strict HAT57 private-PTE API. */
+static caddr_t
+nv_cache_kmap(nv_illumos_alloc_t *at)
+{
+    caddr_t va;
+    NvU32 i;
+    uint_t policy = nv_cache_policy(at->cache_type);
+    uint_t attr = PROT_READ | PROT_WRITE | HAT_NOSYNC | policy;
+    ASSERT(!MUTEX_HELD(&cpu_lock));
+    if (policy != HAT_STORECACHING_OK) attr |= HAT_PLAT_NOCACHE;
+    va = gfxp_alloc_kernel_space(at->size);
+    if (va == NULL) return NULL;
+    for (i = 0; i < at->num_pages; i++)
+        hat_devload(kas.a_hat, va + mmu_ptob(i), MMU_PAGESIZE,
+            mmu_btop(at->page_table[i].phys_addr), attr, HAT_LOAD_LOCK);
+    return va;
+}
 
+/* Keep the VA reservation until actual unmapping is verified, so another
+ * allocator cannot reuse it between unload and the PFN absence check. */
+static NvBool
+nv_cache_kunmap(nv_illumos_alloc_t *at)
+{
+    NvU32 i;
+    ASSERT(!MUTEX_HELD(&cpu_lock));
+    if (!at->flags.kva_coalesced || at->kva == NULL) return NV_TRUE;
+    gfxp_unload_kernel_space(at->kva, at->size);
+    for (i = 0; i < at->num_pages; i++)
+        if (hat_getpfnum(kas.a_hat, at->kva + mmu_ptob(i)) != PFN_INVALID)
+            return NV_FALSE;
+    gfxp_free_kernel_space(at->kva, at->size);
+    at->kva = NULL;
+    at->flags.kva_coalesced = NV_FALSE;
+    return NV_TRUE;
+}
 
 static NvBool
 nv_free_dma_chunks(nv_illumos_alloc_t *at)
 {
     NvU32 i;
-
-    if (at->flags.kpm_wc || at->flags.kpm_quarantine)
-    {
-        nv_kpm_wc_flush_all();
-        if (!nv_kpm_wc_set(at, NV_FALSE))
-        {
-            at->flags.kpm_quarantine = NV_TRUE;
-            nv_printf(NV_DBG_ERRORS,
-                "NVRM: quarantining DMA allocation %p after KPM restore failure\n",
-                (void *)at);
-            return NV_FALSE;
-        }
-        at->flags.kpm_wc = NV_FALSE;
-        atomic_inc_64(&nv_kpm_wc_restore_allocs);
+    uint64_t refs = atomic_add_64_nv(&at->refcnt, 0);
+    /* Real CPU/DMA mapping references must drain. No invented GPU-idle flag. */
+    if (!at->flags.release_pending || (refs != 1 && refs != UINT64_MAX))
+        return NV_FALSE;
+    /* Third alias MUST disappear before either underlying policy changes. */
+    if (!nv_cache_kunmap(at)) {
+        at->flags.kpm_quarantine = NV_TRUE;
+        return NV_FALSE;
     }
-
-    if (at->kva != NULL && at->num_chunks > 1)
-        nv_kunmap_phys(at->kva, at->num_pages);
+    if (!nv_cache_change(at, HAT_STORECACHING_OK, NV_TRUE)) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: retaining allocation %p after primary/KPM WB restore failure\n",
+            (void *)at);
+        return NV_FALSE;
+    }
+    atomic_inc_64(&nv_kpm_wc_restore_allocs);
     at->kva = NULL;
-
     for (i = 0; i < at->num_chunks; i++)
     {
         nv_dma_chunk_t *c = &at->chunks[i];
-
-        if (c->acc_handle != NULL)
-            ddi_dma_mem_free(&c->acc_handle);
-        if (c->dma_handle != NULL)
-            ddi_dma_free_handle(&c->dma_handle);
+        if (c->acc_handle != NULL) ddi_dma_mem_free(&c->acc_handle);
+        if (c->dma_handle != NULL) ddi_dma_free_handle(&c->dma_handle);
     }
-
     if (at->chunks != NULL)
-        kmem_free(at->chunks, at->num_chunks * sizeof (nv_dma_chunk_t));
+        kmem_free(at->chunks, at->num_chunks * sizeof(nv_dma_chunk_t));
     at->chunks = NULL;
     at->num_chunks = 0;
     return NV_TRUE;
 }
 
-/*
- * Allocate backing memory in chunks of chunk_size bytes, each physically
- * contiguous and naturally aligned (like Linux page orders), except that a
- * 4K-granular non-contiguous allocation is done in one piece since each page
- * is independently placed anyway.
- */
+/* Allocate deliberately WB. Only complete owned page payloads transition;
+ * native contig_alloc uses external ctgas metadata. The cached scatter route
+ * keeps kalloca's four-word header on the preceding WB page. DDI CACHED free never invokes the unchecked void
+ * cache-override restoration path. Requested at->cache_type is NEVER changed. */
 static NV_STATUS
 nv_alloc_dma_chunks(nv_state_t *nv, nv_illumos_alloc_t *at, NvU64 chunk_size)
 {
     int (*waitfp)(caddr_t) = nv_may_sleep() ? DDI_DMA_SLEEP : DDI_DMA_DONTWAIT;
-    uint_t flags = DDI_DMA_CONSISTENT | nv_cache_to_iomem(at->cache_type);
-    NvU64 total = at->size;
+    uint_t flags = DDI_DMA_CONSISTENT | IOMEM_DATA_CACHED;
+    uint_t desired = nv_cache_policy(at->cache_type);
+    NvU64 total = at->size, remaining = total;
     NvU64 limit = nv_dma_limit(nv);
-    NvU64 page = 0;
     NvU32 nchunks, i;
     NvBool single;
-
-    if (at->dip == NULL)
-        return NV_ERR_INVALID_STATE;
-
-    single = at->flags.contig || chunk_size <= MMU_PAGESIZE;
-    nchunks = single ? 1 : (NvU32)howmany(total, chunk_size);
-
-    at->chunks = kmem_zalloc(nchunks * sizeof (nv_dma_chunk_t), KM_NOSLEEP);
-    if (at->chunks == NULL)
-        return NV_ERR_NO_MEMORY;
+    if (at->dip == NULL || total == 0 || total > SIZE_MAX ||
+        (total & MMU_PAGEOFFSET) != 0 ||
+        total != (NvU64)at->num_pages * MMU_PAGESIZE ||
+        chunk_size < MMU_PAGESIZE)
+        return NV_ERR_INVALID_ARGUMENT;
+    if (desired == HAT_MERGING_OK &&
+        !is_x86_feature(x86_featureset, X86FSET_PAT))
+        return NV_ERR_NOT_SUPPORTED;
+    /* Non-WB 4K Linux orders remain one DDI chunk/page. sgllen1 plus PAGE
+     * alignment routes exact native contig_alloc, whose hat_memload loop
+     * creates individual 4K primary PTEs. Actual geometry is still checked. */
+    single = at->flags.contig ||
+        (desired == HAT_STORECACHING_OK && chunk_size <= MMU_PAGESIZE);
+    if (!single && ((chunk_size & (chunk_size - 1)) != 0))
+        return NV_ERR_INVALID_ARGUMENT;
+    if (single) nchunks = 1;
+    else {
+        NvU64 count = total / chunk_size + (total % chunk_size != 0);
+        if (count == 0 || count > UINT32_MAX ||
+            count > SIZE_MAX / sizeof(nv_dma_chunk_t))
+            return NV_ERR_INVALID_ARGUMENT;
+        nchunks = (NvU32)count;
+    }
+    at->chunks = kmem_zalloc(nchunks * sizeof(nv_dma_chunk_t), KM_NOSLEEP);
+    if (at->chunks == NULL) return NV_ERR_NO_MEMORY;
     at->num_chunks = nchunks;
-
     for (i = 0; i < nchunks; i++)
     {
         nv_dma_chunk_t *c = &at->chunks[i];
         ddi_dma_attr_t attr;
-        NvU64 len, align;
-        int sgllen;
-        size_t real_len;
-        NvU64 off;
-
-        if (single)
-        {
-            len = total;
-            if (at->flags.contig)
-            {
-                align = MIN(nv_highest_pow2_le(len), (NvU64)MMU_PAGESIZE << 9);
-                align = MAX(align, (NvU64)MMU_PAGESIZE);
-                sgllen = 1;
-            }
-            else
-            {
-                align = MMU_PAGESIZE;
-                sgllen = (int)MIN(at->num_pages, (NvU64)INT32_MAX);
-            }
+        NvU64 len = single ? total : MIN(chunk_size, remaining);
+        NvU64 align = single ? (NvU64)MMU_PAGESIZE : chunk_size;
+        int sgllen = 1;
+        int rc;
+        size_t real_len = 0;
+        if (single && at->flags.contig) {
+            align = MIN(nv_highest_pow2_le(len), (NvU64)MMU_PAGESIZE << 9);
+            align = MAX(align, (NvU64)MMU_PAGESIZE);
+        } else if (single) {
+            sgllen = (int)MIN(at->num_pages, (NvU64)INT32_MAX);
         }
-        else
-        {
-            len = MIN(chunk_size, total - mmu_ptob(page));
-            align = chunk_size;
-            sgllen = 1;
-        }
-
-        nv_dma_attr_init(&attr, limit, align, sgllen);
-
-        if (ddi_dma_alloc_handle(at->dip, &attr, waitfp, NULL,
-                &c->dma_handle) != DDI_SUCCESS)
+        /* Include native allocator's size+align and roundup arithmetic. */
+        if (len == 0 || (len & MMU_PAGEOFFSET) != 0 ||
+            align > SIZE_MAX - MMU_PAGESIZE ||
+            len > SIZE_MAX - align - MMU_PAGESIZE)
             goto fail;
-
-        if (ddi_dma_mem_alloc(c->dma_handle, (size_t)len, &nv_sysmem_acc_attr,
-                flags, waitfp, NULL, &c->kva, &real_len,
-                &c->acc_handle) != DDI_SUCCESS)
-            goto fail;
-
         c->len = (size_t)len;
-
-        if (at->flags.zeroed &&
-            at->cache_type != NV_MEMORY_WRITECOMBINED)
-            bzero(c->kva, c->len);
-
-        for (off = 0; off < len; off += MMU_PAGESIZE, page++)
-        {
-            at->page_table[page].virt_addr = c->kva + off;
-            at->page_table[page].phys_addr = nv_kva_to_phys(c->kva + off);
+        nv_dma_attr_init(&attr, limit, align, sgllen);
+        if (ddi_dma_alloc_handle(at->dip, &attr, waitfp, NULL,
+            &c->dma_handle) != DDI_SUCCESS) goto fail;
+        rc = ddi_dma_mem_alloc(c->dma_handle, (size_t)len,
+            &nv_sysmem_acc_attr, flags, waitfp, NULL,
+            &c->kva, &real_len, &c->acc_handle);
+        c->real_len = real_len;
+        if (rc != DDI_SUCCESS) goto fail; /* partial ownership retained */
+        if (c->acc_handle == NULL || c->kva == NULL || real_len < len ||
+            (real_len & MMU_PAGEOFFSET) != 0 ||
+            ((uintptr_t)c->kva & MMU_PAGEOFFSET) != 0 ||
+            real_len > UINTPTR_MAX - (uintptr_t)c->kva)
+            goto fail;
+        remaining -= len;
+    }
+    if (remaining != 0 || !nv_cache_change(at, desired, NV_FALSE)) goto fail;
+    if (at->cache_pages != at->num_pages) goto fail;
+    /* No target zero/read/write or publication until every alias matches. */
+    if (at->flags.zeroed)
+        for (i = 0; i < nchunks; i++)
+            bzero(at->chunks[i].kva, at->chunks[i].len);
+    if (desired == HAT_MERGING_OK) os_flush_cpu_write_combine_buffer();
+    if (nchunks == 1) at->kva = at->chunks[0].kva;
+    else {
+        NvU32 p;
+        at->kva = nv_cache_kmap(at);
+        if (at->kva == NULL) goto fail;
+        at->flags.kva_coalesced = NV_TRUE;
+        /* Read no payload through this new alias before its native PTE proof. */
+        mutex_enter(&cpu_lock);
+        for (p = 0; p < at->num_pages; p++) {
+            pfn_t pfn = mmu_btop(at->page_table[p].phys_addr);
+            if (!nv_cache_geometry(at->kva + mmu_ptob(p), pfn) ||
+                hat_kva_set_cache((uintptr_t)(at->kva + mmu_ptob(p)),
+                    pfn, desired, desired) != 0) break;
         }
+        mutex_exit(&cpu_lock);
+        if (p != at->num_pages) goto fail;
     }
-
-    if (at->cache_type == NV_MEMORY_WRITECOMBINED)
-    {
-        NvBool remap = nv_kpm_wc_preflight(at);
-
-        if (remap)
-        {
-            nv_kpm_wc_flush_all();
-            remap = nv_kpm_wc_set(at, NV_TRUE);
-            if (remap)
-            {
-                at->flags.kpm_wc = NV_TRUE;
-                atomic_inc_64(&nv_kpm_wc_remap_allocs);
-                atomic_add_64(&nv_kpm_wc_remap_pages, at->num_pages);
-            }
-        }
-        /* WC success requires a matching KPM alias. Preparation failure or
-         * a rolled-back transition is not an alternative cache policy.
-         * Existing rollback/quarantine cleanup owns all failure cases. */
-        if (!remap)
-            goto fail;
-
-        if (at->flags.zeroed)
-        {
-            for (i = 0; i < nchunks; i++)
-                bzero(at->chunks[i].kva, at->chunks[i].len);
-        }
-        if (at->flags.kpm_quarantine)
-            goto fail;
-        if (remap)
-            os_flush_cpu_write_combine_buffer();
+    if (desired != HAT_STORECACHING_OK) {
+        atomic_inc_64(&nv_kpm_wc_remap_allocs);
+        atomic_add_64(&nv_kpm_wc_remap_pages, at->num_pages);
     }
-
-    if (nchunks == 1)
-    {
-        at->kva = at->chunks[0].kva;
-    }
-    else
-    {
-        NvU64 *phys;
-        NvU64 p;
-
-        phys = kmem_alloc(at->num_pages * sizeof (NvU64), KM_NOSLEEP);
-        if (phys == NULL)
-            goto fail;
-        for (p = 0; p < at->num_pages; p++)
-            phys[p] = at->page_table[p].phys_addr;
-        at->kva = nv_kmap_phys(phys, at->num_pages, NV_FALSE, at->cache_type);
-        kmem_free(phys, at->num_pages * sizeof (NvU64));
-        if (at->kva == NULL)
-            goto fail;
-    }
-
     return NV_OK;
-
 fail:
-    if (!nv_free_dma_chunks(at))
-        return NV_ERR_INVALID_STATE;
+    at->flags.release_pending = NV_TRUE; /* unpublished abort owner only */
+    if (!nv_free_dma_chunks(at)) return NV_ERR_OPERATING_SYSTEM;
     return NV_ERR_NO_MEMORY;
-}
-
-static void
-nv_alloc_destroy(nv_illumos_alloc_t *at)
-{
-    if (at->umem_cookie != NULL)
-        gfxp_umem_cookie_destroy(at->umem_cookie);
-
-    if (at->num_chunks != 0)
-    {
-        if (!nv_free_dma_chunks(at))
-            return;
-    }
-    else if (at->kva != NULL)
-        nv_kunmap_phys(at->kva, at->num_pages);
-
-    nvos_free_alloc(at);
 }
 
 static NV_STATUS
@@ -592,6 +685,17 @@ nv_alloc_rele_checked(nv_illumos_alloc_t **owner)
     }
     *owner = NULL;
     return NV_OK;
+}
+
+/* Legacy last-ref failures are held by the existing real device pending list.
+ * This repairs cache-owner retention only; it adds no GPU completion proof. */
+static NV_STATUS nv_alloc_abort_cleanup(void *);
+static void
+nv_alloc_destroy(nv_illumos_alloc_t *at)
+{
+    atomic_swap_64(&at->refcnt, 1);
+    if (nv_alloc_rele_checked(&at) != NV_OK && !at->pending.queued)
+        nv_pending_add(&at->pending, at->dip, nv_alloc_abort_cleanup, at);
 }
 
 static NV_STATUS nv_alloc_abort_cleanup(void *data)
@@ -660,7 +764,7 @@ NV_STATUS NV_API_CALL nv_alloc_pages(
     status = nv_alloc_dma_chunks(nv, at, contiguous ? at->size : page_size);
     if (status != NV_OK)
     {
-        if (at->flags.kpm_quarantine || at->flags.kpm_wc)
+        if (at->num_chunks != 0)
             nv_pending_add(&at->pending, at->dip, nv_alloc_abort_cleanup, at);
         else
             nvos_free_alloc(at);
@@ -743,7 +847,8 @@ NV_STATUS NV_API_CALL nv_alias_pages(
 caddr_t
 nv_alloc_kva(nv_illumos_alloc_t *at)
 {
-    if (at->flags.release_pending) return NULL;
+    if (at->flags.release_pending ||
+        (at->num_chunks != 0 && !at->flags.cache_ready)) return NULL;
     if (at->kva == NULL)
     {
         NvU64 *phys;
@@ -816,7 +921,8 @@ NV_STATUS NV_API_CALL nv_alloc_user_mapping(
 {
     nv_illumos_alloc_t *at = pAllocPrivate;
 
-    if (at->flags.release_pending) return NV_ERR_INVALID_STATE;
+    if (at->flags.release_pending ||
+        (at->num_chunks != 0 && !at->flags.cache_ready)) return NV_ERR_INVALID_STATE;
     if (at->flags.contig)
         *pUserAddress = at->page_table[0].phys_addr + mmu_ptob(pageIndex) + pageOffset;
     else
