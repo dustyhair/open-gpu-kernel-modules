@@ -22,6 +22,9 @@
  */
 
 #include "rmapi/rmapi.h"
+#if defined(NV_SUNOS)
+#include "mem_mgr/mem.h"
+#endif
 #include "rmapi/rmapi_specific.h"
 #include "rmapi/client.h"
 #include "entry_points.h"
@@ -1135,6 +1138,11 @@ rmapiFreeResourcePrologue
     if (tmpStatus == NV_OK)
         gpuSetThreadBcState(pGpu, bBcResource);
 
+#if defined(NV_SUNOS)
+    tmpStatus = memPrepareSysmemFreeChecked(pResourceRef, NV_FALSE);
+    if (tmpStatus != NV_OK) return tmpStatus;
+#endif
+
     //
     // Need to cancel pending timer callbacks before event structs are freed.
     // RS-TODO: provide notifications to objects referencing events or add
@@ -1147,6 +1155,9 @@ rmapiFreeResourcePrologue
     }
 
     CliDelObjectEvents(pResourceRef);
+#if defined(NV_SUNOS)
+    return memPrepareSysmemFreeChecked(pResourceRef, NV_TRUE);
+#endif
 
     return NV_OK;
 }

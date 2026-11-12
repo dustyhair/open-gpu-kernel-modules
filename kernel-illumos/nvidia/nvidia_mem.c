@@ -312,52 +312,54 @@ nv_kpm_wc_preflight(nv_illumos_alloc_t *at)
 static NvBool
 nv_kpm_wc_set(nv_illumos_alloc_t *at, NvBool wc)
 {
-    uint_t before = wc ? HAT_STORECACHING_OK : HAT_MERGING_OK;
-    uint_t after = wc ? HAT_MERGING_OK : HAT_STORECACHING_OK;
     NvU32 i;
-
+    NvBool rollback_failed = NV_FALSE;
+    for (i = 0; i < at->num_pages; i++)
+        at->page_table[i].kpm_changed = NV_FALSE;
     for (i = 0; i < at->num_pages; i++)
     {
-        pfn_t pfn = mmu_btop(at->page_table[i].phys_addr);
-        int error = hat_kpm_set_cache(pfn, before, after);
-
-        if (error != 0)
+        nvidia_pte_t *p = &at->page_table[i];
+        uint_t before, after;
+        before = p->kpm_wc ? HAT_MERGING_OK : HAT_STORECACHING_OK;
+        after = wc ? HAT_MERGING_OK : HAT_STORECACHING_OK;
+        if (hat_kpm_set_cache(mmu_btop(p->phys_addr), before, after) != 0)
         {
-            nv_printf(NV_DBG_ERRORS,
-                "NVRM: KPM cache transition failed for PFN %lx: %d\n",
-                (ulong_t)pfn, error);
             while (i != 0)
             {
-                int rollback_error;
-
-                i--;
-                pfn = mmu_btop(at->page_table[i].phys_addr);
-                rollback_error = hat_kpm_set_cache(pfn, after, before);
-                if (rollback_error != 0)
-                {
-                    at->flags.kpm_quarantine = NV_TRUE;
-                    nv_printf(NV_DBG_ERRORS,
-                        "NVRM: KPM rollback failed for allocation %p PFN %lx: %d\n",
-                        (void *)at, (ulong_t)pfn, rollback_error);
-                }
+                nvidia_pte_t *r = &at->page_table[--i];
+                if (!r->kpm_changed)
+                    continue;
+                if (hat_kpm_set_cache(mmu_btop(r->phys_addr), after,
+                    wc ? HAT_STORECACHING_OK : HAT_MERGING_OK) != 0)
+                    rollback_failed = NV_TRUE;
+                else
+                    r->kpm_wc = !wc;
+                r->kpm_changed = NV_FALSE;
             }
+            if (rollback_failed)
+                at->flags.kpm_quarantine = NV_TRUE;
             nv_kpm_wc_flush_all();
             return NV_FALSE;
         }
+        p->kpm_changed = p->kpm_wc != wc;
+        p->kpm_wc = wc;
     }
+    for (i = 0; i < at->num_pages; i++)
+        at->page_table[i].kpm_changed = NV_FALSE;
+    at->flags.kpm_wc = wc;
+    at->flags.kpm_quarantine = NV_FALSE;
     nv_kpm_wc_flush_all();
     return NV_TRUE;
 }
+
+
 
 static NvBool
 nv_free_dma_chunks(nv_illumos_alloc_t *at)
 {
     NvU32 i;
 
-    if (at->flags.kpm_quarantine)
-        return NV_FALSE;
-
-    if (at->flags.kpm_wc)
+    if (at->flags.kpm_wc || at->flags.kpm_quarantine)
     {
         nv_kpm_wc_flush_all();
         if (!nv_kpm_wc_set(at, NV_FALSE))
@@ -491,6 +493,12 @@ nv_alloc_dma_chunks(nv_state_t *nv, nv_illumos_alloc_t *at, NvU64 chunk_size)
                 atomic_add_64(&nv_kpm_wc_remap_pages, at->num_pages);
             }
         }
+        /* WC success requires a matching KPM alias. Preparation failure or
+         * a rolled-back transition is not an alternative cache policy.
+         * Existing rollback/quarantine cleanup owns all failure cases. */
+        if (!remap)
+            goto fail;
+
         if (at->flags.zeroed)
         {
             for (i = 0; i < nchunks; i++)
@@ -547,6 +555,50 @@ nv_alloc_destroy(nv_illumos_alloc_t *at)
     nvos_free_alloc(at);
 }
 
+static NV_STATUS
+nv_alloc_destroy_checked(nv_illumos_alloc_t *at)
+{
+    if (at->num_chunks != 0)
+    {
+        if (!nv_free_dma_chunks(at))
+            return NV_ERR_OPERATING_SYSTEM;
+    }
+    else if (at->kva != NULL)
+        nv_kunmap_phys(at->kva, at->num_pages);
+    if (at->umem_cookie != NULL)
+        gfxp_umem_cookie_destroy(at->umem_cookie);
+    nvos_free_alloc(at);
+    return NV_OK;
+}
+
+NV_STATUS
+nv_alloc_rele_checked(nv_illumos_alloc_t **owner)
+{
+    nv_illumos_alloc_t *at;
+    NV_STATUS status;
+    if (owner == NULL || *owner == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    at = *owner;
+    /* The selected owner has exclusive final release. Shared refs are not
+     * consumed here, so the RM owner remains valid while CPU maps drain. */
+    if (atomic_cas_64(&at->refcnt, 1, UINT64_MAX) != 1)
+        return NV_ERR_NOT_SUPPORTED;
+    at->flags.release_pending = NV_TRUE;
+    status = nv_alloc_destroy_checked(at);
+    if (status != NV_OK)
+    {
+        atomic_swap_64(&at->refcnt, 1);
+        return status;
+    }
+    *owner = NULL;
+    return NV_OK;
+}
+
+static NV_STATUS nv_alloc_abort_cleanup(void *data)
+{
+    nv_illumos_alloc_t *at = data;
+    return nv_alloc_rele_checked(&at);
+}
 void
 nv_alloc_hold(nv_illumos_alloc_t *at)
 {
@@ -590,6 +642,8 @@ NV_STATUS NV_API_CALL nv_alloc_pages(
     if (!contiguous && (page_size == 0 || (page_size & (page_size - 1)) != 0))
         return NV_ERR_INVALID_ARGUMENT;
 
+    if (nv_pending_retry(nv_dma_dip(nv)) != NV_OK)
+        return NV_ERR_OPERATING_SYSTEM;
     at = nvos_create_alloc(nv_dma_dip(nv), page_count);
     if (at == NULL)
         return NV_ERR_NO_MEMORY;
@@ -606,7 +660,9 @@ NV_STATUS NV_API_CALL nv_alloc_pages(
     status = nv_alloc_dma_chunks(nv, at, contiguous ? at->size : page_size);
     if (status != NV_OK)
     {
-        if (!at->flags.kpm_quarantine)
+        if (at->flags.kpm_quarantine || at->flags.kpm_wc)
+            nv_pending_add(&at->pending, at->dip, nv_alloc_abort_cleanup, at);
+        else
             nvos_free_alloc(at);
         return status;
     }
@@ -618,22 +674,31 @@ NV_STATUS NV_API_CALL nv_alloc_pages(
     return NV_OK;
 }
 
-NV_STATUS NV_API_CALL nv_free_pages(
-    nv_state_t *nv,
-    NvU32 page_count,
-    NvBool contiguous,
-    NvU32 cache_type,
-    void *priv_data
-)
+NV_STATUS nv_free_pages_check(void *private, NvU32 count, NvBool contiguous,
+    NvU32 cache_type, NvU32 refs)
 {
-    nv_illumos_alloc_t *at = priv_data;
-
-    nv_printf(NV_DBG_MEMINFO, "NVRM: VM: nv_free_pages: 0x%x\n", page_count);
-
-    /* User mappings may still reference the pages; the last one frees them. */
-    nv_alloc_rele(at);
+    nv_illumos_alloc_t *at = private;
+    if (at == NULL || count != at->num_pages || cache_type != at->cache_type ||
+        contiguous != at->flags.contig || at->flags.user || at->flags.physical ||
+        at->flags.peer_io || (refs != 1 && refs != 2) ||
+        atomic_add_64_nv(&at->refcnt, 0) != refs)
+        return NV_ERR_NOT_SUPPORTED;
     return NV_OK;
 }
+void nv_free_pages_begin(void *private)
+{
+    ((nv_illumos_alloc_t *)private)->flags.release_pending = NV_TRUE;
+}
+NV_STATUS NV_API_CALL nv_free_pages(nv_state_t *nv, NvU32 page_count,
+    NvBool contiguous, NvU32 cache_type, void *priv_data)
+{
+    nv_illumos_alloc_t *at = priv_data;
+    (void)nv;
+    NV_STATUS status = nv_free_pages_check(at, page_count, contiguous, cache_type, 1);
+    if (status != NV_OK) return status;
+    return nv_alloc_rele_checked(&at);
+}
+
 
 NV_STATUS NV_API_CALL nv_alias_pages(
     nv_state_t *nv,
@@ -678,6 +743,7 @@ NV_STATUS NV_API_CALL nv_alias_pages(
 caddr_t
 nv_alloc_kva(nv_illumos_alloc_t *at)
 {
+    if (at->flags.release_pending) return NULL;
     if (at->kva == NULL)
     {
         NvU64 *phys;
@@ -750,6 +816,7 @@ NV_STATUS NV_API_CALL nv_alloc_user_mapping(
 {
     nv_illumos_alloc_t *at = pAllocPrivate;
 
+    if (at->flags.release_pending) return NV_ERR_INVALID_STATE;
     if (at->flags.contig)
         *pUserAddress = at->page_table[0].phys_addr + mmu_ptob(pageIndex) + pageOffset;
     else
@@ -825,6 +892,9 @@ NV_STATUS NV_API_CALL nv_add_mapping_context_to_file(
     if (NV_IS_CTL_DEVICE(nv))
     {
         nvamc->alloc = pAllocPriv;
+        if (((nv_illumos_alloc_t *)pAllocPriv)->flags.release_pending) {
+            status = NV_ERR_INVALID_STATE; goto fail;
+        }
         nvamc->page_index = pageIndex;
     }
     else

@@ -257,7 +257,9 @@ NV_STATUS serverFreeResourceTreeUnderLock(RsServer *pServer, RS_RES_FREE_PARAMS 
             goto done;
 
         status = clientFreeResource(pResourceRef->pClient, pServer, pFreeParams);
+#if !defined(NV_SUNOS)
         NV_ASSERT((status == NV_OK) || (status == NV_ERR_GPU_IN_FULLCHIP_RESET));
+#endif
 
         serverResLock_Epilogue(pServer, LOCK_ACCESS_WRITE, pLockInfo, &releaseFlags);
     }
@@ -1362,6 +1364,9 @@ serverFreeResourceTree
             // Target resource should always be the last one to be freed
             NV_ASSERT((listCount(&pClient->pendingFreeList) == 1) || bRecursive);
             status = serverFreeResourceTreeUnderLock(pServer, pParams);
+            #if defined(NV_SUNOS)
+            if (status != NV_OK && status != NV_ERR_GPU_IN_FULLCHIP_RESET) goto done;
+#endif
             break;
         }
 
@@ -1381,7 +1386,11 @@ serverFreeResourceTree
         freeParams.bInvalidateOnly = bInvalidateOnly;
         freeParams.pSecInfo = pParams->pSecInfo;
         status = serverFreeResourceTreeUnderLock(pServer, &freeParams);
+#if defined(NV_SUNOS)
+        if (status != NV_OK && status != NV_ERR_GPU_IN_FULLCHIP_RESET) goto done;
+#else
         NV_ASSERT((status == NV_OK) || (status == NV_ERR_GPU_IN_FULLCHIP_RESET));
+#endif
 
         if (pServer->bDebugFreeList)
         {

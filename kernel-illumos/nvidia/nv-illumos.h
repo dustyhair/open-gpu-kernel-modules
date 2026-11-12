@@ -144,6 +144,8 @@ typedef struct nvidia_pte_s {
     NvU64       phys_addr;      /* CPU physical address */
     NvU64       dma_addr;       /* bus address from the DMA bind, if bound */
     caddr_t     virt_addr;      /* kernel virtual address */
+    NvBool kpm_wc;
+    NvBool kpm_changed;
 } nvidia_pte_t;
 
 /*
@@ -152,8 +154,23 @@ typedef struct nvidia_pte_s {
  * reference plus one per user mapping and per mmap context, so the pages
  * outlive a free that races with munmap().
  */
+typedef struct nv_pending_cleanup {
+    list_node_t link;
+    dev_info_t *dip;
+    NV_STATUS (*cleanup)(void *);
+    void *data;
+    NvBool queued;
+} nv_pending_cleanup_t;
+void nv_pending_init(void);
+void nv_pending_fini(void);
+void nv_pending_add(nv_pending_cleanup_t *, dev_info_t *, NV_STATUS (*)(void *), void *);
+NV_STATUS nv_pending_retry(dev_info_t *);
+NvBool nv_pending_exists(dev_info_t *);
+
 typedef struct nv_illumos_alloc_s {
     volatile uint64_t   refcnt;
+    nv_pending_cleanup_t pending;
+    void *retired_boot_map;
     dev_info_t         *dip;
     struct {
         NvBool contig       : 1;
@@ -166,6 +183,7 @@ typedef struct nv_illumos_alloc_s {
         NvBool sgt          : 1;
         NvBool kpm_wc       : 1;
         NvBool kpm_quarantine : 1;
+        NvBool release_pending : 1;
     } flags;
     NvU32               cache_type;
     NvU32               num_pages;      /* in OS pages */
@@ -452,7 +470,7 @@ void nv_dma_fini(void);
 int nv_umem_init(void);
 void nv_umem_fini(void);
 boolean_t nv_umem_busy(void);
-NvBool nv_dma_detect_remap(dev_info_t *);
+NV_STATUS nv_dma_detect_remap(dev_info_t *, NvBool *);
 int  nv_devmap_sysmem(nv_illumos_file_private_t *, devmap_cookie_t,
          nv_alloc_mapping_context_t *, offset_t, size_t, size_t *);
 int  nv_devmap_devmem(nv_illumos_file_private_t *, devmap_cookie_t,
@@ -460,6 +478,7 @@ int  nv_devmap_devmem(nv_illumos_file_private_t *, devmap_cookie_t,
 void nv_revoke_mappings_locked(nv_illumos_state_t *);
 void nv_alloc_hold(nv_illumos_alloc_t *);
 void nv_alloc_rele(nv_illumos_alloc_t *);
+NV_STATUS nv_alloc_rele_checked(nv_illumos_alloc_t **);
 
 /* nvidia_pci.c */
 int  nv_pci_map_bars(nv_illumos_state_t *);

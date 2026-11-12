@@ -439,7 +439,9 @@ nv_attach_gpu(dev_info_t *dip)
     nv->niso_dma_dev = &nvis->niso_dma_dev;
     nv->dma_mask = 0xffffffffULL;
 
-    nvis->dma_remap = nv_dma_detect_remap(dip);
+    if (nv_pending_retry(dip) != NV_OK ||
+        nv_dma_detect_remap(dip, &nvis->dma_remap) != NV_OK)
+        goto fail_free;
     if (nvis->dma_remap)
         dev_err(dip, CE_CONT, "?DMA is remapped by an IOMMU\n");
 
@@ -588,6 +590,8 @@ nv_detach_gpu(dev_info_t *dip)
 
     nv = NV_STATE_PTR(nvis);
 
+    if (nv_pending_retry(dip) != NV_OK || nv_pending_exists(dip))
+        return (DDI_FAILURE);
     if (nv_stack_alloc(&sp) != 0)
         return (DDI_FAILURE);
 
@@ -831,6 +835,7 @@ _init(void)
     mutex_init(&nv_global_lock, NULL, MUTEX_DRIVER, NULL);
     rw_init(&nv_illumos_devices_lock, NULL, RW_DRIVER, NULL);
     rw_init(&nv_adapter_state_lock, NULL, RW_DRIVER, NULL);
+    nv_pending_init();
     nv_report_error_init();
     nv_modeset_interface_init();
     nv_i2c_interface_init();
@@ -864,6 +869,7 @@ fail_uvm:
 fail:
     nv_umem_fini();
 fail_umem:
+    nv_pending_fini();
     nv_pm_fini();
     nv_intr_fini();
     nv_i2c_interface_fini();
@@ -876,37 +882,46 @@ fail_umem:
     return (rc);
 }
 
+static NvBool nv_driver_unregistered, nv_driver_teardown_done;
 int
 _fini(void)
 {
     int rc;
-
-    if (nv_umem_busy())
-        return (EBUSY);
-
-    rc = mod_remove(&nvidia_modlinkage);
-    if (rc != 0)
-        return (rc);
-
-    mutex_enter(&nv_global_lock);
-    nv_global_fini();
-    mutex_exit(&nv_global_lock);
-
-    nv_clone_fini();
-    nv_uvm_exit();
-    nv_umem_fini();
-    nv_pm_fini();
-    nv_intr_fini();
-    nv_i2c_interface_fini();
-    nv_modeset_interface_fini();
-    nv_report_error_fini();
-    rw_destroy(&nv_illumos_devices_lock);
-    rw_destroy(&nv_adapter_state_lock);
-    mutex_destroy(&nv_global_lock);
-    kmem_cache_destroy(nv_stack_cache);
-
-    return (0);
+    if (!nv_driver_unregistered)
+    {
+        if (nv_umem_busy() || nv_pending_retry(NULL) != NV_OK || nv_pending_exists(NULL))
+            return EBUSY;
+        rc = mod_remove(&nvidia_modlinkage);
+        if (rc != 0) return rc;
+        nv_driver_unregistered = NV_TRUE;
+    }
+    if (!nv_driver_teardown_done)
+    {
+        mutex_enter(&nv_global_lock);
+        nv_global_fini();
+        mutex_exit(&nv_global_lock);
+        nv_clone_fini();
+        nv_uvm_exit();
+        nv_umem_fini();
+        nv_pm_fini();
+        nv_intr_fini();
+        nv_i2c_interface_fini();
+        nv_modeset_interface_fini();
+        nv_report_error_fini();
+        rw_destroy(&nv_illumos_devices_lock);
+        rw_destroy(&nv_adapter_state_lock);
+        mutex_destroy(&nv_global_lock);
+        kmem_cache_destroy(nv_stack_cache);
+        nv_driver_teardown_done = NV_TRUE;
+    }
+    /* Cleanup callbacks own no RM/nvis state. A late unpublished abort pins
+     * this module's code until the next checked unload retry succeeds. */
+    if (nv_pending_retry(NULL) != NV_OK || nv_pending_exists(NULL))
+        return EBUSY;
+    nv_pending_fini();
+    return 0;
 }
+
 
 int
 _info(struct modinfo *modinfop)

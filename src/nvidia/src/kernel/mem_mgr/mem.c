@@ -22,6 +22,10 @@
  */
 
 #include "mem_mgr/mem.h"
+#if defined(NV_SUNOS)
+#include "mem_mgr/system_mem.h"
+#include "mem_mgr/no_device_mem.h"
+#endif
 
 
 #include "platform/chipset/chipset.h"
@@ -206,6 +210,36 @@ memReleaseTrackedOsDescGuardsChecked(MEMORY_DESCRIPTOR *pMemDesc,
         memdescDestroy(pMemDesc);
     }
     return NV_OK;
+}
+#endif
+
+#if defined(NV_SUNOS)
+NV_STATUS
+memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
+{
+    Memory *memory = dynamicCast(ref->pResource, Memory);
+    MEMORY_DESCRIPTOR *m;
+    if (memory == NULL || (m = memory->pMemDesc) == NULL ||
+        m->_addressSpace != ADDR_SYSMEM || m->Allocated == 0)
+        return NV_OK;
+    if (ref->internalClassId != classId(SystemMemory) &&
+        ref->internalClassId != classId(NoDeviceMemory))
+        return NV_ERR_NOT_SUPPORTED;
+    /* Leave all rejected resources linked and valid; no destructive action
+     * has happened in the generic resource server yet. */
+    if (memory->pGpu != m->pGpu || memory->bRegisteredWithGsp ||
+        memory->bRpcAlloc || memory->KernelVAddr != NvP64_NULL ||
+        memory->pHwResource != NULL || !memory->bConstructed ||
+        (m->pGpu != NULL && (IS_VIRTUAL(m->pGpu) || IS_FW_CLIENT(m->pGpu))) ||
+        listCount(&ref->cpuMappings) != 0 || listCount(&ref->backRefs) != 0 ||
+        mapCount(&ref->interMappingContextMap) != 0 ||
+        listCount(&ref->interBackRefsMappable) != 0 ||
+        listCount(&ref->interBackRefsContext) != 0 ||
+        multimapCountItems(&ref->childRefMap) != 0 ||
+        multimapCountItems(&ref->depRefMap) != 0 ||
+        multimapCountItems(&ref->depBackRefMap) != 0)
+        return NV_ERR_NOT_SUPPORTED;
+    return memdescFreeSysmemChecked(m, release);
 }
 #endif
 

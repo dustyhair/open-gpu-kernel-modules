@@ -4839,6 +4839,15 @@ done:
     if (nvStatus != NV_OK)
     {
         _kgspFreeSimAccessBuffer(pGpu, pKernelGsp);
+#if defined(NV_SUNOS)
+    if (IsTU102(pGpu) && !IS_VIRTUAL(pGpu) && !gpuIsCCFeatureEnabled(pGpu) && !pGpu->pGpuArch->bGpuArchIsZeroFb)
+    {
+        NV_STATUS cleanup = kgspAbortBootArgsUnpublished_TU102(pGpu, pKernelGsp);
+        if (cleanup != NV_OK) nvStatus =
+            cleanup == NV_ERR_NOT_SUPPORTED ? NV_ERR_INVALID_STATE : cleanup;
+    }
+    else
+#endif
         kgspFreeBootArgs_HAL(pGpu, pKernelGsp);
         _kgspFreeLibosLoggingStructures(pGpu, pKernelGsp);
         _kgspFreeRpcInfrastructure(pGpu, pKernelGsp);
@@ -5856,6 +5865,13 @@ kgspUnloadRm_IMPL
     NV_STATUS rpcStatus = NV_OK;
     NV_STATUS status;
 
+#if defined(NV_SUNOS)
+    /* This flag stops retries in other configurations; it is not an observed
+     * TU102 reset/completion event. Keep this unsupported shortcut explicit. */
+    if (IsTU102(pGpu) && !IS_VIRTUAL(pGpu) && !gpuIsCCFeatureEnabled(pGpu) && !pGpu->pGpuArch->bGpuArchIsZeroFb &&
+        unloadMode == KGSP_UNLOAD_MODE_NORMAL && pKernelGsp->bGspRmForceUnloaded)
+        return NV_ERR_NOT_SUPPORTED;
+#endif
     if (pKernelGsp->bGspRmForceUnloaded)
     {
         NV_PRINTF(LEVEL_ERROR, "skipping attempt to unload GSP-RM after force unload\n");
@@ -6976,6 +6992,15 @@ kgspAllocBootArgsCommon
     return nvStatus;
 
 exit_cleanup:
+#if defined(NV_SUNOS)
+    if (IsTU102(pGpu) && !IS_VIRTUAL(pGpu) && !gpuIsCCFeatureEnabled(pGpu) && !pGpu->pGpuArch->bGpuArchIsZeroFb)
+    {
+        NV_STATUS cleanup = kgspAbortBootArgsUnpublished_TU102(pGpu, pKernelGsp);
+        if (cleanup != NV_OK) nvStatus =
+            cleanup == NV_ERR_NOT_SUPPORTED ? NV_ERR_INVALID_STATE : cleanup;
+    }
+    else
+#endif
     kgspFreeBootArgsCommon(pGpu, pKernelGsp);
     return nvStatus;
 }

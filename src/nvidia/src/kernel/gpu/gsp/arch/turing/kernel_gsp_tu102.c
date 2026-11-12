@@ -108,6 +108,61 @@ kgspIsDebugModeEnabled_TU102
     return FLD_TEST_DRF(_FUSE, _OPT_SECURE_GSP_DEBUG_DIS, _DATA, _NO, data);
 }
 
+#if defined(NV_SUNOS)
+/* SPDX-License-Identifier: MIT */
+/* This private helper has exactly two source call routes: failing preboot
+ * constructors, or the checked terminal normal teardown completion chain.
+ * It never infers completion from a state flag. */
+static NV_STATUS
+_kgspReleaseOwnedBootRoots_TU102(OBJGPU *pGpu, KernelGsp *pKernelGsp)
+{
+    NV_STATUS first = NV_OK, status;
+    if (!IsTU102(pGpu) || IS_VIRTUAL(pGpu) || gpuIsCCFeatureEnabled(pGpu) ||
+        pGpu->pGpuArch->bGpuArchIsZeroFb)
+        return NV_ERR_NOT_SUPPORTED;
+    /* Unmap only this constructor's borrowed kernel views. In this port
+     * osUnmapSystemMemory/nv_free_kernel_mapping leaves allocation-wide KVA
+     * alive; the checked OS owner frees it after unbind/cache restoration. */
+    if (pKernelGsp->pWprMetaV1 != NULL)
+    {
+        memdescUnmap(pKernelGsp->pWprMetaV1Descriptor, NV_TRUE,
+            (void *)pKernelGsp->pWprMetaV1, pKernelGsp->pWprMetaV1MappingPriv);
+        pKernelGsp->pWprMetaV1 = NULL;
+        pKernelGsp->pWprMetaV1MappingPriv = NULL;
+    }
+    if (pKernelGsp->pLibosInitArgumentsCached != NULL)
+    {
+        memdescUnmap(pKernelGsp->pLibosInitArgumentsDescriptor, NV_TRUE,
+            (void *)pKernelGsp->pLibosInitArgumentsCached,
+            pKernelGsp->pLibosInitArgumentsMappingPriv);
+        pKernelGsp->pLibosInitArgumentsCached = NULL;
+        pKernelGsp->pLibosInitArgumentsMappingPriv = NULL;
+    }
+    if (pKernelGsp->pGspArgumentsCached != NULL)
+    {
+        memdescUnmap(pKernelGsp->pGspArgumentsDescriptor, NV_TRUE,
+            (void *)pKernelGsp->pGspArgumentsCached,
+            pKernelGsp->pGspArgumentsMappingPriv);
+        pKernelGsp->pGspArgumentsCached = NULL;
+        pKernelGsp->pGspArgumentsMappingPriv = NULL;
+    }
+    status = memdescReleaseBootRootChecked(&pKernelGsp->pWprMetaV1Descriptor);
+    if (status != NV_OK) first = status;
+    status = memdescReleaseBootRootChecked(&pKernelGsp->pLibosInitArgumentsDescriptor);
+    if (status != NV_OK && first == NV_OK) first = status;
+    status = memdescReleaseBootRootChecked(&pKernelGsp->pGspArgumentsDescriptor);
+    if (status != NV_OK && first == NV_OK) first = status;
+    return first;
+}
+
+NV_STATUS
+kgspAbortBootArgsUnpublished_TU102(OBJGPU *pGpu, KernelGsp *pKernelGsp)
+{
+    /* Actual alloc/construct failure callers have never published bootargs. */
+    return _kgspReleaseOwnedBootRoots_TU102(pGpu, pKernelGsp);
+}
+#endif
+
 NV_STATUS
 kgspAllocBootArgs_TU102
 (
@@ -157,6 +212,15 @@ kgspAllocBootArgs_TU102
     return nvStatus;
 
 _kgspAllocBootArgs_exit_cleanup:
+#if defined(NV_SUNOS)
+    if (IsTU102(pGpu) && !IS_VIRTUAL(pGpu) && !gpuIsCCFeatureEnabled(pGpu) && !pGpu->pGpuArch->bGpuArchIsZeroFb)
+    {
+        NV_STATUS cleanup = kgspAbortBootArgsUnpublished_TU102(pGpu, pKernelGsp);
+        if (cleanup != NV_OK) nvStatus =
+            cleanup == NV_ERR_NOT_SUPPORTED ? NV_ERR_INVALID_STATE : cleanup;
+    }
+    else
+#endif
     kgspFreeBootArgs_HAL(pGpu, pKernelGsp);
     return nvStatus;
 }
@@ -520,6 +584,38 @@ _kgspGetBooterUnloadArgs
  * @param[in]   pKernelGsp      GSP object pointer
  * @param[in]   unloadMode      GSP unload mode
  */
+#if defined(NV_SUNOS)
+/* SPDX-License-Identifier: MIT */
+/* Source completion chain for the selected normal TU102 route. Failure
+ * keeps bootarg owners intact here; failure before completion still needs the outer void shutdown migration.
+ * After completion, failed boot-root cleanup transfers real ownership. */
+static NV_STATUS
+_kgspTeardownNormalChecked_TU102(OBJGPU *pGpu, KernelGsp *pKernelGsp)
+{
+    KernelGspPreparedFwsecCmd preparedCmd;
+    NV_STATUS status;
+    KernelSec2 *pKernelSec2 = GPU_GET_KERNEL_SEC2(pGpu);
+    if (pKernelSec2 == NULL) return NV_ERR_INVALID_STATE;
+    threadStateResetTimeout(pGpu);
+    status = kflcnReset_HAL(pGpu, staticCast(pKernelGsp, KernelFalcon));
+    if (status != NV_OK) return status;
+    /* A failed Booter Load can leave SEC2 active before WPR2 is up. Reset it
+     * even when BooterUnloadIfNeeded would skip its WPR-down fast path. */
+    status = kflcnReset_HAL(pGpu, staticCast(pKernelSec2, KernelFalcon));
+    if (status != NV_OK) return status;
+    status = kgspPrepareForFwsecSb_HAL(pGpu, pKernelGsp,
+        pKernelGsp->pFwsecUcode, &preparedCmd);
+    if (status != NV_OK) return status;
+    status = kgspExecuteFwsec_HAL(pGpu, pKernelGsp, &preparedCmd);
+    if (status != NV_OK) return status;
+    status = kgspExecuteBooterUnloadIfNeeded_HAL(pGpu, pKernelGsp, 0);
+    if (status != NV_OK) return status;
+    /* Terminal normal unload only, not SR/GC6. All three boot-root fields
+     * retain ownership until success or device-held checked cleanup handoff. */
+    return _kgspReleaseOwnedBootRoots_TU102(pGpu, pKernelGsp);
+}
+#endif
+
 NV_STATUS
 kgspTeardown_TU102
 (
@@ -529,6 +625,11 @@ kgspTeardown_TU102
 )
 {
     NV_STATUS status;
+#if defined(NV_SUNOS)
+    if (IsTU102(pGpu) && !IS_VIRTUAL(pGpu) && !gpuIsCCFeatureEnabled(pGpu) && !pGpu->pGpuArch->bGpuArchIsZeroFb &&
+        unloadMode == KGSP_UNLOAD_MODE_NORMAL)
+        return _kgspTeardownNormalChecked_TU102(pGpu, pKernelGsp);
+#endif
 
     //
     // Avoid cascading timeouts when attempting to invoke the below ucodes if

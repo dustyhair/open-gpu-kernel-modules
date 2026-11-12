@@ -321,4 +321,9 @@ void* NV_API_CALL os_cgroup_parent(void *cgroup);
 #define os_cgroup_parent(...)                    NULL
 #endif // defined(NV_LINUX)
 
+#if defined(NV_SUNOS)
+NV_STATUS nv_free_pages_check(void *, NvU32, NvBool, NvU32, NvU32);
+void nv_free_pages_begin(void *);
+NV_STATUS NV_API_CALL nv_handoff_retired_boot_pages(void **, void **);
+#endif
 #endif /* OS_INTERFACE_H */

@@ -1122,6 +1122,59 @@ done:
     return status;
 }
 
+#if defined(NV_SUNOS)
+NV_STATUS osFreePagesCheck(MEMORY_DESCRIPTOR *m, NvU32 refs)
+{
+    NvU64 count;
+    if (m == NULL || os_page_size != NV_RM_PAGE_SIZE ||
+        m->pageArrayGranularity != os_page_size || m->ActualSize == 0 ||
+        m->ActualSize > NV_U64_MAX - (os_page_size - 1) ||
+        (m->pGpu != NULL && IS_VIRTUAL(m->pGpu)) || memdescGetMemData(m) == NULL)
+        return NV_ERR_NOT_SUPPORTED;
+    count = (m->ActualSize + os_page_size - 1) / os_page_size;
+    if (count > NV_U32_MAX) return NV_ERR_NOT_SUPPORTED;
+    return nv_free_pages_check(memdescGetMemData(m), (NvU32)count,
+        memdescGetContiguity(m, AT_CPU), memdescGetCpuCacheAttrib(m), refs);
+}
+NV_STATUS osFreePagesBegin(MEMORY_DESCRIPTOR *m, NvU32 refs)
+{
+    NV_STATUS status = osFreePagesCheck(m, refs);
+    if (status != NV_OK) return status;
+    nv_free_pages_begin(memdescGetMemData(m));
+    return NV_OK;
+}
+NV_STATUS osFreePagesChecked(MEMORY_DESCRIPTOR *m)
+{
+    NV_STATUS status;
+    NvU64 count;
+    if (m == NULL || os_page_size != NV_RM_PAGE_SIZE ||
+        m->pageArrayGranularity != os_page_size || m->ActualSize == 0 ||
+        m->ActualSize > NV_U64_MAX - (os_page_size - 1) ||
+        (m->pGpu != NULL && IS_VIRTUAL(m->pGpu)) || memdescGetMemData(m) == NULL)
+        return NV_ERR_NOT_SUPPORTED;
+    count = (m->ActualSize + os_page_size - 1) / os_page_size;
+    if (count > NV_U32_MAX) return NV_ERR_NOT_SUPPORTED;
+    status = nv_free_pages(NV_GET_NV_STATE(m->pGpu), (NvU32)count,
+        memdescGetContiguity(m, AT_CPU), memdescGetCpuCacheAttrib(m), memdescGetMemData(m));
+    if (status == NV_OK) memdescSetMemData(m, NULL, NULL);
+    return status;
+}
+#endif
+
+#if defined(NV_SUNOS)
+NV_STATUS osHandoffRetiredBootPages(MEMORY_DESCRIPTOR *m, void **mappingOwner)
+{
+    void *owner;
+    NV_STATUS status;
+    if (osFreePagesCheck(m, 1) != NV_OK && osFreePagesCheck(m, 2) != NV_OK)
+        return NV_ERR_NOT_SUPPORTED;
+    owner = memdescGetMemData(m);
+    status = nv_handoff_retired_boot_pages(&owner, mappingOwner);
+    if (status == NV_OK) memdescSetMemData(m, NULL, NULL);
+    return status;
+}
+#endif
+
 void osFreePagesInternal(
     MEMORY_DESCRIPTOR *pMemDesc
 )

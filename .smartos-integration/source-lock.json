@@ -1,0 +1,45 @@
+{
+  "utc": "2026-11-12T09:24:01.973942+00:00",
+  "source_review": "18365ea783df0eef7fae2e034f53d672e2e5e863",
+  "functional_source": "040001d9c8347bb4cc76e8e8e1e31844e843c78a",
+  "vendor_parent": "a7b7be03098e9d029abda3096cc0be662c537421",
+  "vendor_version": "615.71.09",
+  "vendor_source_members_verified": 4231,
+  "changed_source_members": {
+    "kernel-illumos/nvidia/nvidia_mem.c": "49c5a2052c8a3675995c0e98f93caabc2c3a59f767b895ca081343d454307f62",
+    "kernel-illumos/nvidia/nv-illumos.h": "96aeadd2417fee89399a795529fd85ccad6cbd1b3de9023e78b35ed51685dec8",
+    "kernel-illumos/nvidia/nvidia_dma.c": "b51f2b73231adbf5e6d39a2ff5f76e485095b29fd762d6e66a88cbd254c7be1a",
+    "kernel-illumos/nvidia/nvidia_dma_unmap_impl.h": "28bb546bd0baf4cd70bb875a54b609c150d7bd88581a3b594d252780952cb993",
+    "src/nvidia/inc/kernel/gpu/mem_mgr/mem_desc.h": "4e6994035d87283dd76cf8b7473e5ce8d50cb4c06177e2cf98be5e85331dc2ea",
+    "src/nvidia/inc/kernel/mem_mgr/mem.h": "19ad02b1d74f7a0dc65c4ee433dd530a42ff821cc05c3307fe9deedb1d08769a",
+    "src/nvidia/src/kernel/gpu/mem_mgr/mem_desc.c": "c86ae7a5ce37ddd0c91dfed923808ac28b4c5d0c426201ce4775b7d1a1958ea2",
+    "src/nvidia/src/kernel/mem_mgr/mem.c": "4625daf9ba1f9575e032bc7d44fdc6781a02a778cfae1310a9754ee914aa307e",
+    "src/nvidia/arch/nvalloc/unix/src/os.c": "82f13f5cb19cd4dcac5bc0f23ad8ee6bbb0d00a2ad8882146693235115f6c715",
+    "src/nvidia/src/kernel/rmapi/alloc_free.c": "a8af8ecb0f091a5ee3caa509f007d4d3816f3198362f0d32e6df6513b4028966",
+    "src/nvidia/src/kernel/rmapi/client.c": "3a69c90c528139ef193c6e472a86e953ffb0948d535c7455143323d47e410519",
+    "src/nvidia/src/libraries/resserv/src/rs_server.c": "ca0ab8394cfd0aad905e25715592feb204945cd6994008e15ee2bc15619b2216",
+    "kernel-illumos/nvidia/nvidia_ddi.c": "598607c59bf9e97f9fc0247910ca93ddad6e62bb171d33b86643c6c517804fe9",
+    "src/nvidia/arch/nvalloc/unix/include/os-interface.h": "5ee0e8e21d225dea7ee13179dd1ce7c12d9c9278ccd4ca9ddcc11725eb427382",
+    "src/nvidia/arch/nvalloc/unix/include/nv.h": "5e1552230c59d90975376428afb33603169083abd12de7fc77aa8ae1d97f64e5",
+    "src/nvidia/inc/kernel/gpu/gsp/kernel_gsp.h": "4d3ecde850bf550c9aac0ae7646a91333a6e94269ea4ebae1c4b16673acf9574",
+    "src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c": "729f962516cb2828ff461e10f099573874766c7d43140ee86a346fcaab82415e",
+    "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c": "a55b0da4e6ee220257a4de14e7e9e016b7212c8e041f597c0a800b8159f3fdcd",
+    "src/nvidia/src/kernel/gpu/falcon/arch/turing/kernel_falcon_tu102.c": "42160fb7188951b48c9b55894cb431d4a1271ee0504b23f6be4dd8f123b4f04e",
+    "src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_booter_tu102.c": "a52bc19476fb418b353f22996b261e84d93a25b6464cbed0ab5fe48ad772628b"
+  },
+  "source_floor": {
+    "illumos": "e87b80a2efc26d1ec13ca4930287ccc2e8ca2508",
+    "smartos_live": "4eb92c77ff312802062206063e571ac56fa77c5a",
+    "illumos_extra": "0f4255294dd404ec32049f840f56b1dff883517c"
+  },
+  "GSP_tu10x_sha256": "78e0a2c8e4bd8a2faa1ff36137209669cdf60bd698b8f723dcf52869df82b909",
+  "Linux615_archive_sha256": "cdceed22bbeb61248d1a6deabc2596673e3a6501698ee71ac8d2fdc28f3b70fe",
+  "pending": [
+    "Outer shutdown/init-abort/last-close/detach retry propagation",
+    "Coordinated nativeUC/WC primary and KPM policy transaction and qualifying HAT provider",
+    "Final complete module/image build and actual RTX renderer/pixels/cleanup"
+  ],
+  "runtime_accepted": false,
+  "source_ready_only": true,
+  "retained_sealed_input_whitespace_note": "kernel-illumos/nvidia/nvidia_dma_unmap_impl.h:39: new blank line at EOF."
+}

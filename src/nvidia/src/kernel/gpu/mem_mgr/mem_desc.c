@@ -31,6 +31,9 @@
 #include "gpu/bif/kernel_bif.h"
 
 #include "os/os.h"
+#if defined(NV_SUNOS)
+#include "rmapi/rmapi.h"
+#endif
 
 #include "gpu_mgr/gpu_mgr.h"
 #include "core/locks.h"
@@ -1543,6 +1546,144 @@ _memdescFreeInternal
  *
  *  @returns None
  */
+#if defined(NV_SUNOS)
+NV_STATUS
+memdescFreeSysmemChecked(MEMORY_DESCRIPTOR *m, NvBool release)
+{
+    NV_STATUS status;
+    PIOVAMAPPING mapping;
+    if (m == NULL || m->_addressSpace != ADDR_SYSMEM || m->Allocated != 1 ||
+        m->RefCount != 1 || m->DupCount > 1 || m->childDescriptorCnt != 0 ||
+        memdescIsSubMemoryMemDesc(m) || memdescHasSubDeviceMemDescs(m) ||
+        m->_pInternalMapping != NULL || m->_pStandbyBuffer != NULL ||
+        m->bInvalidateL2OnFree || memdescGetDestroyCallbackList(m) != NULL ||
+        memdescIsCarveoutMemory(m) ||
+        memdescGetFlag(m, MEMDESC_FLAGS_GUEST_ALLOCATED) ||
+        memdescGetFlag(m, MEMDESC_FLAGS_PEER_IO_MEM) ||
+        memdescGetFlag(m, MEMDESC_FLAGS_ALLOC_FROM_SCANOUT_CARVEOUT) ||
+        m->_pMemDataReleaseCallback != NULL)
+        return NV_ERR_NOT_SUPPORTED;
+    status = osFreePagesCheck(m, m->_pIommuMappings != NULL ? 2 : 1);
+    if (status != NV_OK) return status;
+    if (!rmapiLockIsOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    mapping = m->_pIommuMappings;
+    if (mapping != NULL)
+    {
+        OBJIOVASPACE *space;
+        OBJGPU *mapping_gpu;
+        if (mapping->pNext != NULL || mapping->refcount != 1 ||
+            mapping->link.pChildren != NULL || mapping->pPhysMemDesc != m)
+            return NV_ERR_NOT_SUPPORTED;
+        mapping_gpu = gpumgrGetGpuFromId(mapping->iovaspaceId);
+        if (mapping_gpu == NULL || (!rmGpuLockIsOwner() &&
+            !rmDeviceGpuLockIsOwner(mapping_gpu->gpuInstance)))
+            return NV_ERR_INVALID_LOCK_STATE;
+        space = iovaspaceFromMapping(mapping);
+        if (space == NULL)
+            return NV_ERR_INVALID_STATE;
+        if (!release) return NV_OK;
+        status = osFreePagesBegin(m, 2);
+        if (status != NV_OK) return status;
+        status = iovaspaceReleaseMappingChecked(space, mapping);
+        if (status != NV_OK)
+            return status;
+    }
+    if (!release) return NV_OK;
+    status = osFreePagesBegin(m, 1);
+    if (status != NV_OK) return status;
+    status = osFreePagesChecked(m);
+    if (status != NV_OK)
+        return status;
+    m->Allocated = 0;
+    m->bDeferredFree = NV_FALSE;
+    return NV_OK;
+}
+#endif
+
+#if defined(NV_SUNOS)
+/* SPDX-License-Identifier: MIT */
+/* Selected TU102 boot roots only. The caller must establish prepublication
+ * ownership or terminal completion before entering; no flag proves it here. */
+NV_STATUS
+memdescReleaseBootRootChecked(PMEMORY_DESCRIPTOR *owner)
+{
+    MEMORY_DESCRIPTOR *m;
+    PIOVAMAPPING mapping;
+    OBJIOVASPACE *space = NULL;
+    NV_STATUS status = NV_OK, transfer;
+    void *osMapping;
+    if (owner == NULL) return NV_ERR_INVALID_ARGUMENT;
+    m = *owner;
+    if (m == NULL) return NV_OK;
+    if (m->_addressSpace != ADDR_SYSMEM || (m->Allocated != 0 && m->Allocated != 1) ||
+        m->RefCount != 1 || m->DupCount > 1 || m->childDescriptorCnt != 0 ||
+        memdescIsSubMemoryMemDesc(m) || memdescHasSubDeviceMemDescs(m) ||
+        m->_pInternalMapping != NULL || m->_pStandbyBuffer != NULL ||
+        m->bInvalidateL2OnFree || memdescGetDestroyCallbackList(m) != NULL ||
+        memdescIsCarveoutMemory(m) ||
+        memdescGetFlag(m, MEMDESC_FLAGS_GUEST_ALLOCATED) ||
+        memdescGetFlag(m, MEMDESC_FLAGS_PEER_IO_MEM) ||
+        memdescGetFlag(m, MEMDESC_FLAGS_ALLOC_FROM_SCANOUT_CARVEOUT) ||
+        m->_pMemDataReleaseCallback != NULL ||
+        (m->pGpu != NULL && IS_VIRTUAL(m->pGpu)))
+        return NV_ERR_NOT_SUPPORTED;
+    if (!rmapiLockIsOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    mapping = m->_pIommuMappings;
+    if (mapping != NULL)
+    {
+        OBJGPU *mappingGpu = gpumgrGetGpuFromId(mapping->iovaspaceId);
+        if (mapping->pNext != NULL || mapping->refcount != 1 ||
+            mapping->link.pChildren != NULL || mapping->pPhysMemDesc != m)
+            return NV_ERR_NOT_SUPPORTED;
+        if (mappingGpu == NULL || (!rmGpuLockIsOwner() &&
+            !rmDeviceGpuLockIsOwner(mappingGpu->gpuInstance)))
+            return NV_ERR_INVALID_LOCK_STATE;
+        space = iovaspaceFromMapping(mapping);
+        if (space == NULL || space->mappingCount == 0) return NV_ERR_INVALID_STATE;
+    }
+    if (memdescGetMemData(m) == NULL)
+    {
+        if (m->Allocated != 0 || mapping != NULL)
+            return NV_ERR_NOT_SUPPORTED;
+        memdescDestroy(m); *owner = NULL;
+        return NV_OK;
+    }
+    if (mapping != NULL)
+    {
+        status = osFreePagesBegin(m, 2);
+        if (status == NV_OK)
+            status = iovaspaceReleaseMappingChecked(space, mapping);
+    }
+    if (status == NV_OK)
+    {
+        status = osFreePagesBegin(m, 1);
+        if (status == NV_OK) status = osFreePagesChecked(m);
+    }
+    if (status != NV_OK)
+    {
+        /* Failed allocation may have Allocated0 but still own MemData and
+         * a binding. Never let memdescDestroy's legacy fallback lose it. */
+        mapping = m->_pIommuMappings;
+        osMapping = mapping != NULL ? (void *)mapping->pOsData : NULL;
+        transfer = osHandoffRetiredBootPages(m, &osMapping);
+        if (transfer != NV_OK) return transfer;
+        if (mapping != NULL)
+        {
+            mapping->pOsData = NULL;
+            memdescRemoveIommuMap(m, mapping);
+            portMemFree(mapping);
+            --space->mappingCount;
+        }
+    }
+    m->Allocated = 0;
+    m->bDeferredFree = NV_FALSE;
+    memdescDestroy(m); *owner = NULL;
+    /* If queued, return the actual failed cleanup status; constructor
+     * failure is not disguised as a completed free. The device owns retry. */
+    return status;
+}
+#endif
+
 void
 memdescFree
 (

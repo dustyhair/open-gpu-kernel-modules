@@ -1385,4 +1385,8 @@ static inline int nv_count_bits(NvU64 word)
     return (int)(bits);
 }
 
+#if defined(NV_SUNOS)
+NV_STATUS NV_API_CALL nv_handoff_retired_boot_pages(void **, void **);
+#endif
+
 #endif

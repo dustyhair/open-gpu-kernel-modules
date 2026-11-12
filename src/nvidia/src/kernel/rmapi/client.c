@@ -871,7 +871,8 @@ rmclientFreeResource_IMPL
         prevGpuInst = gpumgrSetCurrentGpuInstance(pGpu->gpuInstance);
     }
 
-    rmapiFreeResourcePrologue(pRmFreeParams);
+    status = rmapiFreeResourcePrologue(pRmFreeParams);
+    if (status != NV_OK) goto free_done;
 
     //
     // In the RTD3 case, the API lock isn't taken since it can be initiated
@@ -885,6 +886,7 @@ rmclientFreeResource_IMPL
 
     status = clientFreeResource_IMPL(pRsClient, pServer, pRmFreeParams);
 
+free_done:
     if (bRestoreBcState)
     {
         gpumgrSetBcEnabledStatus(pGpu, bBcState);

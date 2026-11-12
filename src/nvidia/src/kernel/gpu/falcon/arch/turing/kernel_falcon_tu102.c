@@ -182,6 +182,11 @@ kflcnReset_TU102
 {
     NV_STATUS status;
     NV_ASSERT_OK_OR_RETURN(kflcnPreResetWait_HAL(pGpu, pKernelFlcn));
+#if defined(NV_SUNOS)
+    if (IsTU102(pGpu) && !IS_VIRTUAL(pGpu))
+        NV_ASSERT_OK_OR_RETURN(kflcnResetHw(pGpu, pKernelFlcn));
+    else
+#endif
     NV_ASSERT_OK(kflcnResetHw(pGpu, pKernelFlcn));
     status = kflcnWaitForResetToFinish_HAL(pGpu, pKernelFlcn);
     NV_ASSERT_OR_RETURN((status == NV_OK) || (status == NV_ERR_GPU_IN_FULLCHIP_RESET), status);
