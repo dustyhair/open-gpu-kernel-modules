@@ -1547,12 +1547,12 @@ _memdescFreeInternal
  *  @returns None
  */
 #if defined(NV_SUNOS)
-NV_STATUS
-memdescFreeSysmemChecked(MEMORY_DESCRIPTOR *m, NvBool release)
+static NV_STATUS
+_memdescFreeSysmemChecked(MEMORY_DESCRIPTOR *m, NvBool release, NvBool unpublished)
 {
     NV_STATUS status;
     PIOVAMAPPING mapping;
-    if (m == NULL || m->_addressSpace != ADDR_SYSMEM || m->Allocated != 1 ||
+    if (m == NULL || m->_addressSpace != ADDR_SYSMEM || (m->Allocated != 1 && !(unpublished && m->Allocated == 0)) ||
         m->RefCount != 1 || m->DupCount > 1 || m->childDescriptorCnt != 0 ||
         memdescIsSubMemoryMemDesc(m) || memdescHasSubDeviceMemDescs(m) ||
         m->_pInternalMapping != NULL || m->_pStandbyBuffer != NULL ||
@@ -1597,6 +1597,17 @@ memdescFreeSysmemChecked(MEMORY_DESCRIPTOR *m, NvBool release)
     m->Allocated = 0;
     m->bDeferredFree = NV_FALSE;
     return NV_OK;
+}
+
+NV_STATUS memdescFreeSysmemChecked(MEMORY_DESCRIPTOR *m, NvBool release)
+{
+    return _memdescFreeSysmemChecked(m, release, NV_FALSE);
+}
+NV_STATUS memdescFreeUnpublishedSysmemChecked(MEMORY_DESCRIPTOR *m, NvBool release)
+{
+    /* Caller owns an aborted constructor root, before API publication. This
+     * permits Allocated0 + MemData, not a GPU-completion assertion. */
+    return _memdescFreeSysmemChecked(m, release, NV_TRUE);
 }
 #endif
 

@@ -25,6 +25,8 @@
 #if defined(NV_SUNOS)
 #include "mem_mgr/system_mem.h"
 #include "mem_mgr/no_device_mem.h"
+#include "nv.h"
+#include "nv-priv.h"
 #endif
 
 
@@ -213,24 +215,419 @@ memReleaseTrackedOsDescGuardsChecked(MEMORY_DESCRIPTOR *pMemDesc,
 }
 #endif
 
+/* SPDX-License-Identifier: MIT */
 #if defined(NV_SUNOS)
+/* API write lock protects list mutation. API readers may inspect the lists.
+ * A device root owns orphaned constructor
+ * descriptors; the global list also reserves their client/object handles.
+ * No NVOC Memory, Device, client or IOVA-array pointer survives an abort.
+ * The memdesc's GPU remains valid because checked device teardown drains
+ * this list BEFORE gpuStateUnload/Destroy can delete that GPU. */
+typedef struct nv_sysmem_lifetime
+{
+    struct nv_sysmem_lifetime *next, *deviceNext;
+    Memory *memory;                 /* NULL after constructor abort */
+    MEMORY_DESCRIPTOR *descriptor;
+    nv_priv_t *device;
+    NvHandle client, parent, handle;
+    NvU32 remote;
+    NvBool retiring, released, published;
+    NV_STATUS lastError;
+} NV_SYSMEM_LIFETIME;
+
+enum { NV_SYSMEM_LOCAL, NV_SYSMEM_REMOTE_UNCERTAIN,
+       NV_SYSMEM_REMOTE_REGISTERED, NV_SYSMEM_REMOTE_RETIRED };
+static NV_SYSMEM_LIFETIME *nvSysmemOwners;
+static volatile NvU32 nvSysmemOwnerCount;
+
+NvBool NV_API_CALL rm_sysmem_owners_pending(void)
+{
+    return portAtomicOrU32(&nvSysmemOwnerCount, 0) != 0;
+}
+
+static NV_SYSMEM_LIFETIME *_memSysmemOwner(Memory *memory)
+{
+    NV_SYSMEM_LIFETIME *owner;
+    if (memory == NULL || !rmapiLockIsOwner()) return NULL;
+    for (owner = nvSysmemOwners; owner != NULL; owner = owner->next)
+        if (owner->memory == memory) return owner;
+    return NULL;
+}
+
+NvBool memHasSysmemLifetimeChecked(Memory *memory)
+{
+    return _memSysmemOwner(memory) != NULL;
+}
+
+NV_STATUS memCheckSysmemHandleChecked(NvHandle client, NvHandle handle,
+                                     NvBool newClient)
+{
+    NV_SYSMEM_LIFETIME *owner;
+    if (!rmapiLockIsOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    for (owner = nvSysmemOwners; owner != NULL; owner = owner->next)
+        if (owner->memory == NULL &&
+            ((newClient && owner->client == handle) ||
+             (!newClient && owner->client == client && owner->handle == handle)))
+            return NV_ERR_STATE_IN_USE;
+    return NV_OK;
+}
+
+NV_STATUS memCheckSysmemUseChecked(RsResourceRef *ref)
+{
+    Memory *memory;
+    NV_SYSMEM_LIFETIME *owner;
+    if (ref == NULL || ref->pResource == NULL) return NV_OK;
+    memory = dynamicCast(ref->pResource, Memory);
+    if (memory == NULL) return NV_OK;
+    if (!rmapiLockIsOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    if (memory->pMemDesc == NULL) return NV_ERR_INVALID_OBJECT;
+    owner = _memSysmemOwner(memory);
+    if (owner != NULL && (owner->retiring || owner->released ||
+                         owner->remote == NV_SYSMEM_REMOTE_UNCERTAIN))
+        return NV_ERR_STATE_IN_USE;
+    return NV_OK;
+}
+
+NV_STATUS memBeginSysmemLifetimeChecked(Memory *memory)
+{
+    NV_SYSMEM_LIFETIME *owner;
+    OBJGPU *gpu = memory->pGpu;
+    nv_priv_t *device = NULL;
+    if (!rmapiLockIsWriteOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    if (gpu != NULL)
+    {
+        if (!IsTU102(gpu) || IS_VIRTUAL(gpu) || !IS_FW_CLIENT(gpu) ||
+            gpuIsCCFeatureEnabled(gpu) || gpu->pGpuArch->bGpuArchIsZeroFb)
+            return NV_ERR_NOT_SUPPORTED;
+        device = NV_GET_NV_PRIV(NV_GET_NV_STATE(gpu));
+        if (device == NULL || device->shutdown_checked)
+            return NV_ERR_STATE_IN_USE;
+    }
+    if (gpu == NULL)
+    {
+        NV_STATUS retry = memRetrySysmemOwnersChecked(NULL, NV_FALSE);
+        if (retry != NV_OK) return retry;
+    }
+    if (_memSysmemOwner(memory) != NULL) return NV_ERR_INVALID_STATE;
+    owner = portMemAllocNonPaged(sizeof(*owner));
+    if (owner == NULL) return NV_ERR_NO_MEMORY;
+    portMemSet(owner, 0, sizeof(*owner));
+    owner->memory = memory; owner->device = device;
+    owner->client = RES_GET_CLIENT_HANDLE(memory);
+    owner->parent = RES_GET_PARENT_HANDLE(memory);
+    owner->handle = RES_GET_HANDLE(memory);
+    owner->next = nvSysmemOwners; nvSysmemOwners = owner;
+    if (device != NULL)
+    {
+        owner->deviceNext = device->sysmem_owners;
+        device->sysmem_owners = owner;
+    }
+    portAtomicIncrementU32(&nvSysmemOwnerCount);
+    return NV_OK;
+}
+
+static void _memRemoveSysmemOwner(NV_SYSMEM_LIFETIME *owner)
+{
+    NV_SYSMEM_LIFETIME **link = &nvSysmemOwners;
+    while (*link != owner) link = &(*link)->next;
+    *link = owner->next;
+    if (owner->device != NULL)
+    {
+        link = &owner->device->sysmem_owners;
+        while (*link != owner) link = &(*link)->deviceNext;
+        *link = owner->deviceNext;
+    }
+    portAtomicDecrementU32(&nvSysmemOwnerCount);
+    portMemFree(owner);
+}
+
+void memTrackSysmemDescriptorChecked(Memory *memory, MEMORY_DESCRIPTOR *m)
+{
+    NV_SYSMEM_LIFETIME *owner = _memSysmemOwner(memory);
+    if (owner != NULL) owner->descriptor = m;
+}
+
+void memPublishSysmemLifetimeChecked(Memory *memory)
+{
+    NV_SYSMEM_LIFETIME *owner = _memSysmemOwner(memory);
+    if (owner != NULL) owner->published = NV_TRUE;
+}
+
+/* The completion here is the matched RPC FREE reply for this object, never
+ * generic GPU idle. Callers exclude local mappings/dependencies and extra
+ * descriptor/IOVA references before entering. A lost reply stays uncertain;
+ * NOT_FOUND and FULLCHIP_RESET are not proof of this object's retirement. */
+static NV_STATUS _memRetireRemoteSysmemChecked(NV_SYSMEM_LIFETIME *owner)
+{
+    NV_STATUS status = NV_OK;
+    MEMORY_DESCRIPTOR *m = owner->descriptor;
+    if (owner->remote == NV_SYSMEM_LOCAL ||
+        owner->remote == NV_SYSMEM_REMOTE_RETIRED) return NV_OK;
+    if (m == NULL || m->pGpu == NULL ||
+        (!rmGpuLockIsOwner() && !rmDeviceGpuLockIsOwner(m->pGpu->gpuInstance)))
+        return NV_ERR_INVALID_LOCK_STATE;
+    NV_RM_RPC_FREE(m->pGpu, owner->client, owner->parent, owner->handle, status);
+    owner->lastError = status;
+    if (status != NV_OK)
+        return status == NV_ERR_GPU_IN_FULLCHIP_RESET ? NV_ERR_INVALID_STATE : status;
+    owner->remote = NV_SYSMEM_REMOTE_RETIRED;
+    if (owner->memory != NULL) owner->memory->bRegisteredWithGsp = NV_FALSE;
+    return NV_OK;
+}
+
+/* NoDeviceMemory is CPU_ONLY. SystemMemory selected constructors map their
+ * notifier BEFORE registration/tree insertion and have no fallible work
+ * after insertion. Thus a failed selected constructor has no published
+ * Memory/tree/dup ownership to detach. Keep the actual descriptor intact
+ * on failed unbind/cache cleanup; do not move raw IOVA-array pointers. */
+NV_STATUS memAbortSysmemCtorChecked(Memory *memory, MEMORY_DESCRIPTOR *m)
+{
+    NV_SYSMEM_LIFETIME *owner = _memSysmemOwner(memory);
+    NV_STATUS status;
+    if (!rmapiLockIsWriteOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    if (owner == NULL) return NV_ERR_INVALID_STATE;
+    if (m == NULL) m = owner->descriptor;
+    owner->descriptor = m;
+    if (owner->published || memory->bConstructed) return NV_ERR_NOT_SUPPORTED;
+    if (memory->KernelVAddr != NvP64_NULL)
+    {
+        /* Retain the canonical tokens with the descriptor, not the dying
+         * Memory. The allocation-wide native KVA stays owned until release. */
+        memdescSetKernelMapping(m, memory->KernelVAddr);
+        memdescSetKernelMappingPriv(m, memory->KernelMapPriv);
+    }
+    owner->memory = NULL;
+    memory->pMemDesc = NULL;
+    memory->KernelVAddr = memory->KernelMapPriv = NvP64_NULL;
+    memory->bRegisteredWithGsp = NV_FALSE;
+    owner->retiring = NV_TRUE;
+    if (m == NULL)
+    {
+        _memRemoveSysmemOwner(owner); return NV_OK;
+    }
+    status = memRetrySysmemOwnersChecked(m->pGpu, NV_FALSE);
+    /* A record may remain reachable from the device/global root. Returning
+     * an error is not a completed free; NVOC may now delete only Memory. */
+    return status;
+}
+
+static NV_STATUS _memRetrySysmemOwnersChecked(OBJGPU *gpu, NvBool terminal,
+                                             NvHandle clientFilter)
+{
+    NV_SYSMEM_LIFETIME *owner, *next;
+    NV_STATUS status;
+    if (!rmapiLockIsWriteOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    if (terminal && (gpu == NULL || !osGpuTerminalShutdownComplete(gpu)))
+        return NV_ERR_INVALID_STATE;
+    for (owner = nvSysmemOwners; owner != NULL; owner = next)
+    {
+        MEMORY_DESCRIPTOR *m = owner->descriptor;
+        next = owner->next;
+        if (clientFilter != 0 && owner->client != clientFilter) continue;
+        if (owner->memory != NULL || m == NULL || m->pGpu != gpu) continue;
+        if (owner->published) return NV_ERR_NOT_SUPPORTED;
+        if (m->Allocated == 0 && memdescGetMemData(m) == NULL &&
+            m->_pIommuMappings == NULL)
+        {
+            /* Before allocation, a plain constructor-created descriptor has
+             * no OS, remote or callback owner to release. Do not destroy an
+             * arbitrary descriptor merely because it has no MemData. */
+            if (owner->remote != NV_SYSMEM_LOCAL || m->RefCount != 1 ||
+                m->DupCount > 1 || m->childDescriptorCnt != 0 ||
+                m->_addressSpace != ADDR_SYSMEM ||
+                memdescIsSubMemoryMemDesc(m) || memdescHasSubDeviceMemDescs(m) ||
+                m->_pInternalMapping != NULL || m->_pStandbyBuffer != NULL ||
+                m->bInvalidateL2OnFree || memdescGetDestroyCallbackList(m) != NULL ||
+                m->_pMemDataReleaseCallback != NULL || memdescIsCarveoutMemory(m))
+                return NV_ERR_NOT_SUPPORTED;
+        }
+        else
+        {
+            status = memdescFreeUnpublishedSysmemChecked(m, NV_FALSE);
+            if (status != NV_OK) return status;
+        }
+        if (terminal)
+        {
+            /* Only never-published failed constructors qualify. Actual
+             * terminal GSP/SEC2 completion ends remote descriptor use. */
+            owner->remote = NV_SYSMEM_REMOTE_RETIRED;
+        }
+        status = _memRetireRemoteSysmemChecked(owner);
+        if (status != NV_OK) return status;
+        if (memdescGetKernelMapping(m) != NvP64_NULL)
+        {
+            memdescUnmap(m, NV_TRUE, memdescGetKernelMapping(m),
+                         memdescGetKernelMappingPriv(m));
+            memdescSetKernelMapping(m, NvP64_NULL);
+            memdescSetKernelMappingPriv(m, NvP64_NULL);
+        }
+        if (m->Allocated == 0 && memdescGetMemData(m) == NULL &&
+            m->_pIommuMappings == NULL)
+            status = NV_OK;
+        else
+        {
+            /* Preserve the real Allocated0 partial-allocation state. */
+            status = memdescFreeUnpublishedSysmemChecked(m, NV_TRUE);
+        }
+        owner->lastError = status;
+        if (status != NV_OK) return status;
+        memdescDestroy(m);
+        _memRemoveSysmemOwner(owner);
+    }
+    return NV_OK;
+}
+
+NV_STATUS memRetrySysmemOwnersChecked(OBJGPU *gpu, NvBool terminal)
+{
+    return _memRetrySysmemOwnersChecked(gpu, terminal, 0);
+}
+
+NV_STATUS memCheckSysmemAncestorFreeChecked(NvHandle client, NvHandle handle)
+{
+    NV_SYSMEM_LIFETIME *owner;
+    NV_STATUS status;
+    NvBool retryCpu = NV_FALSE;
+    if (!rmapiLockIsOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    for (owner = nvSysmemOwners; owner != NULL; owner = owner->next)
+        if (owner->client == client && owner->memory == NULL &&
+            owner->descriptor != NULL && owner->descriptor->pGpu == NULL &&
+            (handle == client || handle == owner->parent))
+            retryCpu = NV_TRUE;
+    if (retryCpu)
+    {
+        status = _memRetrySysmemOwnersChecked(NULL, NV_FALSE, client);
+        if (status != NV_OK) return status;
+    }
+    for (owner = nvSysmemOwners; owner != NULL; owner = owner->next)
+        if (owner->client == client && (handle == client || handle == owner->parent) &&
+            (owner->memory == NULL ||
+            (owner->retiring && !owner->published)))
+            return NV_ERR_STATE_IN_USE;
+    return NV_OK;
+}
+
+NV_STATUS memCheckSysmemClientFreeChecked(NvHandle client)
+{
+    return memCheckSysmemAncestorFreeChecked(client, client);
+}
+
+NV_STATUS memCheckSysmemDeviceEmptyChecked(OBJGPU *gpu)
+{
+    NV_SYSMEM_LIFETIME *owner;
+    nv_priv_t *device = NV_GET_NV_PRIV(NV_GET_NV_STATE(gpu));
+    /* NoDevice OS allocations select an attached dip, without a GPU in the
+     * memdesc. Until a per-dip RM ownership interface exists, keep every
+     * device attached while any such live/failed-constructor owner remains.
+     * Normal successful NoDevice frees remove the reservation. */
+    for (owner = nvSysmemOwners; owner != NULL; owner = owner->next)
+        if (owner->device == NULL) return NV_ERR_STATE_IN_USE;
+    return device != NULL && device->sysmem_owners != NULL ?
+           NV_ERR_STATE_IN_USE : NV_OK;
+}
+
+void memCommitSysmemResourceChecked(RsResourceRef *ref)
+{
+    Memory *memory = dynamicCast(ref->pResource, Memory);
+    if (memory != NULL) memPublishSysmemLifetimeChecked(memory);
+}
+
+/* Declaration of the checked metadata-only companion defined below. */
+static NV_STATUS _memDestructCommonWithDeviceChecked(Memory *);
+
+NV_STATUS memAbortSysmemResourceChecked(RsResourceRef *ref, NvBool *transferred)
+{
+    Memory *memory = dynamicCast(ref->pResource, Memory);
+    NV_SYSMEM_LIFETIME *owner;
+    NV_STATUS status;
+    *transferred = NV_TRUE;
+    if (memory == NULL || (owner = _memSysmemOwner(memory)) == NULL)
+        return NV_OK;
+    *transferred = NV_FALSE;
+    if (!rmapiLockIsWriteOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    if (owner->published) return NV_ERR_NOT_SUPPORTED;
+    owner->retiring = NV_TRUE;
+    /* After class success but before resource-server commit, the btree can
+     * be linked even though parent indexing/rights grant subsequently fails.
+     * Validate the selected exclusive shape before removing that metadata.
+     * A rejected shape keeps the actual resource/ref/device owner alive. */
+    status = memPrepareSysmemFreeChecked(ref, NV_FALSE);
+    if (status != NV_OK) return status;
+    if (memory->bConstructed && memory->pDevice != NULL)
+    {
+        status = _memDestructCommonWithDeviceChecked(memory);
+        if (status != NV_OK) return status;
+    }
+    memory->bConstructed = NV_FALSE;
+    status = memAbortSysmemCtorChecked(memory, memory->pMemDesc);
+    *transferred = memory->pMemDesc == NULL;
+    return status;
+}
+#endif
+
+#if defined(NV_SUNOS)
+/* SPDX-License-Identifier: MIT */
+static NV_STATUS _memDetachSysmemNotifierChecked(Memory *memory, NvBool release)
+{
+    OBJGPU *gpu = memory->pGpu;
+    NvU32 i;
+    if (gpu == NULL) return NV_OK;
+    /* gpuNotifySubDeviceEvent acquires this lock before incrementing the
+     * active notification count. Check and clear under that SAME lock. This
+     * is CPU-reader exclusion only, never a GPU/DMA completion predicate. */
+    portSyncSpinlockAcquire(gpu->pSubdeviceBackReferencesLock);
+    for (i = 0; i < gpu->numSubdeviceBackReferences; ++i)
+    {
+        Subdevice *sub = gpu->pSubdeviceBackReferences[i];
+        if (sub != NULL && sub->pNotifierMemory == memory &&
+            portAtomicOrU32(&sub->notificationRefCount, 0) != 0)
+        {
+            portSyncSpinlockRelease(gpu->pSubdeviceBackReferencesLock);
+            return NV_ERR_STATE_IN_USE;
+        }
+    }
+    if (release)
+        for (i = 0; i < gpu->numSubdeviceBackReferences; ++i)
+        {
+            Subdevice *sub = gpu->pSubdeviceBackReferences[i];
+            if (sub != NULL && sub->pNotifierMemory == memory)
+            {
+                sub->hNotifierMemory = NV01_NULL_OBJECT;
+                sub->pNotifierMemory = NULL;
+            }
+        }
+    portSyncSpinlockRelease(gpu->pSubdeviceBackReferencesLock);
+    return NV_OK;
+}
+
+/* SPDX-License-Identifier: MIT */
 NV_STATUS
 memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
 {
     Memory *memory = dynamicCast(ref->pResource, Memory);
     MEMORY_DESCRIPTOR *m;
+    NV_SYSMEM_LIFETIME *owner;
+    NV_STATUS status;
+    NODE *node;
     if (memory == NULL || (m = memory->pMemDesc) == NULL ||
-        m->_addressSpace != ADDR_SYSMEM || m->Allocated == 0)
+        m->_addressSpace != ADDR_SYSMEM)
         return NV_OK;
-    if (ref->internalClassId != classId(SystemMemory) &&
-        ref->internalClassId != classId(NoDeviceMemory))
-        return NV_ERR_NOT_SUPPORTED;
-    /* Leave all rejected resources linked and valid; no destructive action
-     * has happened in the generic resource server yet. */
-    if (memory->pGpu != m->pGpu || memory->bRegisteredWithGsp ||
-        memory->bRpcAlloc || memory->KernelVAddr != NvP64_NULL ||
-        memory->pHwResource != NULL || !memory->bConstructed ||
-        (m->pGpu != NULL && (IS_VIRTUAL(m->pGpu) || IS_FW_CLIENT(m->pGpu))) ||
+    owner = _memSysmemOwner(memory);
+    if (owner == NULL)
+    {
+        /* Keep all other legacy shapes blocked, including allocated-zero
+         * descriptors that still own MemData after an allocator abort. */
+        return (m->Allocated == 0 && memdescGetMemData(m) == NULL &&
+                m->_pIommuMappings == NULL) ?
+               NV_OK : NV_ERR_NOT_SUPPORTED;
+    }
+    if (!rmapiLockIsWriteOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    if (owner->released) return NV_OK;
+    if (owner->descriptor != m || memory->pGpu != m->pGpu ||
+        memory->bRpcAlloc || staticCast(memory, RmResource)->bRpcFree ||
+        memory->pHwResource != NULL ||
+        memory->vgpuNsIntr.isSemaMemValidationEnabled ||
+        (ref->internalClassId != classId(SystemMemory) &&
+         ref->internalClassId != classId(NoDeviceMemory)) ||
         listCount(&ref->cpuMappings) != 0 || listCount(&ref->backRefs) != 0 ||
         mapCount(&ref->interMappingContextMap) != 0 ||
         listCount(&ref->interBackRefsMappable) != 0 ||
@@ -239,8 +636,56 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
         multimapCountItems(&ref->depRefMap) != 0 ||
         multimapCountItems(&ref->depBackRefMap) != 0)
         return NV_ERR_NOT_SUPPORTED;
-    return memdescFreeSysmemChecked(m, release);
+    if (m->pGpu != NULL)
+    {
+        if (!IsTU102(m->pGpu) || IS_VIRTUAL(m->pGpu) ||
+            !IS_FW_CLIENT(m->pGpu) || gpuIsCCFeatureEnabled(m->pGpu) ||
+            !memory->bConstructed || memory->pDevice == NULL ||
+            (!rmGpuLockIsOwner() && !rmDeviceGpuLockIsOwner(m->pGpu->gpuInstance)))
+            return NV_ERR_NOT_SUPPORTED;
+        /* The later void metadata destructor has no fallible allocation for
+         * this no-HW-resource, single-node/single-dup supported shape. */
+        status = btreeSearch(memory->Node.keyStart, &node,
+                             memory->pDevice->DevMemoryTable);
+        if (status != NV_OK || node != &memory->Node || m->DupCount != 1 ||
+            memory->dupListItem.pNext != memory ||
+            memory->dupListItem.pPrev != memory)
+            return NV_ERR_NOT_SUPPORTED;
+    }
+    else if (!memdescGetFlag(m, MEMDESC_FLAGS_CPU_ONLY) ||
+             memory->bRegisteredWithGsp || owner->remote != NV_SYSMEM_LOCAL)
+        return NV_ERR_NOT_SUPPORTED;
+    if ((memory->KernelVAddr != memdescGetKernelMapping(m)) ||
+        (memory->KernelMapPriv != memdescGetKernelMappingPriv(m)))
+        return NV_ERR_NOT_SUPPORTED;
+    if (memory->bRegisteredWithGsp &&
+        owner->remote != NV_SYSMEM_REMOTE_REGISTERED)
+        return NV_ERR_INVALID_STATE;
+    status = _memDetachSysmemNotifierChecked(memory, NV_FALSE);
+    if (status != NV_OK) return status;
+    status = memdescFreeSysmemChecked(m, NV_FALSE);
+    if (status != NV_OK || !release) return status;
+    /* API/client/GPU locks exclude new maps during this transition. After
+     * a failed cleanup the resource remains linked, but use/copy/map gates
+     * reject it and only the real free retry may finish it. */
+    owner->retiring = NV_TRUE;
+    status = _memRetireRemoteSysmemChecked(owner);
+    if (status != NV_OK) return status;
+    status = _memDetachSysmemNotifierChecked(memory, NV_TRUE);
+    if (status != NV_OK) return status;
+    if (memory->KernelVAddr != NvP64_NULL)
+    {
+        memdescUnmap(m, NV_TRUE, memory->KernelVAddr, memory->KernelMapPriv);
+        memory->KernelVAddr = memory->KernelMapPriv = NvP64_NULL;
+        memdescSetKernelMapping(m, NvP64_NULL);
+        memdescSetKernelMappingPriv(m, NvP64_NULL);
+    }
+    status = memdescFreeSysmemChecked(m, NV_TRUE);
+    owner->lastError = status;
+    if (status == NV_OK) owner->released = NV_TRUE;
+    return status;
 }
+
 #endif
 
 void
@@ -312,6 +757,12 @@ memDestruct_IMPL
 memDestructDone:
 #endif
 
+#if defined(NV_SUNOS)
+    {
+        NV_SYSMEM_LIFETIME *owner = _memSysmemOwner(pMemory);
+        if (owner != NULL && owner->released) _memRemoveSysmemOwner(owner);
+    }
+#endif
     // if the allocation is RPC-ed, free using RPC
     if (pMemory->bRpcAlloc && (IS_VIRTUAL(pGpu) || IS_FW_CLIENT(pGpu)))
     {
@@ -619,10 +1070,17 @@ memConstructCommon_IMPL
     pMemory->Node.keyEnd = RES_GET_HANDLE(pMemory);
     pMemory->Node.Data = pMemory;
 
+#if defined(NV_SUNOS)
+    if (!memHasSysmemLifetimeChecked(pMemory))
+    {
+#endif
     status = btreeInsert(&pMemory->Node, &pMemory->pDevice->DevMemoryTable);
     if (status != NV_OK)
         goto done;
 
+#if defined(NV_SUNOS)
+    }
+#endif
     // Make GSP-RM aware of the memory descriptor so it can be used there
     if (FLD_TEST_DRF(OS32, _ATTR2, _REGISTER_MEMDESC_TO_PHYS_RM, _TRUE, attr2))
     {
@@ -631,6 +1089,15 @@ memConstructCommon_IMPL
             goto done;
     }
 
+#if defined(NV_SUNOS)
+    if (memHasSysmemLifetimeChecked(pMemory))
+    {
+    status = btreeInsert(&pMemory->Node, &pMemory->pDevice->DevMemoryTable);
+    if (status != NV_OK)
+        goto done;
+
+    }
+#endif
     // Initialize the circular list item for tracking dup/sharing of pMemDesc
     pMemory->dupListItem.pNext = pMemory->dupListItem.pPrev = pMemory;
 
@@ -678,6 +1145,11 @@ memRegisterWithGsp_IMPL
 
     pMemDesc = pMemory->pMemDesc;
 
+#if defined(NV_SUNOS)
+    NV_SYSMEM_LIFETIME *owner = _memSysmemOwner(pMemory);
+    if (owner != NULL && owner->retiring) return NV_ERR_STATE_IN_USE;
+    if (owner != NULL && !rmapiLockIsWriteOwner()) return NV_ERR_INVALID_LOCK_STATE;
+#endif
     // Check: memory already registered
     if (pMemory->bRegisteredWithGsp)
     {
@@ -704,6 +1176,16 @@ memRegisterWithGsp_IMPL
                                                              pMemory->Attr2,
                                                              pMemory->Flags,
                                                              &os02Flags));
+#if defined(NV_SUNOS)
+    if (memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM)
+    {
+        if (owner == NULL || owner->retiring || owner->descriptor != pMemDesc ||
+            (!rmGpuLockIsOwner() && !rmDeviceGpuLockIsOwner(pGpu->gpuInstance)))
+            return NV_ERR_NOT_SUPPORTED;
+        if (owner->remote != NV_SYSMEM_LOCAL) return NV_ERR_STATE_IN_USE;
+        owner->remote = NV_SYSMEM_REMOTE_UNCERTAIN;
+    }
+#endif
     NV_RM_RPC_ALLOC_MEMORY(pGpu,
                            pClient->hClient,
                            hParent,
@@ -717,6 +1199,9 @@ memRegisterWithGsp_IMPL
     {
         // Mark memory as registered in GSP
         pMemory->bRegisteredWithGsp = NV_TRUE;
+#if defined(NV_SUNOS)
+        if (owner != NULL) owner->remote = NV_SYSMEM_REMOTE_REGISTERED;
+#endif
     }
 
     return status;
@@ -765,6 +1250,142 @@ _memUnregisterFromGsp
     }
 }
 
+#if defined(NV_SUNOS)
+static NV_STATUS
+_memDestructCommonWithDeviceChecked
+(
+    Memory *pMemory
+)
+{
+    NvHandle               hMemory = RES_GET_HANDLE(pMemory);
+    OBJGPU                *pGpu = pMemory->pGpu;
+    Device                *pDevice = pMemory->pDevice;
+    RsResourceRef         *pDeviceRef = RES_GET_REF(pDevice);
+    NvHandle               hDevice = RES_GET_HANDLE(pDevice);
+    Subdevice             *pSubDeviceInfo;
+    DispCommon            *pDispCommon;
+    RsClient              *pRsClient = RES_GET_CLIENT(pMemory);
+    NV_STATUS              status = NV_OK;
+    RS_ITERATOR            subDevIt;
+    FB_ALLOC_INFO         *pFbAllocInfo       = NULL;
+    FB_ALLOC_PAGE_FORMAT  *pFbAllocPageFormat = NULL;
+
+    gpuSetThreadBcState(pGpu, pMemory->bBcResource);
+
+    subDevIt = clientRefIter(pRsClient, pDeviceRef, classId(Subdevice), RS_ITERATE_CHILDREN, NV_TRUE);
+    while (clientRefIterNext(pRsClient, &subDevIt))
+    {
+         pSubDeviceInfo = dynamicCast(subDevIt.pResourceRef->pResource, Subdevice);
+
+         if (hMemory == pSubDeviceInfo->hNotifierMemory)
+         {
+             pSubDeviceInfo->hNotifierMemory = NV01_NULL_OBJECT;
+             pSubDeviceInfo->pNotifierMemory = NULL;
+         }
+    }
+
+    dispcmnGetByDevice(pRsClient, hDevice, &pDispCommon);
+
+    //
+    // Release any FB HW resources
+    //
+    if (pMemory->pHwResource && --pMemory->pHwResource->refCount == 0)
+    {
+        if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
+        {
+            MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+
+            pFbAllocInfo = portMemAllocNonPaged(sizeof(FB_ALLOC_INFO));
+            if (pFbAllocInfo == NULL)
+            {
+                NV_ASSERT(0);
+                status = NV_ERR_NO_MEMORY;
+                goto done;
+            }
+
+            pFbAllocPageFormat = portMemAllocNonPaged(sizeof(FB_ALLOC_PAGE_FORMAT));
+            if (pFbAllocPageFormat == NULL) {
+                NV_ASSERT(0);
+                status = NV_ERR_NO_MEMORY;
+                goto done;
+            }
+
+            portMemSet(pFbAllocInfo, 0, sizeof(FB_ALLOC_INFO));
+            portMemSet(pFbAllocPageFormat, 0, sizeof(FB_ALLOC_PAGE_FORMAT));
+            pFbAllocInfo->pageFormat = pFbAllocPageFormat;
+
+            pFbAllocInfo->pageFormat->type = pMemory->Type;
+            pFbAllocInfo->pageFormat->attr = pMemory->Attr;
+            pFbAllocInfo->pageFormat->attr2 = pMemory->Attr2;
+            pFbAllocInfo->hwResId = memdescGetHwResId(pMemory->pMemDesc);
+            pFbAllocInfo->size = pMemory->Length;
+            pFbAllocInfo->format = memdescGetPteKind(pMemory->pMemDesc);
+            pFbAllocInfo->hClient = pRsClient->hClient;
+            pFbAllocInfo->hDevice = hDevice;
+
+            //
+            // Note that while freeing duped memory under a device, the
+            // device may not be the memory owning device. Hence, always use
+            // memory owning device (pMemDesc->pGpu) to free HW resources.
+            //
+            if (pMemory->pHwResource->isVgpuHostAllocated)
+            {
+                //
+                // vGPU:
+                //
+                // Since vGPU does all real hardware management in the
+                // host, if we are in guest OS (where IS_VIRTUAL(pGpu) is true),
+                // do an RPC to the host to do the hardware update.
+                //
+                NV_RM_RPC_MANAGE_HW_RESOURCE_FREE(pMemory->pMemDesc->pGpu,
+                        RES_GET_CLIENT_HANDLE(pMemory),
+                        RES_GET_HANDLE(pDevice),
+                        RES_GET_HANDLE(pMemory),
+                        NVOS32_DELETE_RESOURCES_ALL,
+                        status);
+            }
+            else
+            {
+                status = memmgrFreeHwResources(pMemory->pMemDesc->pGpu, pMemoryManager, pFbAllocInfo);
+            }
+            NV_ASSERT(status == NV_OK);
+        }
+
+        portMemFree(pMemory->pHwResource);
+        pMemory->pHwResource = NULL;
+    }
+
+    NV_ASSERT_OK_OR_GOTO(status, btreeUnlink(&pMemory->Node, &pDevice->DevMemoryTable), done);
+
+    pMemory->pMemDesc->DupCount--;
+
+    // Choose the new owner
+    if (pMemory->isMemDescOwner)
+    {
+        (pMemory->dupListItem.pNext)->isMemDescOwner = NV_TRUE;
+    }
+    // Remove from circular list tracking dup/sharing of pMemDesc
+    pMemory->dupListItem.pPrev->dupListItem.pNext = pMemory->dupListItem.pNext;
+    pMemory->dupListItem.pNext->dupListItem.pPrev = pMemory->dupListItem.pPrev;
+    pMemory->dupListItem.pNext = pMemory->dupListItem.pPrev = NULL;
+
+    pMemory->bConstructed = NV_FALSE;
+
+done:
+    portMemFree(pFbAllocPageFormat);
+    portMemFree(pFbAllocInfo);
+
+    // The unmap call(s) above may have changed the broadcast state so restore it here
+    gpuSetThreadBcState(pGpu, pMemory->bBcResource);
+    return status;
+}
+
+static void _memDestructCommonWithDevice(Memory *memory)
+{
+    NV_STATUS status = _memDestructCommonWithDeviceChecked(memory);
+    NV_ASSERT(status == NV_OK);
+}
+#else
 static void
 _memDestructCommonWithDevice
 (
@@ -892,6 +1513,7 @@ done:
     // The unmap call(s) above may have changed the broadcast state so restore it here
     gpuSetThreadBcState(pGpu, pMemory->bBcResource);
 }
+#endif
 
 void
 memDestructCommon_IMPL
@@ -1017,6 +1639,10 @@ memIsReady_IMPL
     NvBool  bCopyConstructorContext
 )
 {
+#if defined(NV_SUNOS)
+    NV_STATUS status = memCheckSysmemUseChecked(RES_GET_REF(pMemory));
+    if (status != NV_OK) return status;
+#endif
     if (pMemory->pMemDesc == NULL)
         return NV_ERR_INVALID_OBJECT;
 
@@ -1061,6 +1687,9 @@ memCopyConstruct_IMPL
     RsResourceRef     *pSrcParentRef = pSrcRef->pParentRef;
     RsResourceRef     *pDstParentRef = pDstRef->pParentRef;
 
+#if defined(NV_SUNOS)
+    if (memHasSysmemLifetimeChecked(pMemorySrc)) return NV_ERR_NOT_SUPPORTED;
+#endif
     NV_ASSERT_OR_RETURN(pSrcParentRef != NULL, NV_ERR_INVALID_OBJECT_PARENT);
     NV_ASSERT_OR_RETURN(pDstParentRef != NULL, NV_ERR_INVALID_OBJECT_PARENT);
     NV_ASSERT_OR_RETURN(pMemorySrc != NULL, NV_ERR_INVALID_OBJECT_HANDLE);
@@ -1420,3 +2049,11 @@ memSetGpuCacheSnoop_IMPL
 
     return status;
 }
+
+#if defined(NV_SUNOS)
+void memCompleteNoDeviceDestroyChecked(Memory *memory)
+{
+    NV_SYSMEM_LIFETIME *owner = _memSysmemOwner(memory);
+    if (owner != NULL && owner->released) _memRemoveSysmemOwner(owner);
+}
+#endif

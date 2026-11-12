@@ -1398,3 +1398,7 @@ NvBool NV_API_CALL nv_execution_quiesced(nv_state_t *);
 NV_STATUS NV_API_CALL rm_shutdown_adapter_checked(nvidia_stack_t *, nv_state_t *);
 NV_STATUS NV_API_CALL nv_cleanup_retry(nv_state_t *);
 #endif
+
+#if defined(NV_SUNOS)
+NvBool NV_API_CALL rm_sysmem_owners_pending(void);
+#endif

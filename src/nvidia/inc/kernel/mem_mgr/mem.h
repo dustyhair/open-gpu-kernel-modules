@@ -5,3 +5,23 @@
 #if defined(NV_SUNOS)
 NV_STATUS memPrepareSysmemFreeChecked(RsResourceRef *, NvBool);
 #endif
+
+#if defined(NV_SUNOS)
+NV_STATUS memBeginSysmemLifetimeChecked(Memory *);
+NvBool memHasSysmemLifetimeChecked(Memory *);
+void memTrackSysmemDescriptorChecked(Memory *, MEMORY_DESCRIPTOR *);
+void memPublishSysmemLifetimeChecked(Memory *);
+NV_STATUS memAbortSysmemCtorChecked(Memory *, MEMORY_DESCRIPTOR *);
+NV_STATUS memRetrySysmemOwnersChecked(OBJGPU *, NvBool);
+NV_STATUS memCheckSysmemDeviceEmptyChecked(OBJGPU *);
+NV_STATUS memCheckSysmemHandleChecked(NvHandle, NvHandle, NvBool);
+NV_STATUS memCheckSysmemClientFreeChecked(NvHandle);
+NV_STATUS memCheckSysmemAncestorFreeChecked(NvHandle, NvHandle);
+NV_STATUS memCheckSysmemUseChecked(RsResourceRef *);
+void memCommitSysmemResourceChecked(RsResourceRef *);
+NV_STATUS memAbortSysmemResourceChecked(RsResourceRef *, NvBool *);
+#endif
+
+#if defined(NV_SUNOS)
+void memCompleteNoDeviceDestroyChecked(Memory *);
+#endif

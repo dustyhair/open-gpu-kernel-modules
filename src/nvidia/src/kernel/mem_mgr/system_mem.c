@@ -138,8 +138,8 @@ _sysmemGetNextSmallestPageSize
  * @return 'NV_ERR_INSUFFICIENT_RESOURCES'
  *     Not enough available resources to satisfy allocation request.
  */
-NV_STATUS
-sysmemConstruct_IMPL
+static NV_STATUS
+_sysmemConstructCore
 (
     SystemMemory *pSystemMemory,
     CALL_CONTEXT *pCallContext,
@@ -271,6 +271,10 @@ sysmemConstruct_IMPL
         // Memdesc should be allocated by now.
         NV_ASSERT_OR_RETURN(pAllocRequest->pMemDesc, NV_ERR_INVALID_STATE);
         pMemDesc = pAllocRequest->pMemDesc;
+#if defined(NV_SUNOS)
+        memTrackSysmemDescriptorChecked(pMemory, pMemDesc);
+        if (memHasSysmemLifetimeChecked(pMemory)) bRetry = NV_FALSE;
+#endif
 
         // Copy final heap size back to client struct
         sizeOut = pMemDesc->Size;
@@ -516,6 +520,18 @@ sysmemConstruct_IMPL
             rmStatus = NV_ERR_NOT_SUPPORTED; goto failed_free_memdesc);
     }
 
+#if defined(NV_SUNOS)
+    if (memHasSysmemLifetimeChecked(pMemory))
+    {
+        pMemory->pMemDesc = pMemDesc;
+        pMemory->Length = pMemDesc->Size;
+        if (pAllocData->type == NVOS32_TYPE_NOTIFIER)
+        {
+            rmStatus = memCreateKernelMapping(pMemory, NV_PROTECT_READ_WRITE, NV_FALSE);
+            if (rmStatus != NV_OK) goto failed_free_memdesc;
+        }
+    }
+#endif
     NV_CHECK_OK_OR_GOTO(rmStatus, LEVEL_INFO,
         memConstructCommon(pMemory, pAllocRequest->classNum, flags, pMemDesc, 0,
                            NULL, pAllocData->attr, pAllocData->attr2, 0, 0,
@@ -526,7 +542,11 @@ sysmemConstruct_IMPL
     // We need to force a kernel mapping of system memory-backed notifiers
     // allocated in this path.
     //
-    if (pAllocData->type == NVOS32_TYPE_NOTIFIER)
+    if (pAllocData->type == NVOS32_TYPE_NOTIFIER
+#if defined(NV_SUNOS)
+        && !memHasSysmemLifetimeChecked(pMemory)
+#endif
+       )
     {
         NV_CHECK_OK_OR_GOTO(rmStatus, LEVEL_ERROR,
             memCreateKernelMapping(pMemory, NV_PROTECT_READ_WRITE, NV_FALSE),
@@ -590,8 +610,14 @@ sysmemConstruct_IMPL
 
 // Resource cleanup on failure
 failed_destruct_common:
+#if defined(NV_SUNOS)
+    if (memHasSysmemLifetimeChecked(pMemory)) goto checked_failure;
+#endif
     memDestructCommon(pMemory);
 failed_free_memdesc:
+#if defined(NV_SUNOS)
+    if (memHasSysmemLifetimeChecked(pMemory)) goto checked_failure;
+#endif
     if (bLockAcquired)
     {
         // UNLOCK: release GPUs lock
@@ -600,14 +626,56 @@ failed_free_memdesc:
 
     memdescFree(pMemDesc);
 failed_free_scanout_carveout:
+#if defined(NV_SUNOS)
+    if (memHasSysmemLifetimeChecked(pMemory)) goto checked_failure;
+#endif
     if (memdescGetFlag(pMemDesc, MEMDESC_FLAGS_ALLOC_FROM_SCANOUT_CARVEOUT)) {
         memmgrFreeScanoutCarveoutRegionResources(GPU_GET_MEMORY_MANAGER(pGpu),
                                                  memdescGetPte(pMemDesc, AT_CPU, 0));
     }
 failed_destroy_memdesc:
+#if defined(NV_SUNOS)
+    if (memHasSysmemLifetimeChecked(pMemory)) goto checked_failure;
+#endif
     memdescDestroy(pMemDesc);
 
     return rmStatus;
+#if defined(NV_SUNOS)
+checked_failure:
+    if (bLockAcquired) rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
+    return rmStatus;
+#endif
+}
+
+NV_STATUS sysmemConstruct_IMPL(SystemMemory *sysmem, CALL_CONTEXT *context,
+                               RS_RES_ALLOC_PARAMS_INTERNAL *params)
+{
+#if defined(NV_SUNOS)
+    Memory *memory = staticCast(sysmem, Memory);
+    NV_STATUS status, cleanup;
+    if (!RS_IS_COPY_CTOR(params) && memory->pGpu != NULL &&
+        IsTU102(memory->pGpu) && IS_FW_CLIENT(memory->pGpu) &&
+        !IS_VIRTUAL(memory->pGpu))
+    {
+        NV_MEMORY_ALLOCATION_PARAMS *a = params->pAllocParams;
+        /* Exact TU102 published PITCH kind is 0. Compression/ZBC/HW-resource
+         * ownership is a different destructor contract, rejected before the
+         * HMM allocator can reserve it. */
+        if (a == NULL || a->format != 0 ||
+            DRF_VAL(OS32, _ATTR, _COMPR, a->attr) != NVOS32_ATTR_COMPR_NONE)
+            return NV_ERR_NOT_SUPPORTED;
+        status = memBeginSysmemLifetimeChecked(memory);
+        if (status != NV_OK) return status;
+        status = _sysmemConstructCore(sysmem, context, params);
+        if (status != NV_OK)
+        {
+            cleanup = memAbortSysmemCtorChecked(memory, NULL);
+            if (cleanup != NV_OK) return cleanup;
+        }
+        return status;
+    }
+#endif
+    return _sysmemConstructCore(sysmem, context, params);
 }
 
 NV_STATUS
@@ -918,6 +986,9 @@ failed:
 void sysmemDestruct_IMPL(SystemMemory *pSystemMemory)
 {
     Memory             *pMemory        = staticCast(pSystemMemory, Memory);
+#if defined(NV_SUNOS)
+    if (pMemory->pMemDesc == NULL) return;
+#endif
     MEMORY_DESCRIPTOR  *pMemDesc       = pMemory->pMemDesc;
     OBJGPU             *pGpu           = pMemory->pMemDesc->pGpu;
     MemoryManager      *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);

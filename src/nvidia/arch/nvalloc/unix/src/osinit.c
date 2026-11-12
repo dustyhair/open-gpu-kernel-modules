@@ -60,6 +60,9 @@
 #include "liblogdecode.h"
 
 #include <mem_mgr/virt_mem_mgr.h>
+#if defined(NV_SUNOS)
+#include <mem_mgr/mem.h>
+#endif
 #include <virtualization/kernel_vgpu_mgr.h>
 
 #include <rmosxfac.h>
@@ -2476,6 +2479,10 @@ NV_STATUS osPrepareGpuShutdownChecked(OBJGPU *pGpu)
             return NV_ERR_NOT_SUPPORTED;
         status = kgspAbortBootArgsUnpublished_TU102(pGpu, GPU_GET_KERNEL_GSP(pGpu));
         if (status != NV_OK) return status;
+        status = memRetrySysmemOwnersChecked(pGpu, NV_FALSE);
+        if (status != NV_OK) return status;
+        status = memCheckSysmemDeviceEmptyChecked(pGpu);
+        if (status != NV_OK) return status;
         return nv_cleanup_retry(nv);
     }
     if (!nvp->shutdown_terminal)
@@ -2487,6 +2494,10 @@ NV_STATUS osPrepareGpuShutdownChecked(OBJGPU *pGpu)
     }
     /* Only the actual terminal chain records this phase. Retried OS-owned
      * unbind/cache work must complete before deleting any RM engine owner. */
+    status = memRetrySysmemOwnersChecked(pGpu, NV_TRUE);
+    if (status != NV_OK) return status;
+    status = memCheckSysmemDeviceEmptyChecked(pGpu);
+    if (status != NV_OK) return status;
     status = nv_cleanup_retry(nv);
     if (status != NV_OK) return status;
     return kgspReleaseRetiredBootRoots_TU102(pGpu, GPU_GET_KERNEL_GSP(pGpu));
@@ -2533,6 +2544,14 @@ NV_STATUS RmPrepareShutdownAdapterChecked(nv_state_t *nv)
         return NV_ERR_NOT_SUPPORTED;
     status = gpumgrThreadEnableExpandedGpuVisibility();
     if (status != NV_OK) return status;
+    /* Retry only aborted, never-published sysmem owners while GSP is alive.
+     * A failed RPC/OS release returns before private client/device deletion. */
+    status = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DESTROY);
+    if (status != NV_OK) goto visibility;
+    status = memRetrySysmemOwnersChecked(NULL, NV_FALSE);
+    if (status == NV_OK) status = memRetrySysmemOwnersChecked(pGpu, NV_FALSE);
+    rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+    if (status != NV_OK) goto visibility;
     /* The private client owns RPC objects, not the KernelGsp/engine objects.
      * Its successful Free must run while the remote RM is still available. */
     if (!nvp->shutdown_clients_done)

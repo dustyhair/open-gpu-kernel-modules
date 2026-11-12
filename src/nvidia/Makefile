@@ -164,6 +164,7 @@ ifeq ($(TARGET_OS),SunOS)
   NV_KERNEL_O_LDFLAGS += --undefined=rm_init_adapter_checked
   NV_KERNEL_O_LDFLAGS += --undefined=rm_prepare_shutdown_adapter_checked
   NV_KERNEL_O_LDFLAGS += --undefined=rm_shutdown_adapter_checked
+  NV_KERNEL_O_LDFLAGS += --undefined=rm_sysmem_owners_pending
 endif
 
 ifeq ($(TARGET_ARCH),x86_64)

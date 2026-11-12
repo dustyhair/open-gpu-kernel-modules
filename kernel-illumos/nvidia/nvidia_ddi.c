@@ -32,6 +32,9 @@
  */
 
 #include "nv-illumos.h"
+/* Real RM companion, retained by the SunOS-only export root. The frontend
+ * uses kernel-open/common/inc/nv.h, not RM's private nv.h include route. */
+extern NvBool NV_API_CALL rm_sysmem_owners_pending(void);
 #include "nv-console-range.h"
 #include "nv-reg.h"
 
@@ -894,7 +897,7 @@ _fini(void)
     int rc;
     if (!nv_driver_unregistered)
     {
-        if (nv_umem_busy() || nv_pending_retry(NULL) != NV_OK || nv_pending_exists(NULL))
+        if (rm_sysmem_owners_pending() || nv_umem_busy() || nv_pending_retry(NULL) != NV_OK || nv_pending_exists(NULL))
             return EBUSY;
         rc = mod_remove(&nvidia_modlinkage);
         if (rc != 0) return rc;

@@ -25,6 +25,9 @@
 #include "nvlog_inc.h"
 #include "resserv/resserv.h"
 #include "resserv/rs_client.h"
+#if defined(NV_SUNOS) && !RS_STANDALONE
+#include "mem_mgr/mem.h"
+#endif
 #include "resserv/rs_server.h"
 
 #if !(RS_STANDALONE)
@@ -647,6 +650,9 @@ _clientAllocResourceHelper
 )
 {
     NV_STATUS       status;
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    NvBool sysmemSelected = NV_FALSE;
+#endif
     NvHandle        hResource = *phResource;
     NvU32           depth = 0;
     RsResource     *pResource = NULL;
@@ -729,6 +735,9 @@ _clientAllocResourceHelper
             goto fail;
     }
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    memCommitSysmemResourceChecked(pResourceRef);
+#endif
     *phResource = hResource;
 
     return NV_OK;
@@ -741,6 +750,18 @@ fail:
         RS_RES_FREE_PARAMS_INTERNAL params;
         pOldContext = NULL;
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
+        NvBool transferred;
+        sysmemSelected = memHasSysmemLifetimeChecked(dynamicCast(pResource, Memory));
+        NV_STATUS cleanup = memAbortSysmemResourceChecked(pResourceRef, &transferred);
+        if (!transferred)
+        {
+            /* The resourceMap/ref and device-held owner are still real.
+             * Do not destroy either metadata owner after a rejected transfer. */
+            return cleanup;
+        }
+        if (cleanup != NV_OK) status = cleanup;
+#endif
         // First undo dependency tracking since it might access the resource
         _refRemoveAllDependencies(pResourceRef);
 
@@ -764,6 +785,11 @@ fail:
         {
             NV_PRINTF(LEVEL_ERROR, "Failed to set call context! Error: 0x%x\n",
                 callContextStatus);
+#if defined(NV_SUNOS) && !RS_STANDALONE
+            /* Keep the resourceMap/ref if metadata deletion cannot run.
+             * Transferred backing remains separately device-owned. */
+            if (sysmemSelected) return callContextStatus;
+#endif
         }
 
     }
@@ -776,6 +802,9 @@ fail:
         }
 
         clientDestructResourceRef(pClient, pServer, pResourceRef, pParams->pLockInfo, pParams->pSecInfo);
+#if defined(NV_SUNOS) && !RS_STANDALONE
+        if (sysmemSelected) pParams->pResourceRef = NULL;
+#endif
     }
 
     return status;

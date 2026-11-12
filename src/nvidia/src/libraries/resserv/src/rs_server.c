@@ -33,6 +33,9 @@
 #if !RS_STANDALONE
 #include "os/os.h"
 #include "rmapi/resource.h"
+#if defined(NV_SUNOS)
+#include "mem_mgr/mem.h"
+#endif
 #endif
 
 // Describes types of clients to find when getting client entries
@@ -635,6 +638,10 @@ serverAllocClient
         goto done;
     }
 
+#if defined(NV_SUNOS)
+    status = memCheckSysmemHandleChecked(hClient, hClient, NV_TRUE);
+    if (status != NV_OK) goto done;
+#endif
     // Automatically allocate client proxy resource
     status = clientAllocResource(pClient, pServer, pParams);
     if (status != NV_OK)
@@ -908,6 +915,10 @@ serverAllocResourceUnderLock
     if (status != NV_OK)
         goto done;
 
+#if defined(NV_SUNOS)
+    status = memCheckSysmemHandleChecked(pParams->hClient, hResource, NV_FALSE);
+    if (status != NV_OK) goto done;
+#endif
     pParams->hResource = hResource;
     pParams->hParent = (pParams->hParent == 0) ? pParams->hClient : pParams->hParent;
     status = clientAllocResource(pClient, pServer, pParams);
@@ -1573,6 +1584,10 @@ serverControl
     if (status != NV_OK)
         goto done;
     pParams->pResourceRef = pResourceRef;
+#if defined(NV_SUNOS)
+    status = memCheckSysmemUseChecked(pResourceRef);
+    if (status != NV_OK) goto done;
+#endif
 
     if (pResourceRef->bInvalidated || pResourceRef->pResource == NULL)
     {
@@ -1724,6 +1739,10 @@ serverCopyResource
         goto done;
     }
 
+#if defined(NV_SUNOS)
+    status = memCheckSysmemUseChecked(pResourceRefSrc);
+    if (status != NV_OK) goto done;
+#endif
     if (pResourceRefSrc->bInvalidated)
     {
         status = NV_ERR_RESOURCE_LOST;
@@ -2048,6 +2067,10 @@ serverMap
     if (status != NV_OK)
         goto done;
 
+#if defined(NV_SUNOS)
+    status = memCheckSysmemUseChecked(pResourceRef);
+    if (status != NV_OK) goto done;
+#endif
     pResource = pResourceRef->pResource;
     if (pResource == NULL)
     {
@@ -2164,6 +2187,10 @@ serverUnmap
     if (status != NV_OK)
         goto done;
 
+#if defined(NV_SUNOS)
+    status = memCheckSysmemUseChecked(pResourceRef);
+    if (status != NV_OK) goto done;
+#endif
     pResource = pResourceRef->pResource;
     if (pResource == NULL)
     {
@@ -2287,6 +2314,11 @@ serverInterMap
     if (status != NV_OK)
         goto done;
 
+#if defined(NV_SUNOS)
+    status = memCheckSysmemUseChecked(pMapperRef);
+    if (status == NV_OK) status = memCheckSysmemUseChecked(pMappableRef);
+    if (status != NV_OK) goto done;
+#endif
     pLockInfo->pContextRef = pContextRef;
 
     portMemSet(&callContext, 0, sizeof(callContext));

@@ -26,8 +26,8 @@
 #include "gpu/mem_mgr/mem_desc.h"
 #include "os/os.h"
 
-NV_STATUS
-nodevicememConstruct_IMPL
+static NV_STATUS
+_nodevicememConstructCore
 (
     NoDeviceMemory *pNoDeviceMemory,
     CALL_CONTEXT *pCallContext,
@@ -69,6 +69,9 @@ nodevicememConstruct_IMPL
     if (status != NV_OK)
         return status;
 
+#if defined(NV_SUNOS)
+    memTrackSysmemDescriptorChecked(pMemory, pMemory->pMemDesc);
+#endif
     status = osAllocPages(pMemory->pMemDesc);
     if (status != NV_OK)
         goto cleanup;
@@ -101,8 +104,30 @@ nodevicememConstruct_IMPL
     return NV_OK;
 
 cleanup:
+#if defined(NV_SUNOS)
+    if (memHasSysmemLifetimeChecked(pMemory)) return status;
+#endif
     nodevicememDestruct_IMPL(pNoDeviceMemory);
     return status;
+}
+
+NV_STATUS nodevicememConstruct_IMPL(NoDeviceMemory *nodev, CALL_CONTEXT *context,
+                                    RS_RES_ALLOC_PARAMS_INTERNAL *params)
+{
+#if defined(NV_SUNOS)
+    Memory *memory = staticCast(nodev, Memory);
+    NV_STATUS status = memBeginSysmemLifetimeChecked(memory), cleanup;
+    if (status != NV_OK) return status;
+    status = _nodevicememConstructCore(nodev, context, params);
+    if (status != NV_OK)
+    {
+        cleanup = memAbortSysmemCtorChecked(memory, memory->pMemDesc);
+        if (cleanup != NV_OK) return cleanup;
+    }
+    return status;
+#else
+    return _nodevicememConstructCore(nodev, context, params);
+#endif
 }
 
 void nodevicememDestruct_IMPL(NoDeviceMemory *pNoDeviceMemory)
@@ -121,7 +146,13 @@ void nodevicememDestruct_IMPL(NoDeviceMemory *pNoDeviceMemory)
     {
         memdescFree(pMemory->pMemDesc);
         memdescDestroy(pMemory->pMemDesc);
+#if defined(NV_SUNOS)
+        pMemory->pMemDesc = NULL;
+#endif
     }
+#if defined(NV_SUNOS)
+    memCompleteNoDeviceDestroyChecked(pMemory);
+#endif
 }
 
 NV_STATUS nodevicememGetMapAddrSpace_IMPL

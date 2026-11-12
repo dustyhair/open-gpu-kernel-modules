@@ -860,6 +860,11 @@ serverAllocResourceUnderLock
     if (status != NV_OK)
         goto done;
 
+#if defined(NV_SUNOS)
+    /* Real RM override, not only the RS_STANDALONE default implementation. */
+    status = memCheckSysmemHandleChecked(hClient, pRmAllocParams->hResource, NV_FALSE);
+    if (status != NV_OK) goto done;
+#endif
     pRmAllocParams->hParent = (pRmAllocParams->hParent == 0) ? pRmAllocParams->hClient : pRmAllocParams->hParent;
 
     if (pServer->bRsAccessEnabled)
@@ -1097,7 +1102,11 @@ serverUpdateLockFlagsForFree
     if (gpuGetByRef(pLockInfo->pContextRef, NULL, &pGpu) == NV_OK)
     {
         RmResource *pRmResource = dynamicCast(pRmFreeParams->pResourceRef->pResource, RmResource);
-        if (pGpu != NULL && IS_FW_CLIENT(pGpu) && pRmResource != NULL && pRmResource->bRpcFree)
+        if (pGpu != NULL && IS_FW_CLIENT(pGpu) && pRmResource != NULL && (pRmResource->bRpcFree
+#if defined(NV_SUNOS)
+            || dynamicCast(pRmFreeParams->pResourceRef->pResource, Memory) != NULL
+#endif
+            ))
         {
             //
             // If the resource desc says no need for GPU locks, we still need to lock
@@ -1139,6 +1148,9 @@ rmapiFreeResourcePrologue
         gpuSetThreadBcState(pGpu, bBcResource);
 
 #if defined(NV_SUNOS)
+    tmpStatus = memCheckSysmemAncestorFreeChecked(pRmFreeParams->hClient,
+                                                  pResourceRef->hResource);
+    if (tmpStatus != NV_OK) return tmpStatus;
     tmpStatus = memPrepareSysmemFreeChecked(pResourceRef, NV_FALSE);
     if (tmpStatus != NV_OK) return tmpStatus;
 #endif
