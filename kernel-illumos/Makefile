@@ -111,6 +111,9 @@ NVIDIA_DEPS     := -Nmisc/gfx_private -Nmisc/acpica -Nmisc/pcie \
 
 NVIDIA_HDRS     := $(wildcard nvidia/*.h common/inc/*.h)
 
+# The cache transaction uses private HAT/cpuset layouts, as in-gate code does.
+$(OUTPUTDIR)/nvidia/nvidia_mem.o: NVIDIA_CFLAGS += -D_MACHDEP
+
 $(OUTPUTDIR)/nvidia/%.o: nvidia/%.c $(NVIDIA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(NVIDIA_CFLAGS) -c $< -o $@
