@@ -25,6 +25,7 @@
 #if defined(NV_SUNOS)
 #include "mem_mgr/system_mem.h"
 #include "mem_mgr/no_device_mem.h"
+#include "rmapi/mapping_list.h"
 #include "nv.h"
 #include "nv-priv.h"
 #endif
@@ -242,7 +243,7 @@ static volatile NvU32 nvSysmemOwnerCount;
 
 NvBool NV_API_CALL rm_sysmem_owners_pending(void)
 {
-    return portAtomicOrU32(&nvSysmemOwnerCount, 0) != 0;
+    return portAtomicOrU32(&nvSysmemOwnerCount, 0) != 0 || virtmemCheckedMappingsPending();
 }
 
 static NV_SYSMEM_LIFETIME *_memSysmemOwner(Memory *memory)
@@ -277,6 +278,8 @@ NV_STATUS memCheckSysmemUseChecked(RsResourceRef *ref)
     Memory *memory;
     NV_SYSMEM_LIFETIME *owner;
     if (ref == NULL || ref->pResource == NULL) return NV_OK;
+    NV_STATUS status = virtmemCheckUseChecked(ref);
+    if (status != NV_OK) return status;
     memory = dynamicCast(ref->pResource, Memory);
     if (memory == NULL) return NV_OK;
     if (!rmapiLockIsOwner()) return NV_ERR_INVALID_LOCK_STATE;

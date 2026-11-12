@@ -35,6 +35,7 @@
 #include "rmapi/resource.h"
 #if defined(NV_SUNOS)
 #include "mem_mgr/mem.h"
+#include "rmapi/mapping_list.h"
 #endif
 #endif
 
@@ -1036,7 +1037,12 @@ serverMarkClientListDisabled
         params.pSecInfo = pSecInfo;
 
         // If individual calls fail not much to do, just log error and move on
+#if defined(NV_SUNOS)
+        NV_STATUS status = serverFreeClient(pServer, &params);
+        if (status != NV_OK) return status;
+#else
         NV_ASSERT_OK(serverFreeClient(pServer, &params));
+#endif
     }
 
     return NV_OK;
@@ -1117,7 +1123,15 @@ NV_STATUS serverFreeDisabledClients
             params.bHiPriOnly = NV_FALSE;
         }
 
+#if defined(NV_SUNOS)
+        status = serverFreeResourceTree(pServer, &params);
+        if (status != NV_OK) {
+            if (params.bHiPriOnly) pClient->bHighPriorityFreeDone = NV_FALSE;
+            break; /* keep client/list/resources, bounded retry */
+        }
+#else
         serverFreeResourceTree(pServer, &params);
+#endif
 
         //
         // If limit is 0, it'll wrap-around and count down from 0xFFFFFFFF
@@ -2270,6 +2284,7 @@ serverInterMap
     NvBool        bRestoreCallContext = NV_FALSE;
     NvBool        bClientInterMapped = NV_FALSE;
     NvBool        bMappingAdded = NV_FALSE;
+    NvBool        bCheckedPrelinked = NV_FALSE;
 
     NV_ASSERT_OR_RETURN(pLockInfo != NULL, NV_ERR_INVALID_ARGUMENT);
 
@@ -2342,11 +2357,23 @@ serverInterMap
     if (status != NV_OK)
         goto done;
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    if (virtmemSelectedMapperChecked(pMapperRef))
+    {
+        NV_ASSERT_OK_OR_GOTO(status, refCreateInterMapping(pMapperRef, &pMapping), done);
+        pMapping->size = pParams->length;
+        status = refAddInterMapping(pMapperRef, pMappableRef, pParams->dmaOffset, pContextRef, pMapping);
+        if (status != NV_OK) goto done;
+        bMappingAdded = bCheckedPrelinked = NV_TRUE;
+        pMapping->flags = pParams->flags; pMapping->flags2 = pParams->flags2;
+    }
+#endif
     status = clientInterMap(pClient, pMapperRef, pMappableRef, pParams);
     if (status != NV_OK)
         goto done;
     bClientInterMapped = NV_TRUE;
 
+    if (bCheckedPrelinked) goto done;
     NV_ASSERT_OK_OR_GOTO(status, refCreateInterMapping(pMapperRef, &pMapping), done);
 
     pMapping->size = pParams->length;
@@ -2361,6 +2388,16 @@ serverInterMap
     pMapping->pMemDesc = pParams->pMemDesc;
 
 done:
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    if (status != NV_OK && bCheckedPrelinked &&
+        virtmemKeepFailedInterMapChecked(pMapperRef, pParams->dmaOffset,
+            ((RS_INTER_MAP_PRIVATE *)pParams->pPrivate)->gpuMask))
+    {
+        /* Actual CLI/subdescriptor and RS reference graph are still owners. */
+        bClientInterMapped = NV_FALSE;
+        goto checked_map_epilogue;
+    }
+#endif
     if (status != NV_OK)
     {
         if (pMapping != NULL)
@@ -2413,6 +2450,7 @@ done:
         }
     }
 
+checked_map_epilogue:
     serverInterMap_Epilogue(pServer, pParams, &releaseFlags);
 
     if (bRestoreCallContext)
@@ -2445,6 +2483,20 @@ serverInterUnmapMapping
     NvBool          bNewMappingLeftAdded  = NV_FALSE;
     NvBool          bNewMappingRightAdded = NV_FALSE;
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    if (virtmemSelectedMapperChecked(pMapperRef))
+    {
+        if (pParams->dmaOffset != pMapping->dmaOffset || pParams->size != pMapping->size)
+            return NV_ERR_NOT_SUPPORTED;
+        pParams->hMappable = pMapping->pMappableRef->hResource;
+        pParams->pMemDesc = pMapping->pMemDesc;
+        status = clientInterUnmap(pClient, pMapperRef, pParams);
+        if (status != NV_OK) return status;
+        refRemoveInterMapping(pMapperRef, pMapping, NV_FALSE);
+        refDestroyInterMapping(pMapperRef, pMapping);
+        return NV_OK;
+    }
+#endif
     // Keep the context-level map allocated. Otherwise refAddInterMapping() can OOM, resulting in an invalid state
     refRemoveInterMapping(pMapperRef, pMapping, NV_TRUE);
 

@@ -37,6 +37,7 @@
  */
 
 #include "nv-illumos.h"
+extern NV_STATUS NV_API_CALL rm_cleanup_file_private_checked(nvidia_stack_t *, nv_state_t *, nv_file_private_t *);
 #include "nv-ioctl.h"
 
 #include <sys/taskq_impl.h>
@@ -172,6 +173,73 @@ nv_file_private_hold(dev_t dev)
 }
 
 static int nv_file_private_destroy(nv_illumos_file_private_t *);
+/* SPDX-License-Identifier: MIT */
+typedef struct nv_vmm_close_owner {
+    struct nv_vmm_close_owner *next;
+    nv_illumos_file_private_t *file;
+    NvBool busy;
+} nv_vmm_close_owner_t;
+static nv_vmm_close_owner_t *nv_vmm_closed_files;
+static uint_t nv_vmm_closed_count;
+/* nv_clone_lock protects the registry; no RM callbacks run under it. */
+static void nv_vmm_retain_closed(nv_illumos_file_private_t *file)
+{
+    nv_vmm_close_owner_t *owner, *fresh = kmem_zalloc(sizeof(*fresh), KM_SLEEP);
+    rw_enter(&nv_clone_lock, RW_WRITER);
+    for (owner = nv_vmm_closed_files; owner != NULL; owner = owner->next)
+        if (owner->file == file) break;
+    if (owner == NULL) {
+        fresh->file = file; fresh->next = nv_vmm_closed_files;
+        nv_vmm_closed_files = fresh; fresh = NULL; ++nv_vmm_closed_count;
+        mutex_enter(&file->ref_lock);
+        ASSERT(file->closing && file->refcnt == 0);
+        file->refcnt = 1; /* actual registry-owned retry reference */
+        mutex_exit(&file->ref_lock);
+    }
+    rw_exit(&nv_clone_lock);
+    if (fresh != NULL) kmem_free(fresh, sizeof(*fresh));
+}
+static void nv_vmm_complete_closed(nv_illumos_file_private_t *file)
+{
+    nv_vmm_close_owner_t **link, *owner;
+    rw_enter(&nv_clone_lock, RW_WRITER);
+    for (link = &nv_vmm_closed_files; *link != NULL; link = &(*link)->next)
+        if ((*link)->file == file) break;
+    owner = *link;
+    if (owner != NULL) {
+        *link = owner->next; --nv_vmm_closed_count; owner->file = NULL;
+        /* An in-flight retry owns its record until the callback returns. */
+        if (!owner->busy) kmem_free(owner, sizeof(*owner));
+    }
+    rw_exit(&nv_clone_lock);
+}
+NvBool nv_vmm_close_pending(void)
+{
+    NvBool pending;
+    rw_enter(&nv_clone_lock, RW_READER); pending = nv_vmm_closed_count != 0;
+    rw_exit(&nv_clone_lock); return pending;
+}
+int nv_vmm_retry_closed(void)
+{
+    nv_vmm_close_owner_t *owner;
+    int status;
+    rw_enter(&nv_clone_lock, RW_WRITER);
+    for (owner = nv_vmm_closed_files; owner != NULL && owner->busy; owner = owner->next) {}
+    if (owner == NULL) {
+        status = nv_vmm_closed_count != 0 ? EBUSY : 0;
+        rw_exit(&nv_clone_lock); return status;
+    }
+    owner->busy = NV_TRUE;
+    rw_exit(&nv_clone_lock);
+    status = nv_file_private_destroy(owner->file);
+    rw_enter(&nv_clone_lock, RW_WRITER);
+    if (owner->file == NULL) {
+        kmem_free(owner, sizeof(*owner));
+    } else owner->busy = NV_FALSE;
+    if (status == 0 && nv_vmm_closed_count != 0) status = EBUSY;
+    rw_exit(&nv_clone_lock); return status;
+}
+
 
 static void
 nv_file_private_destroy_task(void *arg)
@@ -248,12 +316,12 @@ nvidia_close_ctl(nv_illumos_file_private_t *nvifp)
     size_t i;
     int rc = 0, status;
 
+    if (rm_cleanup_file_private_checked(sp, nv, &nvifp->nvfp) != NV_OK)
+        return EIO;
     sema_p(&nvis->ldata_lock);
     if (--nvis->usage_count == 0)
         nv->flags &= ~NV_FLAG_INITIALIZED;
     sema_v(&nvis->ldata_lock);
-
-    rm_cleanup_file_private(sp, nv, &nvifp->nvfp);
 
     for (i = 0; i < nvifp->num_attached_gpus; i++)
     {
@@ -283,7 +351,8 @@ nvidia_close_gpu(nv_illumos_file_private_t *nvifp)
         return 0;
     }
 
-    rm_cleanup_file_private(sp, nv, &nvifp->nvfp);
+    if (rm_cleanup_file_private_checked(sp, nv, &nvifp->nvfp) != NV_OK)
+        return EIO;
 
     sema_p(&nvis->mmap_lock);
     list_remove(&nvis->open_files, nvifp);
@@ -326,6 +395,11 @@ nv_file_private_destroy(nv_illumos_file_private_t *nvifp)
             break;
     }
 
+    if (rc != 0 && (nvifp->nvfp.bCleanupRmapi || nvifp->nvfp.handles != NULL)) {
+        nv_vmm_retain_closed(nvifp);
+        return rc;
+    }
+    nv_vmm_complete_closed(nvifp);
     nv_file_private_teardown(nvifp);
     nv_clone_free(nvifp);
     return rc;
@@ -364,6 +438,7 @@ nvidia_open(dev_t *devp, int flag, int otyp, cred_t *credp)
     nv_node_kind_t kind;
     int rc;
 
+    if (nv_vmm_retry_closed() != 0) return EBUSY;
     if (otyp != OTYP_CHR)
         return (EINVAL);
 

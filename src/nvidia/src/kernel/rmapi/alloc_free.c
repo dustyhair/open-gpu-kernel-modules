@@ -24,6 +24,7 @@
 #include "rmapi/rmapi.h"
 #if defined(NV_SUNOS)
 #include "mem_mgr/mem.h"
+NV_STATUS clientPrepareInterUnmapsChecked(RsClient *, CALL_CONTEXT *, RS_LOCK_INFO *);
 #endif
 #include "rmapi/rmapi_specific.h"
 #include "rmapi/client.h"
@@ -1150,6 +1151,16 @@ rmapiFreeResourcePrologue
 #if defined(NV_SUNOS)
     tmpStatus = memCheckSysmemAncestorFreeChecked(pRmFreeParams->hClient,
                                                   pResourceRef->hResource);
+    if (tmpStatus != NV_OK) return tmpStatus;
+    CALL_CONTEXT checkedContext = {0};
+    checkedContext.pServer = &g_resServ;
+    checkedContext.pClient = pResourceRef->pClient;
+    checkedContext.pResourceRef = pResourceRef;
+    checkedContext.pLockInfo = pRmFreeParams->pLockInfo;
+    if (pRmFreeParams->pSecInfo != NULL) checkedContext.secInfo = *pRmFreeParams->pSecInfo;
+    /* Before any destructive callback or zeroing of intermapping ownership. */
+    tmpStatus = clientPrepareInterUnmapsChecked(pResourceRef->pClient,
+        &checkedContext, pRmFreeParams->pLockInfo);
     if (tmpStatus != NV_OK) return tmpStatus;
     tmpStatus = memPrepareSysmemFreeChecked(pResourceRef, NV_FALSE);
     if (tmpStatus != NV_OK) return tmpStatus;

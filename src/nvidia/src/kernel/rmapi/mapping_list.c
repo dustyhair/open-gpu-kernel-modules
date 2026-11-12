@@ -418,6 +418,11 @@ CliGetDmaMappingInfo
         {
 
             *ppDmaMappingInfo = intermapGetDmaMapping(pVirtualMemory, dmaOffset, gpuMask);
+#if defined(NV_SUNOS)
+            if (*ppDmaMappingInfo != NULL && (*ppDmaMappingInfo)->checkedPhase != 0 &&
+                (*ppDmaMappingInfo)->checkedPhase != VMM_PHASE_MAPPED)
+                *ppDmaMappingInfo = NULL;
+#endif
             return *ppDmaMappingInfo != NULL;
         }
     }
@@ -438,6 +443,11 @@ CliGetDmaMappingInfo
         {
             *ppDmaMappingInfo = intermapGetDmaMapping(pVirtualMemory, dmaOffset, gpuMask);
 
+#if defined(NV_SUNOS)
+            if (*ppDmaMappingInfo != NULL && (*ppDmaMappingInfo)->checkedPhase != 0 &&
+                (*ppDmaMappingInfo)->checkedPhase != VMM_PHASE_MAPPED)
+                *ppDmaMappingInfo = NULL;
+#endif
             if (*ppDmaMappingInfo != NULL)
                 return NV_TRUE;
         }

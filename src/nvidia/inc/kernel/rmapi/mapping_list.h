@@ -50,6 +50,11 @@ typedef struct _def_client_dma_alloc_map_info           CLI_DMA_ALLOC_MAP_INFO;
 //
 struct _def_client_dma_mapping_info
 {
+#if defined(NV_SUNOS)
+    NvU32 checkedPhase;
+    NvU64 checkedLength;
+    NvHandle checkedMemory;
+#endif
     NvU64                 DmaOffset;
     void*                 KernelVAddr[NV_MAX_SUBDEVICES];   // Kernel's virtual address, if required
     void*                 KernelPriv;                       // Token required to unmap the kernel mapping
@@ -174,4 +179,14 @@ CLI_DMA_MAPPING_INFO *intermapGetDmaMapping         (VirtualMemory *pVirtualMemo
 
 NvBool              CliGetDmaMappingInfo            (RsClient *, NvHandle, NvHandle, NvU64, NvU32, PCLI_DMA_MAPPING_INFO*);
 
+
+#if defined(NV_SUNOS)
+enum { VMM_PHASE_PREPARED=1, VMM_PHASE_MAP_SENT, VMM_PHASE_MAPPED,
+       VMM_PHASE_UNMAP_SENT, VMM_PHASE_REMOTE_UNMAPPED, VMM_PHASE_VIEW_RELEASED,
+       VMM_PHASE_INVALID_VIEW, VMM_PHASE_ADDRESS_UNKNOWN };
+NvBool virtmemCheckedMappingsPending(void);
+NvBool virtmemSelectedMapperChecked(RsResourceRef *);
+NV_STATUS virtmemCheckUseChecked(RsResourceRef *);
+NvBool virtmemKeepFailedInterMapChecked(RsResourceRef *, NvU64, NvU32);
 #endif
+#endif /* _MAPPING_LIST_H_ */

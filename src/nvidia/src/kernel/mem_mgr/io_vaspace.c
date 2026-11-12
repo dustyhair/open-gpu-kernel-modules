@@ -619,3 +619,28 @@ void iovaMappingDestroy(PIOVAMAPPING pIovaMapping)
 }
 
 #endif // (RMCFG_FEATURE_PLATFORM_UNIX || RMCFG_FEATURE_MODS_FEATURES) && !NVCPU_IS_ARM
+
+#include "core/locks.h"
+/* SPDX-License-Identifier: MIT */
+#if defined(NV_SUNOS)
+NV_STATUS iovaspaceReleaseExclusiveSubmappingChecked(OBJIOVASPACE *space, PIOVAMAPPING sub)
+{
+    PIOVAMAPPING root;
+    MEMORY_DESCRIPTOR *m;
+    if (space == NULL || sub == NULL || (m = sub->pPhysMemDesc) == NULL || m->pGpu == NULL ||
+        !rmapiLockIsWriteOwner() || (!rmGpuLockIsOwner() &&
+        !rmDeviceGpuLockIsOwner(m->pGpu->gpuInstance))) return NV_ERR_INVALID_LOCK_STATE;
+    root = sub->link.pParent;
+    if (!memdescIsSubMemoryMemDesc(m) || root == NULL || sub->refcount != 1 ||
+        root->refcount != 2 || root->link.pChildren != sub || sub->pNext != NULL ||
+        root->pPhysMemDesc != m->_pParentDescriptor || m->_pIommuMappings != sub ||
+        space->mappingCount < 2) return NV_ERR_NOT_SUPPORTED;
+    /* Exact existing _iovaspaceDestroySubmapping topology, with a retained
+     * root owner. Do not call the legacy ref0 root destruction/unbind path. */
+    memdescRemoveIommuMap(m, sub);
+    root->link.pChildren = NULL;
+    --root->refcount;
+    portMemFree(sub); --space->mappingCount;
+    return NV_OK;
+}
+#endif

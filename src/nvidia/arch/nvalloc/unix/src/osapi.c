@@ -3085,6 +3085,10 @@ static void _deferredClientListFreeCallback(void *unused)
     //   NV_ERR_IN_USE - Already running on another thread, try again later
     // In both cases, schedule a worker to clean up anything that remains
     //
+#if defined(NV_SUNOS)
+    if (status != NV_OK && status != NV_WARN_MORE_PROCESSING_REQUIRED && status != NV_ERR_IN_USE)
+        return; /* retained disabled client; a bounded real close retry drives it */
+#endif
     if (status != NV_OK)
     {
         status = osQueueSystemWorkItem(_deferredClientListFreeCallback, unused);
@@ -6500,5 +6504,85 @@ checked_done:
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
     NV_EXIT_RM_RUNTIME(sp,fp);
     return status;
+}
+#endif
+
+#if defined(NV_SUNOS)
+static NV_STATUS RmFreeUnusedClientsChecked(
+    nv_state_t         *nv,
+    nv_file_private_t  *nvfp
+)
+{
+    NvU32 *pClientList = NULL;
+    NvU32 numClients, i;
+    NV_STATUS status;
+    RM_API *pRmApi = rmapiGetInterface(RMAPI_API_LOCK_INTERNAL);
+
+    //
+    // The 'nvfp' pointer uniquely identifies an open instance in kernel space
+    // and the kernel interface layer guarantees that we are not called before
+    // the associated nvfp descriptor is closed. We can thus safely free
+    // abandoned clients with matching 'nvfp' pointers.
+    //
+    status = rmapiGetClientHandlesFromOSInfo(nvfp, &pClientList, &numClients);
+    if (status != NV_OK)
+    {
+        return status;
+    }
+
+    for (i = 0; i < numClients; ++i)
+    {
+        NV_PRINTF(LEVEL_INFO, "freeing abandoned client 0x%x\n",
+                  pClientList[i]);
+
+    }
+
+    if (numClients != 0)
+    {
+        status = pRmApi->DisableClients(pRmApi, pClientList, numClients);
+
+        portMemFree(pClientList);
+    }
+
+    // Clean up any remaining events using this nvfp.
+    return status;
+}
+
+NV_STATUS NV_API_CALL rm_cleanup_file_private_checked(nvidia_stack_t *sp, nv_state_t *nv, nv_file_private_t *file)
+{
+    THREAD_STATE_NODE threadState;
+    void *fp;
+    RM_API *api;
+    RM_API_CONTEXT context = {0};
+    NV_STATUS status;
+    NV_ENTER_RM_RUNTIME(sp, fp);
+    if (!file->bCleanupRmapi && file->handles == NULL) { status = NV_OK; goto finish; }
+    /* Export/duplicate ownership needs its own checked migration. */
+    if (file->handles != NULL) { status = NV_ERR_NOT_SUPPORTED; goto finish; }
+    api = rmapiGetInterface(RMAPI_EXTERNAL);
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+    threadStateSetTimeoutOverride(&threadState, 10 * 1000);
+    status = rmapiPrologue(api, &context);
+    if (status != NV_OK) goto thread_done;
+    status = rmapiLockAcquire(RMAPI_LOCK_FLAGS_LOW_PRIORITY, RM_LOCK_MODULES_OSAPI);
+    if (status == NV_OK) {
+        status = RmFreeUnusedClientsChecked(nv, file);
+        if (status == NV_OK)
+            status = serverFreeDisabledClients(&g_resServ, RM_LOCK_STATES_API_LOCK_ACQUIRED, 0);
+        rmapiLockRelease();
+    }
+    rmapiEpilogue(api, &context);
+thread_done:
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    if (status == NV_OK) {
+        free_os_events(file, 0);
+        file->bCleanupRmapi = NV_FALSE;
+        if (file->ctl_nvfp != NULL) {
+            nv_put_file_private(file->ctl_nvfp_priv);
+            file->ctl_nvfp = NULL; file->ctl_nvfp_priv = NULL;
+        }
+    }
+finish:
+    NV_EXIT_RM_RUNTIME(sp, fp); return status;
 }
 #endif

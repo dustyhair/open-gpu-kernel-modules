@@ -27,6 +27,7 @@
 #include "resserv/rs_client.h"
 #if defined(NV_SUNOS) && !RS_STANDALONE
 #include "mem_mgr/mem.h"
+#include "rmapi/mapping_list.h"
 #endif
 #include "resserv/rs_server.h"
 
@@ -1314,6 +1315,9 @@ _unmapInterMapping
 
     // This is a bug. Passing NVOS46 flags to virtmemUnmap which checks against NVOS47 flags.
     params.flags = pMapping->flags;
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    if (virtmemSelectedMapperChecked(pMapperRef)) params.flags = 0;
+#endif
     params.dmaOffset = pMapping->dmaOffset;
     params.size = 0;
     params.pMemDesc = pMapping->pMemDesc;
@@ -1876,3 +1880,87 @@ void clientFreeAccessBackRefs_IMPL
         listRemove(&pClient->accessBackRefList, pAccessBackRef);
     }
 }
+
+#if defined(NV_SUNOS)
+NV_STATUS
+_clientUnmapInterMappingsChecked
+(
+    RsClient *pClient,
+    CALL_CONTEXT *pCallContext,
+    RS_LOCK_INFO *pLockInfo
+)
+{
+    NV_STATUS status;
+    RsResourceRef *pMapperRef = pCallContext->pResourceRef;
+    RsInterMappingMap *pInterMappings = mapFindGEQ(&pMapperRef->interMappingContextMap, 0);
+
+    while (pInterMappings != NULL)
+    {
+        RsInterMappingMap *pNextInterMappings = mapNext(&pMapperRef->interMappingContextMap, pInterMappings);
+        RsInterMapping *pMapping = mapFindGEQ(pInterMappings, 0);
+
+        while (pMapping != NULL)
+        {
+            RsInterMapping *pNextMapping = mapNext(pInterMappings, pMapping);
+            if (!virtmemSelectedMapperChecked(pMapperRef)) return NV_ERR_NOT_SUPPORTED;
+        status = _unmapInterMapping(pCallContext->pServer, pClient, pMapperRef,
+                                        pMapping, pLockInfo, &pCallContext->secInfo);
+
+            if (status != NV_OK) return status;
+
+            pMapping = pNextMapping;
+        }
+
+        pInterMappings = pNextInterMappings;
+    }
+    return NV_OK;
+}
+NV_STATUS
+_clientUnmapInterBackRefMappingsChecked
+(
+    RsClient *pClient,
+    CALL_CONTEXT *pCallContext,
+    RS_LOCK_INFO *pLockInfo
+)
+{
+    NV_STATUS status;
+    RsInterMapping *pBackRefItem;
+
+    RsResourceRef *pResourceRef = pCallContext->pResourceRef;
+    NvBool         bSwitched = NV_FALSE;
+
+    pBackRefItem = listHead(&(pResourceRef->interBackRefsMappable));
+    if (pBackRefItem == NULL)
+    {
+        bSwitched = NV_TRUE;
+        pBackRefItem = listHead(&(pResourceRef->interBackRefsContext));
+    }
+    while (pBackRefItem != NULL)
+    {
+        RsResourceRef *pMapperRef = pBackRefItem->pMapperRef;
+        RsInterMapping *pMapping = pBackRefItem;
+
+        if (!virtmemSelectedMapperChecked(pMapperRef)) return NV_ERR_NOT_SUPPORTED;
+        status = _unmapInterMapping(pCallContext->pServer, pClient, pMapperRef,
+                                    pMapping, pLockInfo, &pCallContext->secInfo);
+        if (status != NV_OK) return status;
+
+        pBackRefItem = bSwitched ? listHead(&(pResourceRef->interBackRefsContext)) :
+            listHead(&(pResourceRef->interBackRefsMappable));
+
+        if (pBackRefItem == NULL && (!bSwitched))
+        {
+            bSwitched = NV_TRUE;
+            pBackRefItem = listHead(&(pResourceRef->interBackRefsContext));
+        }
+    }
+    return NV_OK;
+}
+
+NV_STATUS clientPrepareInterUnmapsChecked(RsClient *client, CALL_CONTEXT *context, RS_LOCK_INFO *lock)
+{
+    NV_STATUS status = _clientUnmapInterMappingsChecked(client, context, lock);
+    if (status != NV_OK) return status;
+    return _clientUnmapInterBackRefMappingsChecked(client, context, lock);
+}
+#endif

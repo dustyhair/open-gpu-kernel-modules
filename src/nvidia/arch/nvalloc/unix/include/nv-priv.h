@@ -309,6 +309,7 @@ typedef struct
     /* API/GPU locks serialize these phases. Terminal is recorded only by
      * the real successful TU102 reset/FWSEC/Booter completion chain. */
     struct nv_sysmem_lifetime *sysmem_owners;
+    NvU32 vmm_mapping_count;
     NvBool shutdown_checked;
     NvBool shutdown_terminal;
     NvBool shutdown_bootstrap_attempted;

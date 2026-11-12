@@ -5,3 +5,7 @@
 NV_STATUS iovaspaceReleaseMappingChecked(OBJIOVASPACE *pIOVAS,
                                         PIOVAMAPPING pIovaMapping);
 
+
+#if defined(NV_SUNOS)
+NV_STATUS iovaspaceReleaseExclusiveSubmappingChecked(OBJIOVASPACE *, PIOVAMAPPING);
+#endif

@@ -35,6 +35,8 @@
 /* Real RM companion, retained by the SunOS-only export root. The frontend
  * uses kernel-open/common/inc/nv.h, not RM's private nv.h include route. */
 extern NvBool NV_API_CALL rm_sysmem_owners_pending(void);
+extern NvBool nv_vmm_close_pending(void);
+extern int nv_vmm_retry_closed(void);
 #include "nv-console-range.h"
 #include "nv-reg.h"
 
@@ -591,6 +593,7 @@ nv_detach_gpu(dev_info_t *dip)
     int rc = DDI_FAILURE;
     NvBool remove_modeset;
     NV_STATUS status;
+    if (nv_vmm_retry_closed() != 0) return DDI_FAILURE;
     if (nvis == NULL || nv_stack_alloc(&sp) != 0) return DDI_FAILURE;
     nv = NV_STATE_PTR(nvis);
     rw_enter(&nv_illumos_devices_lock, RW_WRITER);
@@ -897,7 +900,7 @@ _fini(void)
     int rc;
     if (!nv_driver_unregistered)
     {
-        if (rm_sysmem_owners_pending() || nv_umem_busy() || nv_pending_retry(NULL) != NV_OK || nv_pending_exists(NULL))
+        if (nv_vmm_close_pending() || rm_sysmem_owners_pending() || nv_umem_busy() || nv_pending_retry(NULL) != NV_OK || nv_pending_exists(NULL))
             return EBUSY;
         rc = mod_remove(&nvidia_modlinkage);
         if (rc != 0) return rc;
