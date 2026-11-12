@@ -1456,3 +1456,33 @@ _goeimportPublishWorkitem
     _goeimportIssueUpdateGet(pImporter, newVardataGet);
 }
 
+
+/* SPDX-License-Identifier: MIT */
+#if defined(NV_SUNOS)
+/* Detach the remote listener while GSP is alive; keep the importer, worker
+ * parameters, transport mapping and sysmem owners until terminal completion.
+ * The existing listener Free contract synchronizes in-flight POST_EVENT. */
+NV_STATUS gpuOpEventImportDetachRemoteChecked(OBJGPU *pGpu)
+{
+    GpuOpEventImport *pImporter = pGpu->pGpuOpEventImport;
+    RM_API *api;
+    NV_STATUS status;
+    if (pImporter == NULL) return NV_OK;
+    api = GPU_GET_PHYSICAL_RMAPI(pGpu);
+    if (api == NULL) return NV_ERR_INVALID_STATE;
+    pImporter->bStreamingDisabled = NV_TRUE;
+    if (pImporter->bPhysBindAllocated)
+    {
+        status = api->Free(api, pImporter->hClient, pImporter->hPhysBind);
+        if (status != NV_OK) return status;
+        pImporter->bPhysBindAllocated = NV_FALSE;
+    }
+    if (pImporter->hPhysEventBuffer != 0)
+    {
+        status = api->Free(api, pImporter->hClient, pImporter->hPhysEventBuffer);
+        if (status != NV_OK) return status;
+        pImporter->hPhysEventBuffer = 0;
+    }
+    return NV_OK;
+}
+#endif

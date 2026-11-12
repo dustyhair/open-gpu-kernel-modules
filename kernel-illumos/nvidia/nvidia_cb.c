@@ -171,12 +171,13 @@ nv_file_private_hold(dev_t dev)
     return (nvifp);
 }
 
-static void nv_file_private_destroy(nv_illumos_file_private_t *);
+static int nv_file_private_destroy(nv_illumos_file_private_t *);
 
 static void
 nv_file_private_destroy_task(void *arg)
 {
-    nv_file_private_destroy(arg);
+    if (nv_file_private_destroy(arg) != 0)
+        nv_printf(NV_DBG_ERRORS, "NVRM: asynchronous close retained device cleanup\n");
 }
 
 void
@@ -238,13 +239,14 @@ nv_file_private_teardown(nv_illumos_file_private_t *nvifp)
     nvifp->sp = NULL;
 }
 
-static void
+static int
 nvidia_close_ctl(nv_illumos_file_private_t *nvifp)
 {
     nv_illumos_state_t *nvis = &nv_ctl_device;
     nv_state_t *nv = NV_STATE_PTR(nvis);
     nvidia_stack_t *sp = nvifp->sp;
     size_t i;
+    int rc = 0, status;
 
     sema_p(&nvis->ldata_lock);
     if (--nvis->usage_count == 0)
@@ -256,16 +258,21 @@ nvidia_close_ctl(nv_illumos_file_private_t *nvifp)
     for (i = 0; i < nvifp->num_attached_gpus; i++)
     {
         if (nvifp->attached_gpus[i] != 0)
-            nvidia_dev_put(nvifp->attached_gpus[i], sp, NV_FALSE);
+        {
+            status = nvidia_dev_put_checked(nvifp->attached_gpus[i], sp, NV_FALSE);
+            if (rc == 0) rc = status;
+        }
     }
+    return rc;
 }
 
-static void
+static int
 nvidia_close_gpu(nv_illumos_file_private_t *nvifp)
 {
     nv_illumos_state_t *nvis = nvifp->nvis;
     nv_state_t *nv = NV_STATE_PTR(nvis);
     nvidia_stack_t *sp = nvifp->sp;
+    int rc;
 
     if (nvifp->console_only)
     {
@@ -273,7 +280,7 @@ nvidia_close_gpu(nv_illumos_file_private_t *nvifp)
         ASSERT(nvis->console_open_count != 0);
         nvis->console_open_count--;
         sema_v(&nvis->ldata_lock);
-        return;
+        return 0;
     }
 
     rm_cleanup_file_private(sp, nv, &nvifp->nvfp);
@@ -283,13 +290,15 @@ nvidia_close_gpu(nv_illumos_file_private_t *nvifp)
     sema_v(&nvis->mmap_lock);
 
     sema_p(&nvis->ldata_lock);
-    nv_close_device(nv, sp);
+    rc = nv_close_device(nv, sp);
     sema_v(&nvis->ldata_lock);
+    return rc;
 }
 
-static void
+static int
 nv_file_private_destroy(nv_illumos_file_private_t *nvifp)
 {
+    int rc = 0;
     /* RM may still be posting events that reference this open instance. */
     while (nv_event_posting_refcount_read(&nvifp->nvfp) != 0)
         delay(1);
@@ -297,11 +306,11 @@ nv_file_private_destroy(nv_illumos_file_private_t *nvifp)
     switch (nvifp->kind)
     {
         case NV_NODE_CTL:
-            nvidia_close_ctl(nvifp);
+            rc = nvidia_close_ctl(nvifp);
             break;
         case NV_NODE_GPU:
             if (nvifp->nvis != NULL)
-                nvidia_close_gpu(nvifp);
+                rc = nvidia_close_gpu(nvifp);
             break;
         case NV_NODE_CAP:
             nv_caps_close(nvifp);
@@ -319,6 +328,7 @@ nv_file_private_destroy(nv_illumos_file_private_t *nvifp)
 
     nv_file_private_teardown(nvifp);
     nv_clone_free(nvifp);
+    return rc;
 }
 
 static int
@@ -412,7 +422,9 @@ nvidia_open(dev_t *devp, int flag, int otyp, cred_t *credp)
 
                 nvifp->nvis = nvis;
             }
-            else if (nvis->console_fb != NULL && credp == kcred)
+            else if (!nvis->cleanup_pending && !nvis->detaching &&
+                !nvis->modeset_detach_done &&
+                nvis->console_fb != NULL && credp == kcred)
             {
                 /* The console opens /dev/fb with kcred and needs this clone
                  * even if RM cannot start.  FKLYR would not do, since open(2)
@@ -475,7 +487,7 @@ nvidia_close(dev_t dev, int flag, int otyp, cred_t *credp)
     mutex_exit(&nvifp->ref_lock);
 
     if (last)
-        nv_file_private_destroy(nvifp);
+        return nv_file_private_destroy(nvifp);
 
     return (0);
 }
@@ -696,6 +708,11 @@ nvidia_devmap(dev_t dev, devmap_cookie_t dhp, offset_t off, size_t len,
         return (EINVAL);
     }
 
+    if (READ_ONCE(nvifp->nvis->cleanup_pending) || READ_ONCE(nvifp->nvis->detaching) || READ_ONCE(nvifp->nvis->modeset_detach_done))
+    {
+        nv_file_private_rele(nvifp);
+        return EBUSY;
+    }
     rw_enter(&nvifp->file_va_lock, RW_READER);
     node = nvifp->file_mapping_list;
     if (node == NULL || !node->context.valid)

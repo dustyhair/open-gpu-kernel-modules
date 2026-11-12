@@ -1979,8 +1979,8 @@ static void _checkP2pChipsetSupport(
     }
 }
 
-NvBool RmInitAdapter(
-    nv_state_t *nv
+static NvBool RmInitAdapterCore(
+    nv_state_t *nv, NV_STATUS *cleanupStatus
 )
 {
     NvU32           devicereference = 0;
@@ -1998,11 +1998,30 @@ NvBool RmInitAdapter(
     GSP_FIRMWARE    gspFw = {0};
     PORT_UNREFERENCED_VARIABLE(gspFw);
 
+    if (cleanupStatus != NULL) *cleanupStatus = NV_OK;
+
     NV_DEV_PRINTF(NV_DBG_SETUP, nv, "RmInitAdapter\n");
 
     nv->flags &= ~NV_FLAG_PASSTHRU;
     nv->flags &= ~NV_FLAG_PCI_P2P_UNSUPPORTED_CHIPSET;
 
+#if defined(NV_SUNOS)
+    if (cleanupStatus != NULL)
+    {
+        nv_priv_t *owned = NV_GET_NV_PRIV(nv);
+        if (owned == NULL) { *cleanupStatus = NV_ERR_INVALID_STATE; return NV_FALSE; }
+        if (owned->pGpu != NULL || (owned->shutdown_checked && !owned->shutdown_complete))
+        { *cleanupStatus = NV_ERR_STATE_IN_USE; return NV_FALSE; }
+        owned->shutdown_checked = owned->shutdown_terminal = NV_FALSE;
+        owned->shutdown_clients_done = owned->shutdown_prepared = NV_FALSE;
+        owned->shutdown_complete = NV_FALSE;
+        owned->shutdown_bootstrap_attempted = NV_FALSE;
+        owned->shutdown_unload_started = owned->shutdown_destroy_started = NV_FALSE;
+        owned->shutdown_local_done = owned->shutdown_gpu_detached = NV_FALSE;
+        owned->shutdown_device_instance = owned->shutdown_device_mask = 0;
+        owned->shutdown_error = NV_OK;
+    }
+#endif
     RmSetupRegisters(nv, &status);
     if (! RM_INIT_SUCCESS(status.initStatus) )
         goto failed;
@@ -2373,7 +2392,12 @@ NvBool RmInitAdapter(
     gpumgrThreadDisableExpandedGpuVisibility();
 
     // call ShutdownAdapter to undo anything we've done above
-    RmShutdownAdapter(nv);
+#if defined(NV_SUNOS)
+    if (cleanupStatus != NULL)
+        *cleanupStatus = RmShutdownAdapterChecked(nv);
+    else
+#endif
+        RmShutdownAdapter(nv);
 
  failed:
     NV_DEV_PRINTF(NV_DBG_ERRORS, nv, "RmInitAdapter failed! (0x%x:0x%x:%d)\n",
@@ -2388,6 +2412,359 @@ done:
 
     return retVal;
 }
+
+NvBool RmInitAdapter(nv_state_t *nv)
+{
+    return RmInitAdapterCore(nv, NULL);
+}
+#if defined(NV_SUNOS)
+NvBool RmInitAdapterChecked(nv_state_t *nv, NV_STATUS *cleanupStatus)
+{
+    if (cleanupStatus == NULL) return NV_FALSE;
+    return RmInitAdapterCore(nv, cleanupStatus);
+}
+#endif
+
+#if defined(NV_SUNOS)
+/* SPDX-License-Identifier: MIT */
+/* The phase bits below cache the result of the actual TU102 completion chain.
+ * They are never supplied by a caller as a GPU idle assertion. */
+NvBool osGpuTerminalShutdownComplete(OBJGPU *pGpu)
+{
+    nv_state_t *nv = NV_GET_NV_STATE(pGpu);
+    nv_priv_t *nvp = NV_GET_NV_PRIV(nv);
+    return nvp != NULL && nvp->shutdown_checked && nvp->shutdown_terminal;
+}
+
+NvBool osGpuShutdownIsPrepared(OBJGPU *pGpu)
+{
+    nv_priv_t *nvp = NV_GET_NV_PRIV(NV_GET_NV_STATE(pGpu));
+    return nvp != NULL && nvp->shutdown_checked && nvp->shutdown_prepared;
+}
+
+void osGpuRecordBootstrapAttempt(OBJGPU *pGpu)
+{
+    nv_priv_t *nvp = NV_GET_NV_PRIV(NV_GET_NV_STATE(pGpu));
+    if (nvp != NULL) nvp->shutdown_bootstrap_attempted = NV_TRUE;
+}
+
+void osGpuRecordTerminalShutdown(OBJGPU *pGpu)
+{
+    nv_priv_t *nvp = NV_GET_NV_PRIV(NV_GET_NV_STATE(pGpu));
+    if (nvp != NULL && nvp->shutdown_checked)
+        nvp->shutdown_terminal = NV_TRUE;
+}
+
+NV_STATUS osPrepareGpuShutdownChecked(OBJGPU *pGpu)
+{
+    nv_state_t *nv = NV_GET_NV_STATE(pGpu);
+    nv_priv_t *nvp = NV_GET_NV_PRIV(nv);
+    NV_STATUS status;
+    if (nvp == NULL || !nvp->shutdown_checked)
+        return NV_OK; /* unchanged nonterminal/other-caller contract */
+    if (!IsTU102(pGpu) || !IS_GSP_CLIENT(pGpu) || IS_VIRTUAL(pGpu) ||
+        gpuIsCCFeatureEnabled(pGpu) || pGpu->pGpuArch->bGpuArchIsZeroFb)
+        return NV_ERR_NOT_SUPPORTED;
+    if (nvp->shutdown_prepared) return NV_OK;
+    if (GPU_GET_KERNEL_GSP(pGpu) == NULL) return NV_ERR_NOT_SUPPORTED;
+    if (!nvp->shutdown_bootstrap_attempted)
+    {
+        /* Exact normal TU102 first-publication route records the attempt at
+         * _kgspBootGspRm entry. Before it, constructors/preparation own these
+         * roots without exposing them to this driver's GSP/SEC2. */
+        if (nv->rmapi.hClient != 0 || pGpu->pGpuOpEventImport != NULL)
+            return NV_ERR_NOT_SUPPORTED;
+        status = kgspAbortBootArgsUnpublished_TU102(pGpu, GPU_GET_KERNEL_GSP(pGpu));
+        if (status != NV_OK) return status;
+        return nv_cleanup_retry(nv);
+    }
+    if (!nvp->shutdown_terminal)
+    {
+        status = kgspUnloadRm(pGpu, GPU_GET_KERNEL_GSP(pGpu),
+            KGSP_UNLOAD_MODE_NORMAL, GPU_STATE_DEFAULT);
+        if (status != NV_OK) return status;
+        if (!nvp->shutdown_terminal) return NV_ERR_INVALID_STATE;
+    }
+    /* Only the actual terminal chain records this phase. Retried OS-owned
+     * unbind/cache work must complete before deleting any RM engine owner. */
+    status = nv_cleanup_retry(nv);
+    if (status != NV_OK) return status;
+    return kgspReleaseRetiredBootRoots_TU102(pGpu, GPU_GET_KERNEL_GSP(pGpu));
+}
+
+static NV_STATUS RmUnixFreeRmApiChecked(nv_state_t *nv)
+{
+    NV_STATUS status = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DESTROY);
+    if (status != NV_OK) return status;
+    if (nv->rmapi.hClient != 0)
+    {
+        RM_API *api = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+        status = api->Free(api, nv->rmapi.hClient, nv->rmapi.hClient);
+        if (status == NV_OK) portMemSet(&nv->rmapi, 0, sizeof(nv->rmapi));
+    }
+    rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+    return status;
+}
+
+/* SPDX-License-Identifier: MIT */
+NV_STATUS RmPrepareShutdownAdapterChecked(nv_state_t *nv)
+{
+    nv_priv_t *nvp = NV_GET_NV_PRIV(nv);
+    OBJGPU *pGpu = NV_GET_NV_PRIV_PGPU(nv);
+    NV_STATUS status;
+    if (nvp == NULL) return NV_ERR_INVALID_STATE;
+    if (nvp->shutdown_complete || nvp->shutdown_prepared) return NV_OK;
+    nvp->shutdown_checked = NV_TRUE;
+    if (nvp->shutdown_gpu_detached) return NV_OK;
+    if (pGpu == NULL)
+    {
+        /* Before GPUMGR attach no GPU/GSP owner has been published. */
+        if (nvp->flags & NV_INIT_FLAG_GPUMGR_ATTACH) return NV_ERR_INVALID_STATE;
+        nvp->shutdown_prepared = NV_TRUE;
+        return NV_OK;
+    }
+    if (!(nvp->flags & NV_INIT_FLAG_GPUMGR_ATTACH) || !IsTU102(pGpu) ||
+        !IS_GSP_CLIENT(pGpu) || IS_VIRTUAL(pGpu) || nv->is_external_gpu ||
+        gpuIsCCFeatureEnabled(pGpu) || pGpu->pGpuArch->bGpuArchIsZeroFb)
+        return NV_ERR_NOT_SUPPORTED;
+    /* This native target owns a single-GPU device group. The existing
+     * group destroy path does not destroy a multi-subdevice group. */
+    if (gpumgrGetDeviceGpuMask(gpuGetDeviceInstance(pGpu)) != NVBIT(gpuGetInstance(pGpu)))
+        return NV_ERR_NOT_SUPPORTED;
+    status = gpumgrThreadEnableExpandedGpuVisibility();
+    if (status != NV_OK) return status;
+    /* The private client owns RPC objects, not the KernelGsp/engine objects.
+     * Its successful Free must run while the remote RM is still available. */
+    if (!nvp->shutdown_clients_done)
+    {
+        status = RmUnixFreeRmApiChecked(nv);
+        if (status != NV_OK) goto visibility;
+        nvp->shutdown_clients_done = NV_TRUE;
+    }
+    status = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DESTROY);
+    if (status != NV_OK) goto visibility;
+    status = gpuOpEventImportDetachRemoteChecked(pGpu);
+    if (status == NV_OK) status = osPrepareGpuShutdownChecked(pGpu);
+    rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+    if (status == NV_OK) nvp->shutdown_prepared = NV_TRUE;
+visibility:
+    gpumgrThreadDisableExpandedGpuVisibility();
+    return status;
+}
+
+/* SPDX-License-Identifier: MIT */
+/* Called with API/GPU locks. After gpumgrDetachGpu the GPU/NVOC owner is gone;
+ * only the device-group id and the still-live NV DMA/private/register owner
+ * remain. Failure must not reenter engine or GPU destruction. */
+static NV_STATUS RmFinishDeviceShutdownChecked(nv_state_t *nv, NvU32 instance)
+{
+    nv_priv_t *nvp = NV_GET_NV_PRIV(nv);
+    NV_STATUS status;
+    /* Recheck after local engine/client destruction, which can run nested
+     * RM frees. Do not destroy a different or multi-GPU group on retry. */
+    if (gpumgrGetDeviceGpuMask(instance) != nvp->shutdown_device_mask)
+        return NV_ERR_NOT_SUPPORTED;
+    status = gpumgrDestroyDevice(instance);
+    if (status != NV_OK) return status;
+    if (nvp->flags & NV_INIT_FLAG_DMA) RmTeardownDeviceDma(nv);
+    RmClearPrivateState(nv);
+    RmUnInitAcpiMethods(SYS_GET_INSTANCE());
+    return NV_OK;
+}
+
+NV_STATUS RmShutdownAdapterChecked(
+    nv_state_t *nv
+)
+{
+    nv_priv_t *nvp = NV_GET_NV_PRIV(nv);
+    OBJGPU *pGpu = NV_GET_NV_PRIV_PGPU(nv);
+    NV_STATUS rmStatus = NV_OK;
+    if (nvp == NULL) return NV_ERR_INVALID_STATE;
+    if (nvp->shutdown_complete) return NV_OK;
+    rmStatus = RmPrepareShutdownAdapterChecked(nv);
+    if (rmStatus != NV_OK) return rmStatus;
+    if (!nv_execution_quiesced(nv)) return NV_ERR_STATE_IN_USE;
+    nvp->shutdown_checked = NV_TRUE;
+
+    if (nvp->shutdown_gpu_detached)
+    {
+        NvU32 instance = nvp->shutdown_device_instance;
+        rmStatus = gpumgrThreadEnableExpandedGpuVisibility();
+        if (rmStatus != NV_OK) return rmStatus;
+        rmStatus = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DESTROY);
+        if (rmStatus == NV_OK)
+        {
+            rmStatus = RmFinishDeviceShutdownChecked(nv, instance);
+            rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+            if (rmStatus == NV_OK) rmGpuLockFree(instance);
+        }
+        gpumgrThreadDisableExpandedGpuVisibility();
+        if (rmStatus != NV_OK) return rmStatus;
+        RmTeardownRegisters(nv);
+        nvp->shutdown_complete = NV_TRUE;
+        return NV_OK;
+    }
+    if ((pGpu != NULL) && (nvp->flags & NV_INIT_FLAG_GPUMGR_ATTACH))
+    {
+        NvU32 gpuInstance    = gpuGetInstance(pGpu);
+        NvU32 deviceInstance = gpuGetDeviceInstance(pGpu);
+        OBJSYS         *pSys = SYS_GET_INSTANCE();
+
+        //
+        // Shutdown path requires expanded GPU visibility in GPUMGR in order
+        // to access the GPU undergoing shutdown which may not be fully
+        // initialized, and to continue accessing the GPU undergoing shutdown
+        // after state destroy. RmUnixFreeRmApi will also require it.
+        //
+        rmStatus = gpumgrThreadEnableExpandedGpuVisibility();
+        if (rmStatus != NV_OK) return rmStatus;
+
+        /* This private client's Free RPC needs GSP alive. It does not delete
+         * the GPU's KernelGsp/engine owners. Checked failure keeps hClient. */
+        if (!nvp->shutdown_clients_done)
+        {
+            rmStatus = RmUnixFreeRmApiChecked(nv);
+            if (rmStatus != NV_OK) goto checked_visibility;
+            nvp->shutdown_clients_done = NV_TRUE;
+        }
+
+        nv->ud.cpu_address = 0;
+        nv->ud.size = 0;
+
+        //
+        // LOCK: lock all clients in case of eGPU hot unplug, which
+        // will not wait for all existing RM clients to stop using the GPU.
+        //
+        if (nv->is_external_gpu) { rmStatus = NV_ERR_NOT_SUPPORTED; goto checked_visibility; }
+        if (NV_TRUE)
+        {
+            // LOCK: acquire GPUs lock
+            rmStatus = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DESTROY);
+            if (rmStatus == NV_OK)
+            {
+                /* No power/core/watchdog/engine owner has been deleted yet. */
+                rmStatus = osPrepareGpuShutdownChecked(pGpu);
+                if (rmStatus != NV_OK) goto checked_unlock;
+                if (nvp->shutdown_error != NV_OK) { rmStatus = nvp->shutdown_error; goto checked_unlock; }
+                if (!nvp->shutdown_local_done)
+                {
+                RmDestroyPowerManagement(nv);
+
+                freeNbsiTable(pGpu);
+
+                OBJCL          *pCl  = SYS_GET_CL(pSys);
+                OBJOS          *pOS  = GPU_GET_OS(pGpu);
+                if (pCl != NULL)
+                {
+                    if (nvp->flags & NV_INIT_FLAG_CORE_LOGIC)
+                    {
+                        teardownCoreLogic(pOS, pGpu);
+                    }
+                    else if (nvp->flags & NV_INIT_FLAG_SCALABILITY)
+                    {
+                        osTeardownScalability(pGpu);
+                    }
+                }
+
+                if (nvp->flags & NV_INIT_FLAG_FIFO_WATCHDOG)
+                {
+                    NV_ASSERT(GPU_GET_KERNEL_WATCHDOG(pGpu) != NULL);
+                    if (GPU_GET_KERNEL_WATCHDOG(pGpu) != NULL)
+                    {
+                        krcWatchdogShutdown(pGpu, GPU_GET_KERNEL_RC(pGpu), GPU_GET_KERNEL_WATCHDOG(pGpu));
+                        nvp->flags &= ~NV_INIT_FLAG_FIFO_WATCHDOG;
+                    }
+                }
+
+                rmapiSetDelPendingClientResourcesFromGpuMask(NVBIT(gpuInstance));
+                rmapiDelPendingDevices(NVBIT(gpuInstance));
+
+                if (nvp->flags & NV_INIT_FLAG_GPU_STATE_LOAD)
+                {
+                    if (nvp->shutdown_unload_started) { rmStatus = NV_ERR_INVALID_STATE; goto checked_unlock; }
+                    nvp->shutdown_unload_started = NV_TRUE;
+                    rmStatus = gpuStateUnload(pGpu, GPU_STATE_DEFAULT);
+                    if (rmStatus != NV_OK) { nvp->shutdown_error = rmStatus; goto checked_unlock; }
+                    nvp->flags &= ~NV_INIT_FLAG_GPU_STATE_LOAD;
+                }
+
+                if (nvp->flags & NV_INIT_FLAG_GPU_STATE)
+                {
+                    if (nvp->shutdown_destroy_started) { rmStatus = NV_ERR_INVALID_STATE; goto checked_unlock; }
+                    nvp->shutdown_destroy_started = NV_TRUE;
+                    rmStatus = gpuStateDestroy(pGpu);
+                    if (rmStatus != NV_OK) { nvp->shutdown_error = rmStatus; goto checked_unlock; }
+                    nvp->flags &= ~NV_INIT_FLAG_GPU_STATE;
+                }
+
+                if (IS_DCE_CLIENT(pGpu))
+                {
+                    rmStatus = dceclientDceRmInit(pGpu, GPU_GET_DCECLIENTRM(pGpu), NV_FALSE);
+                    if (rmStatus != NV_OK)
+                    {
+                        NV_PRINTF(LEVEL_ERROR, "DCE firmware RM Shutdown failure\n");
+                    }
+                }
+
+                if (pGpu->getProperty(pGpu, PDB_PROP_GPU_CLKS_IN_TEGRA_SOC))
+                {
+                    NV_PRINTF(LEVEL_INFO, "Disable Clocks\n");
+                    RmDisableDeviceClks(nv);
+                }
+
+                //if (nvp->flags & NV_INIT_FLAG_HAL)
+                //  destroyHal(pDev);
+
+#if NVCPU_IS_X86_64
+                RmFreeX86EmuState(pGpu);
+#endif
+
+                    nvp->shutdown_local_done = NV_TRUE;
+                }
+                rmStatus = gpumgrDetachGpu(gpuInstance);
+                if (rmStatus != NV_OK) goto checked_unlock;
+                /* gpumgrDetachGpu synchronously deletes the GPU/NVOC tree. */
+                nvp->pGpu = NULL;
+                nvp->shutdown_gpu_detached = NV_TRUE;
+                nvp->shutdown_device_instance = deviceInstance;
+                nvp->shutdown_device_mask = NVBIT(gpuInstance);
+                rmStatus = RmFinishDeviceShutdownChecked(nv, deviceInstance);
+checked_unlock:
+                // UNLOCK: release GPUs lock
+                rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+
+                // RM_BASIC_LOCK_MODEL: free GPU lock
+                if (rmStatus == NV_OK) rmGpuLockFree(deviceInstance);
+            }
+
+            // UNLOCK: unlock all clients for eGPU hot unplug path
+            if (nv->is_external_gpu)
+                serverUnlockAllClients(&g_resServ);
+        }
+
+        //
+        // Expanded GPU visibility in GPUMGR is no longer needed once the
+        // GPU is removed from GPUMGR.
+        //
+checked_visibility:
+        gpumgrThreadDisableExpandedGpuVisibility();
+        if (rmStatus != NV_OK) return rmStatus;
+
+    }
+    else
+    {
+        /* No attached GPU and no exposed firmware. A non-NULL unregistered
+         * pGpu is an unsupported ownership shape, never silently deleted. */
+        if (pGpu != NULL) return NV_ERR_NOT_SUPPORTED;
+        if (nvp->flags & NV_INIT_FLAG_DMA) RmTeardownDeviceDma(nv);
+        RmClearPrivateState(nv);
+    }
+
+    RmTeardownRegisters(nv);
+    nvp->shutdown_complete = NV_TRUE;
+    return NV_OK;
+}
+#endif
 
 void RmShutdownAdapter(
     nv_state_t *nv

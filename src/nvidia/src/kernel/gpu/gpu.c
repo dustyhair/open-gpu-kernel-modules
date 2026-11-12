@@ -3822,6 +3822,12 @@ gpuStateUnload_IMPL
 )
 {
     NV_STATUS      rmStatus = NV_OK;
+#if defined(NV_SUNOS)
+    /* Before pre-unload callbacks, event imports, video buffers or engine
+     * destroy can delete owners. Other transition/OS ABIs are unchanged. */
+    rmStatus = osPrepareGpuShutdownChecked(pGpu);
+    if (rmStatus != NV_OK) return rmStatus;
+#endif
     NV_STATUS      fatalErrorStatus = NV_OK;
     NvU64          startTimens = 0U;
 
@@ -4106,6 +4112,12 @@ gpuStateDestroy_IMPL
 )
 {
     NV_STATUS      rmStatus = NV_OK;
+#if defined(NV_SUNOS)
+    /* Before pre-unload callbacks, event imports, video buffers or engine
+     * destroy can delete owners. Other transition/OS ABIs are unchanged. */
+    rmStatus = osPrepareGpuShutdownChecked(pGpu);
+    if (rmStatus != NV_OK) return rmStatus;
+#endif
 
     rmapiControlCacheFreeAllCacheForGpu(pGpu->gpuInstance);
 
@@ -4164,7 +4176,11 @@ gpuStateDestroy_IMPL
         pGpu->setProperty(pGpu, PDB_PROP_GPU_STATE_INITIALIZED, NV_FALSE);
     }
 
-    if (IS_GSP_CLIENT(pGpu))
+    if (IS_GSP_CLIENT(pGpu)
+#if defined(NV_SUNOS)
+        && !osGpuShutdownIsPrepared(pGpu)
+#endif
+       )
     {
         KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
         rmStatus = kgspUnloadRm(pGpu, pKernelGsp,

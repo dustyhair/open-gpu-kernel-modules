@@ -612,6 +612,9 @@ _kgspTeardownNormalChecked_TU102(OBJGPU *pGpu, KernelGsp *pKernelGsp)
     if (status != NV_OK) return status;
     /* Terminal normal unload only, not SR/GC6. All three boot-root fields
      * retain ownership until success or device-held checked cleanup handoff. */
+    /* Completion is recorded BEFORE fallible cache/unbind cleanup. A retry
+     * may finish those OS owners without resending RPCs to a reset GSP. */
+    osGpuRecordTerminalShutdown(pGpu);
     return _kgspReleaseOwnedBootRoots_TU102(pGpu, pKernelGsp);
 }
 #endif
@@ -1491,3 +1494,11 @@ kgspPopulateSrRegionsInfo_TU102
     pKernelGsp->srRegionsInfo.bClockBoost      = pKernelGsp->bBootGspRmWithBoostClocks;
 }
 
+
+#if defined(NV_SUNOS)
+NV_STATUS kgspReleaseRetiredBootRoots_TU102(OBJGPU *pGpu, KernelGsp *pKernelGsp)
+{
+    if (!osGpuTerminalShutdownComplete(pGpu)) return NV_ERR_INVALID_STATE;
+    return _kgspReleaseOwnedBootRoots_TU102(pGpu, pKernelGsp);
+}
+#endif

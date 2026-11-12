@@ -75,7 +75,9 @@ nv_find_locked(nv_match_fn_t match, const void *arg)
     rw_enter(&nv_illumos_devices_lock, RW_READER);
     for (nvis = nv_illumos_devices; nvis != NULL; nvis = nvis->next)
     {
-        sema_p(&nvis->ldata_lock);
+        /* Never wait on ldata while holding the global reader lock.
+         * Detach holds ldata across callbacks, then takes writer to unlink. */
+        if (!sema_tryp(&nvis->ldata_lock)) continue;
         if (match(nvis, arg))
             break;
         sema_v(&nvis->ldata_lock);
@@ -83,6 +85,38 @@ nv_find_locked(nv_match_fn_t match, const void *arg)
     rw_exit(&nv_illumos_devices_lock);
 
     return (nvis);
+}
+
+/* SPDX-License-Identifier: MIT */
+/* Existing kernel reference drops must wait, rather than lose a usage ref
+ * when another caller owns ldata. A temporary pin protects the device after
+ * dropping the global reader lock and before acquiring ldata. New opens use
+ * the nonblocking lookup, so RM reentrant opens cannot self-deadlock. */
+static nv_illumos_state_t *
+nv_find_locked_wait(nv_match_fn_t match, const void *arg)
+{
+    nv_illumos_state_t *nvis;
+    NvU32 seen = 0;
+    for (;;)
+    {
+        rw_enter(&nv_illumos_devices_lock, RW_READER);
+        for (nvis = nv_illumos_devices; nvis != NULL; nvis = nvis->next)
+        {
+            if ((seen & (1U << nvis->minor_num)) == 0) break;
+        }
+        if (nvis == NULL)
+        {
+            rw_exit(&nv_illumos_devices_lock);
+            return NULL;
+        }
+        seen |= 1U << nvis->minor_num;
+        atomic_inc_32(&nvis->lookup_refs);
+        rw_exit(&nv_illumos_devices_lock);
+        sema_p(&nvis->ldata_lock);
+        atomic_dec_32(&nvis->lookup_refs);
+        if (match(nvis, arg)) return nvis;
+        sema_v(&nvis->ldata_lock);
+    }
 }
 
 static NvBool
@@ -201,6 +235,8 @@ NvU32 NV_API_CALL nv_get_dev_minor(nv_state_t *nv)
     return nvis->minor_num;
 }
 
+static void nv_cleanup_block(nv_illumos_state_t *, NV_STATUS);
+
 /*
  * Brings up the device on first use.  Called with ldata_lock held.
  */
@@ -209,9 +245,12 @@ nv_start_device(nv_state_t *nv, nvidia_stack_t *sp)
 {
     nv_illumos_state_t *nvis = NV_GET_NVIS(nv);
     NvBool power_ref = NV_FALSE;
+    NV_STATUS cleanup = NV_OK;
     char name[32];
     int rc;
 
+    if (nvis->cleanup_pending || nvis->detaching ||
+        (nv->flags & NV_FLAG_PERSISTENT_SW_STATE)) return EBUSY;
     if (nv->pci_info.device_id == 0)
     {
         nv_printf(NV_DBG_ERRORS,
@@ -231,6 +270,9 @@ nv_start_device(nv_state_t *nv, nvidia_stack_t *sp)
             return (EINVAL);
     }
     power_ref = NV_TRUE;
+    nvis->start_coarse_ref = NV_TRUE;
+    nvis->execution_quiesced = NV_FALSE;
+    nvis->rm_shutdown_done = NV_FALSE;
 
     if (!(nv->flags & NV_FLAG_PERSISTENT_SW_STATE))
     {
@@ -261,13 +303,20 @@ nv_start_device(nv_state_t *nv, nvidia_stack_t *sp)
     if (!(nv->flags & NV_FLAG_PERSISTENT_SW_STATE))
         rm_i2c_remove_adapters(sp, nv);
 
-    if (!rm_init_adapter(sp, nv))
+    if (!rm_init_adapter_checked(sp, nv, &cleanup))
     {
         NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
             "rm_init_adapter failed, device minor number %d\n",
             nvis->minor_num);
-        rc = EIO;
-        goto failed_queue;
+        /* Core init already attempted checked RM cleanup. Keep the original
+         * power token and every OS execution resource if that failed. */
+        nvis->init_cleanup = NV_TRUE;
+        nvis->stop_fine_ref = NV_TRUE;
+        nvis->rm_shutdown_done = cleanup == NV_OK;
+        nv_cleanup_block(nvis, cleanup);
+        /* API/runtime locks are now released, so IRQ/queue drain is safe. */
+        rc = nv_stop_device(nv, sp);
+        return rc != 0 ? rc : EIO;
     }
 
     /* Generate and cache the UUID for future callers */
@@ -277,6 +326,9 @@ nv_start_device(nv_state_t *nv, nvidia_stack_t *sp)
         nv_acpi_register_notifier(nvis);
 
     nv->flags |= NV_FLAG_INITIALIZED;
+    sema_p(&nvis->mmap_lock);
+    nvis->safe_to_mmap = NV_TRUE;
+    sema_v(&nvis->mmap_lock);
 
     rm_request_dnotifier_state(sp, nv);
 
@@ -307,79 +359,127 @@ failed:
     if (power_ref)
         rm_unref_dynamic_power(sp, nv, NV_DYNAMIC_PM_COARSE);
 
+    nvis->start_coarse_ref = NV_FALSE;
     return (rc);
 }
 
-void
-nv_shutdown_adapter(nvidia_stack_t *sp, nv_state_t *nv)
-{
-    nv_illumos_state_t *nvis = NV_GET_NVIS(nv);
-
-    rm_disable_adapter(sp, nv);
-
-    nv_intr_teardown(nvis);
-
-    if (nv->queue != NULL)
-    {
-        nv->queue = NULL;
-        nv_queue_fini(&nvis->queue);
-    }
-
-    rm_shutdown_adapter(sp, nv);
-
-    if (nv->flags & NV_FLAG_TRIGGER_FLR)
-    {
-        nv_printf(NV_DBG_INFO, "NVRM: Trigger FLR!\n");
-        os_pci_trigger_flr(nv->handle);
-        nv->flags &= ~NV_FLAG_TRIGGER_FLR;
-    }
-}
 
 /*
  * Tears the device down on the last close.  Called with ldata_lock held.
  */
-void
+/* SPDX-License-Identifier: MIT */
+/* ldata_lock serializes phases. The attached/listed dip is the retry root,
+ * independent of the last file's lifetime. No phase asserts GPU quiescence. */
+NV_STATUS NV_API_CALL nv_cleanup_retry(nv_state_t *nv)
+{
+    nv_illumos_state_t *nvis = NV_GET_NVIS(nv);
+    NV_STATUS status = nv_pending_retry(nvis->dip);
+    if (status != NV_OK) return status;
+    return nv_pending_exists(nvis->dip) ? NV_ERR_STATE_IN_USE : NV_OK;
+}
+
+static void nv_cleanup_block(nv_illumos_state_t *nvis, NV_STATUS status)
+{
+    WRITE_ONCE(nvis->cleanup_pending, NV_TRUE);
+    nvis->cleanup_error = status;
+    sema_p(&nvis->mmap_lock);
+    nvis->safe_to_mmap = NV_FALSE;
+    nvis->gpu_wakeup_callback_needed = NV_FALSE;
+    nv_revoke_mappings_locked(nvis);
+    sema_v(&nvis->mmap_lock);
+}
+
+NvBool NV_API_CALL nv_execution_quiesced(nv_state_t *nv)
+{
+    return NV_GET_NVIS(nv)->execution_quiesced;
+}
+
+NV_STATUS
+nv_shutdown_adapter(nvidia_stack_t *sp, nv_state_t *nv)
+{
+    nv_illumos_state_t *nvis = NV_GET_NVIS(nv);
+    NV_STATUS status;
+    /* IRQ, queue, stacks, power and RM are intact for the checked terminal
+     * decision. rm_disable_adapter's void engine unload is not called. */
+    if (!nvis->execution_quiesced)
+    {
+        status = rm_prepare_shutdown_adapter_checked(sp, nv);
+        if (status != NV_OK) return status;
+        /* Outside API/GPU locks: IRQ bottom halves and work items can drain.
+         * These resources were held until the actual terminal decision. */
+        nv_stop_rc_timer(nv);
+        nv_acpi_unregister_notifier(nvis);
+        nv_intr_teardown(nvis);
+        if (nv->queue != NULL)
+        {
+            nv->queue = NULL;
+            nv_queue_fini(&nvis->queue);
+        }
+        nvis->execution_quiesced = NV_TRUE;
+    }
+    if (nvis->rm_shutdown_done) return NV_OK;
+    status = rm_shutdown_adapter_checked(sp, nv);
+    if (status != NV_OK) return status;
+    nvis->rm_shutdown_done = NV_TRUE;
+    return NV_OK;
+}
+
+int
 nv_stop_device(nv_state_t *nv, nvidia_stack_t *sp)
 {
     nv_illumos_state_t *nvis = NV_GET_NVIS(nv);
-    static int persistence_mode_notice_logged;
-
-    if (!(nv->flags & NV_FLAG_INITIALIZED))
-        return;
-
-    rm_ref_dynamic_power(sp, nv, NV_DYNAMIC_PM_FINE);
-
-    if (!nv->removed)
+    NV_STATUS status;
+    if (!(nv->flags & NV_FLAG_INITIALIZED) && !nvis->init_cleanup &&
+        !nvis->cleanup_pending)
+        return 0;
+    if (nvis->usage_count != 0) return EBUSY;
+    if (nvis->rm_shutdown_done && nvis->execution_quiesced &&
+        !nvis->start_coarse_ref && !nvis->stop_fine_ref)
     {
-        if (nv->flags & NV_FLAG_PERSISTENT_SW_STATE)
-        {
-            rm_disable_adapter(sp, nv);
-        }
-        else
-        {
-            nv_acpi_unregister_notifier(nvis);
-            nv_shutdown_adapter(sp, nv);
-        }
+        /* Late OS-only abort after a completed stop owns no RM object or
+         * execution/power resource. Do not resurrect or repeat destruction. */
+        status = nv_cleanup_retry(nv);
+        nvis->cleanup_error = status;
+        if (status == NV_OK) WRITE_ONCE(nvis->cleanup_pending, NV_FALSE);
+        return status == NV_OK ? 0 : EIO;
     }
-
-    if (!(nv->flags & NV_FLAG_PERSISTENT_SW_STATE))
-        nv_dev_free_stacks(nvis);
-
-    if ((nv->flags & NV_FLAG_PERSISTENT_SW_STATE) &&
-        !persistence_mode_notice_logged)
+    if ((nv->flags & NV_FLAG_PERSISTENT_SW_STATE) || nv->removed)
     {
-        nv_printf(NV_DBG_ERRORS, "NVRM: Persistence mode is deprecated and"
-                  " will be removed in a future release. Please use"
-                  " nvidia-persistenced instead.\n");
-        persistence_mode_notice_logged = 1;
+        nv_cleanup_block(nvis, NV_ERR_NOT_SUPPORTED);
+        return EBUSY;
     }
-
+    nv_cleanup_block(nvis, NV_ERR_STATE_IN_USE);
+    /* A successful init dropped its FINE ref. Failed init still owns the
+     * original COARSE reference before the success-path FINE drop. Acquire exactly one FINE ref for stop. */
+    if (!nvis->stop_fine_ref)
+    {
+        status = rm_ref_dynamic_power(sp, nv, NV_DYNAMIC_PM_FINE);
+        if (status != NV_OK) { nvis->cleanup_error = status; return EIO; }
+        nvis->stop_fine_ref = NV_TRUE;
+    }
+    if (!nvis->rm_shutdown_done || !nvis->execution_quiesced)
+    {
+        status = nv_shutdown_adapter(sp, nv);
+        if (status != NV_OK) { nvis->cleanup_error = status; return EIO; }
+    }
+    /* Stop can create new pending records. Never repeat completed RM
+     * destruction while retrying that later OS-only ownership phase. */
+    status = nv_cleanup_retry(nv);
+    if (status != NV_OK) { nvis->cleanup_error = status; return EIO; }
+    nv_dev_free_stacks(nvis);
     nv->flags &= ~NV_FLAG_INITIALIZED;
-
-    if (!(nv->flags & NV_FLAG_PERSISTENT_SW_STATE))
+    if (nvis->start_coarse_ref)
+    {
         rm_unref_dynamic_power(sp, nv, NV_DYNAMIC_PM_COARSE);
-    else
-        rm_unref_dynamic_power(sp, nv, NV_DYNAMIC_PM_FINE);
+        nvis->start_coarse_ref = NV_FALSE;
+    }
+    /* Existing convention balances the start COARSE token with the stop
+     * FINE acquisition in FINE mode; COARSE mode ignores FINE calls. */
+    nvis->stop_fine_ref = NV_FALSE;
+    nvis->init_cleanup = NV_FALSE;
+    nvis->cleanup_error = NV_OK;
+    WRITE_ONCE(nvis->cleanup_pending, NV_FALSE);
+    return 0;
 }
 
 static void
@@ -413,6 +513,15 @@ nv_open_device(nv_state_t *nv, nvidia_stack_t *sp)
     nv_illumos_state_t *nvis = NV_GET_NVIS(nv);
     int rc;
 
+    if (nvis->detaching) return EBUSY;
+    if (nvis->cleanup_pending || nvis->init_cleanup)
+    {
+        if (nvis->usage_count != 0) return EBUSY;
+        rc = nv_stop_device(nv, sp); /* exactly one bounded retry */
+        if (rc != 0) return rc;
+    }
+    /* Once NVKMS removal began, this device is draining toward detach. */
+    if (nvis->modeset_detach_done) return EBUSY;
     if ((nv->flags & NV_FLAG_EXCLUDE) != 0)
     {
         char *uuid = rm_get_gpu_uuid(sp, nv);
@@ -455,7 +564,7 @@ nv_open_device(nv_state_t *nv, nvidia_stack_t *sp)
 }
 
 /* Drops a usage reference.  Called with ldata_lock held. */
-void
+int
 nv_close_device(nv_state_t *nv, nvidia_stack_t *sp)
 {
     nv_illumos_state_t *nvis = NV_GET_NVIS(nv);
@@ -465,11 +574,12 @@ nv_close_device(nv_state_t *nv, nvidia_stack_t *sp)
         nv_printf(NV_DBG_ERRORS,
                   "NVRM: Attempting to close unopened minor device %u!\n",
                   nvis->minor_num);
-        return;
+        return EINVAL;
     }
 
     if (atomic_dec_64_nv(&nvis->usage_count) == 0)
-        nv_stop_device(nv, sp);
+        return nv_stop_device(nv, sp);
+    return 0;
 }
 
 /*
@@ -497,21 +607,30 @@ nvidia_dev_get(NvU32 gpu_id, nvidia_stack_t *sp, NvBool reset_aware)
     return (-rc);
 }
 
-void
-nvidia_dev_put(NvU32 gpu_id, nvidia_stack_t *sp, NvBool reset_aware)
+int
+nvidia_dev_put_checked(NvU32 gpu_id, nvidia_stack_t *sp, NvBool reset_aware)
 {
     nv_illumos_state_t *nvis;
     nv_state_t *nv;
+    int rc;
 
-    nvis = nv_find_gpu_id_locked(gpu_id);
+    nvis = nv_find_locked_wait(nv_match_gpu_id, &gpu_id);
     if (nvis == NULL)
-        return;
+        return ENODEV;
 
     nv = NV_STATE_PTR(nvis);
     if (!reset_aware)
         (void) rm_set_external_kernel_client_count(sp, nv, NV_FALSE);
-    nv_close_device(nv, sp);
+    rc = nv_close_device(nv, sp);
     sema_v(&nvis->ldata_lock);
+    return rc;
+}
+
+void
+nvidia_dev_put(NvU32 gpu_id, nvidia_stack_t *sp, NvBool reset_aware)
+{
+    if (nvidia_dev_put_checked(gpu_id, sp, reset_aware) != 0)
+        nv_printf(NV_DBG_ERRORS, "NVRM: device cleanup retained for retry\n");
 }
 
 /*
@@ -544,7 +663,8 @@ nvidia_dev_get_uuid(const NvU8 *uuid, nvidia_stack_t *sp)
             return (0);
         }
 
-        nv_close_device(nv, sp);
+        if (nv_close_device(nv, sp) != 0)
+        nv_printf(NV_DBG_ERRORS, "NVRM: device cleanup retained for retry\n");
         sema_v(&nvis->ldata_lock);
 
         /* Opening always caches the UUID; a GPU without one cannot match. */
@@ -558,13 +678,14 @@ nvidia_dev_get_uuid(const NvU8 *uuid, nvidia_stack_t *sp)
 void
 nvidia_dev_put_uuid(const NvU8 *uuid, nvidia_stack_t *sp)
 {
-    nv_illumos_state_t *nvis = nv_find_uuid_locked(uuid);
+    nv_illumos_state_t *nvis = nv_find_locked_wait(nv_match_uuid, uuid);
 
     if (nvis == NULL)
         return;
 
-    nv_close_device(NV_STATE_PTR(nvis), sp);
     (void) rm_set_external_kernel_client_count(sp, NV_STATE_PTR(nvis), NV_FALSE);
+    if (nv_close_device(NV_STATE_PTR(nvis), sp) != 0)
+        nv_printf(NV_DBG_ERRORS, "NVRM: UUID cleanup retained for retry\n");
     sema_v(&nvis->ldata_lock);
 }
 
@@ -616,4 +737,29 @@ nvidia_dev_get_pci_info(const NvU8 *uuid, struct pci_dev **pci_dev_out,
 
     sema_v(&nvis->ldata_lock);
     return (0);
+}
+
+/* SPDX-License-Identifier: MIT */
+/* Do not return an unreferenced nvis pointer to the devmap callbacks. GPU FD
+ * usage refs serialize setup with stop; foreign control-FD map ownership is
+ * still a separate unaccepted lifetime contract. This check denies observed
+ * cleanup/detach phases, and also covers sysmem faults through a control FD. */
+NvBool nv_mapping_blocked(dev_info_t *dip, NvBool new_mapping)
+{
+    nv_illumos_state_t *nvis;
+    NvBool blocked = NV_TRUE;
+    if (dip == nv_ctl_dip) return NV_FALSE;
+    rw_enter(&nv_illumos_devices_lock, RW_READER);
+    for (nvis = nv_illumos_devices; nvis != NULL; nvis = nvis->next)
+    {
+        if (nvis->dip == dip)
+        {
+            blocked = READ_ONCE(nvis->cleanup_pending) ||
+                READ_ONCE(nvis->detaching) ||
+                (new_mapping && READ_ONCE(nvis->modeset_detach_done));
+            break;
+        }
+    }
+    rw_exit(&nv_illumos_devices_lock);
+    return blocked;
 }

@@ -5444,6 +5444,10 @@ _kgspBootGspRm(OBJGPU *pGpu, KernelGsp *pKernelGsp, GSP_FIRMWARE *pGspFw, GPU_MA
     NV_ASSERT_OR_RETURN(pbRetry != NULL, NV_ERR_INVALID_ARGUMENT);
     *pbRetry = NV_FALSE;
 
+#if defined(NV_SUNOS)
+    /* Before the first possible publication/bootstrap operation. */
+    osGpuRecordBootstrapAttempt(pGpu);
+#endif
     // Fail early if WPR2 is up
     if (kgspIsWpr2Up_HAL(pGpu, pKernelGsp) &&
         (!pGpu->getProperty(pGpu, PDB_PROP_GPU_PREINITIALIZED_WPR_REGION)))
@@ -5969,6 +5973,11 @@ kgspUnloadRm_IMPL
 
     if (rpcStatus != NV_OK)
     {
+#if defined(NV_SUNOS)
+        /* Only the real terminal completion callback permits recovery from
+         * a failed suspend RPC. A state flag alone never authorizes reset. */
+        if (osGpuTerminalShutdownComplete(pGpu)) return status;
+#endif
         return rpcStatus;
     }
 

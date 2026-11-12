@@ -6359,3 +6359,146 @@ rm_pmu_perfmon_get_load_exit:
 
     return status;
 }
+
+#if defined(NV_SUNOS)
+NvBool NV_API_CALL rm_init_adapter_checked(
+    nvidia_stack_t *sp,
+    nv_state_t *pNv, NV_STATUS *cleanupStatus
+)
+{
+    THREAD_STATE_NODE threadState;
+    NvBool     retval = NV_FALSE;
+    void      *fp;
+    NvBool     bEnabled;
+
+    if (cleanupStatus == NULL) return NV_FALSE;
+    *cleanupStatus = NV_OK;
+    NV_ENTER_RM_RUNTIME(sp,fp);
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_DEVICE_INIT);
+
+    //
+    // If GPU is driving any frame buffer console(vesafb, efifb etc)
+    // mark the console as client driven
+    //
+    pNv->client_managed_console = rm_get_uefi_console_status(pNv);
+
+    //
+    // For GPU driving console, disable console access here, to ensure no console
+    // writes through BAR1 can interfere with physical RM's setup of BAR1
+    //
+    if (pNv->client_managed_console && !pNv->sysmem_mapped_console)
+    {
+        os_disable_console_access();
+    }
+
+    // LOCK: acquire API lock
+    if (rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_INIT) == NV_OK)
+    {
+        if (!((gpumgrQueryGpuDrainState(pNv->gpu_id, &bEnabled, NULL) == NV_OK)
+              && bEnabled))
+        {
+            if (pNv->flags & NV_FLAG_PERSISTENT_SW_STATE)
+            {
+                *cleanupStatus = NV_ERR_NOT_SUPPORTED;
+            }
+            else
+            {
+                retval = RmInitAdapterChecked(pNv, cleanupStatus);
+            }
+        }
+
+        // UNLOCK: release API lock
+        rmapiLockRelease();
+    }
+
+    if (pNv->client_managed_console && !pNv->sysmem_mapped_console)
+    {
+        os_enable_console_access();
+    }
+
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    NV_EXIT_RM_RUNTIME(sp,fp);
+
+    return retval;
+}
+
+NV_STATUS NV_API_CALL rm_prepare_shutdown_adapter_checked(
+    nvidia_stack_t *sp,
+    nv_state_t *pNv
+)
+{
+    NV_STATUS status;
+    THREAD_STATE_NODE threadState;
+    void      *fp;
+
+    NV_ENTER_RM_RUNTIME(sp,fp);
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+
+    if (pNv->client_managed_console && !pNv->sysmem_mapped_console)
+    {
+        os_disable_console_access();
+    }
+
+    status = os_flush_work_queue(pNv->queue, NV_TRUE);
+    if (status != NV_OK) goto checked_done;
+    // LOCK: acquire API lock
+    status = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DESTROY);
+    if (status == NV_OK)
+    {
+        status = RmPrepareShutdownAdapterChecked(pNv);
+
+        // UNLOCK: release API lock
+        rmapiLockRelease();
+    }
+
+checked_done:
+    if (pNv->client_managed_console && !pNv->sysmem_mapped_console)
+    {
+        os_enable_console_access();
+    }
+
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    NV_EXIT_RM_RUNTIME(sp,fp);
+    return status;
+}
+
+NV_STATUS NV_API_CALL rm_shutdown_adapter_checked(
+    nvidia_stack_t *sp,
+    nv_state_t *pNv
+)
+{
+    NV_STATUS status;
+    THREAD_STATE_NODE threadState;
+    void      *fp;
+
+    NV_ENTER_RM_RUNTIME(sp,fp);
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+
+    if (pNv->client_managed_console && !pNv->sysmem_mapped_console)
+    {
+        os_disable_console_access();
+    }
+
+    status = NV_OK; /* prepare drained the queue before quiescing it */
+    if (status != NV_OK) goto checked_done;
+    // LOCK: acquire API lock
+    status = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DESTROY);
+    if (status == NV_OK)
+    {
+        status = RmShutdownAdapterChecked(pNv);
+
+        // UNLOCK: release API lock
+        rmapiLockRelease();
+    }
+
+checked_done:
+    if (pNv->client_managed_console && !pNv->sysmem_mapped_console)
+    {
+        os_enable_console_access();
+    }
+
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    NV_EXIT_RM_RUNTIME(sp,fp);
+    return status;
+}
+#endif

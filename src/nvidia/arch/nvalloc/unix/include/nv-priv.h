@@ -305,6 +305,23 @@ typedef struct
 
     NvU32 flags;
     NvU32 status;
+#if defined(NV_SUNOS)
+    /* API/GPU locks serialize these phases. Terminal is recorded only by
+     * the real successful TU102 reset/FWSEC/Booter completion chain. */
+    NvBool shutdown_checked;
+    NvBool shutdown_terminal;
+    NvBool shutdown_bootstrap_attempted;
+    NvBool shutdown_clients_done;
+    NvBool shutdown_prepared;
+    NvBool shutdown_complete;
+    NvBool shutdown_unload_started;
+    NvBool shutdown_destroy_started;
+    NvBool shutdown_local_done;
+    NvBool shutdown_gpu_detached;
+    NvU32 shutdown_device_instance;
+    NvU32 shutdown_device_mask;
+    NV_STATUS shutdown_error;
+#endif
 
     nv_i2c_adapter_entry_t i2c_adapters[MAX_I2C_ADAPTERS];
 

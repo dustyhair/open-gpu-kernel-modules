@@ -134,6 +134,8 @@ nv_devmap_access(devmap_cookie_t dhp, void *pvtp, offset_t off, size_t len,
     nv_state_t *nv;
     int rc;
 
+    if (READ_ONCE(dp->nvifp->nvis->cleanup_pending) ||
+        READ_ONCE(dp->nvifp->nvis->detaching) || (dp->at != NULL && nv_mapping_blocked(dp->at->dip, NV_FALSE))) return EFAULT;
     if (!dp->device_memory)
         return devmap_default_access(dhp, pvtp, off, len, type, rw);
 
@@ -238,6 +240,7 @@ nv_devmap_sysmem(nv_illumos_file_private_t *nvifp, devmap_cookie_t dhp,
 
     if (at == NULL || at->flags.user)
         return (EINVAL);
+    if (nv_mapping_blocked(at->dip, NV_TRUE)) return EBUSY;
 
     /* RM validates mappings at offset 0 of the fd only. */
     if (off != 0)

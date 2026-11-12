@@ -353,6 +353,18 @@ struct nv_illumos_state_s {
 
     /* serializes open/close/start/stop, like Linux's ldata_lock */
     ksema_t                 ldata_lock;
+    /* Device-rooted retry ownership. ldata_lock serializes phase changes;
+     * pending/detaching are also read with READ_ONCE by map/open guards. */
+    volatile uint32_t       lookup_refs;
+    NvBool                  cleanup_pending;
+    NvBool                  detaching;
+    NvBool                  modeset_detach_done;
+    NvBool                  init_cleanup;
+    NvBool                  rm_shutdown_done;
+    NvBool                  execution_quiesced;
+    NvBool                  stop_fine_ref;
+    NvBool                  start_coarse_ref;
+    NV_STATUS               cleanup_error;
     volatile uint64_t       usage_count;
     uint32_t                console_open_count; /* fallback clones; ldata_lock */
 
@@ -406,11 +418,11 @@ nv_illumos_state_t *nv_find_minor(NvU32 minor);
 nv_illumos_state_t *nv_find_minor_locked(NvU32 minor);
 int  nv_dev_alloc_stacks(nv_illumos_state_t *);
 void nv_dev_free_stacks(nv_illumos_state_t *);
-void nv_shutdown_adapter(nvidia_stack_t *, nv_state_t *);
+NV_STATUS nv_shutdown_adapter(nvidia_stack_t *, nv_state_t *);
 int  nv_start_device(nv_state_t *, nvidia_stack_t *);
-void nv_stop_device(nv_state_t *, nvidia_stack_t *);
+int nv_stop_device(nv_state_t *, nvidia_stack_t *);
 int  nv_open_device(nv_state_t *, nvidia_stack_t *);
-void nv_close_device(nv_state_t *, nvidia_stack_t *);
+int nv_close_device(nv_state_t *, nvidia_stack_t *);
 int  nvidia_dev_get(NvU32 gpu_id, nvidia_stack_t *sp, NvBool reset_aware);
 void nvidia_dev_put(NvU32 gpu_id, nvidia_stack_t *sp, NvBool reset_aware);
 nv_illumos_state_t *nv_find_gpu_id_locked(NvU32 gpu_id);
@@ -575,3 +587,12 @@ static inline int nv_status_to_errno(NV_STATUS status)
 }
 
 #endif /* _NV_ILLUMOS_H_ */
+
+/* Implemented checked SunOS RM companions; no other OS ABI changes. */
+NvBool NV_API_CALL rm_init_adapter_checked(nvidia_stack_t *, nv_state_t *, NV_STATUS *);
+NV_STATUS NV_API_CALL rm_prepare_shutdown_adapter_checked(nvidia_stack_t *, nv_state_t *);
+NV_STATUS NV_API_CALL rm_shutdown_adapter_checked(nvidia_stack_t *, nv_state_t *);
+NV_STATUS NV_API_CALL nv_cleanup_retry(nv_state_t *);
+NvBool NV_API_CALL nv_execution_quiesced(nv_state_t *);
+NvBool nv_mapping_blocked(dev_info_t *, NvBool);
+int nvidia_dev_put_checked(NvU32, nvidia_stack_t *, NvBool);

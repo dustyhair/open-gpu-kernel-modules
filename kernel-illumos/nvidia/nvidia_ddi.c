@@ -577,6 +577,7 @@ fail_early:
     return (DDI_FAILURE);
 }
 
+/* SPDX-License-Identifier: MIT */
 static int
 nv_detach_gpu(dev_info_t *dip)
 {
@@ -584,79 +585,83 @@ nv_detach_gpu(dev_info_t *dip)
     nv_illumos_state_t **pp;
     nv_state_t *nv;
     nvidia_stack_t *sp = NULL;
-
-    if (nvis == NULL)
-        return (DDI_FAILURE);
-
+    int rc = DDI_FAILURE;
+    NvBool remove_modeset;
+    NV_STATUS status;
+    if (nvis == NULL || nv_stack_alloc(&sp) != 0) return DDI_FAILURE;
     nv = NV_STATE_PTR(nvis);
-
-    if (nv_pending_retry(dip) != NV_OK || nv_pending_exists(dip))
-        return (DDI_FAILURE);
-    if (nv_stack_alloc(&sp) != 0)
-        return (DDI_FAILURE);
-
-    /* NVKMS drops its reference on the GPU here; it must not hold locks. */
-    nvidia_modeset_remove(nv->gpu_id);
-
     rw_enter(&nv_illumos_devices_lock, RW_WRITER);
-    sema_p(&nvis->ldata_lock);
-    if (nvis->usage_count != 0 || nvis->console_open_count != 0)
+    /* No list lock may block on ldata. Lookups obey the same try rule. */
+    if (!sema_tryp(&nvis->ldata_lock))
+    {
+        rw_exit(&nv_illumos_devices_lock);
+        nv_stack_free(sp);
+        return DDI_FAILURE;
+    }
+    if (nvis->detaching)
     {
         sema_v(&nvis->ldata_lock);
         rw_exit(&nv_illumos_devices_lock);
         nv_stack_free(sp);
-        return (DDI_FAILURE);
+        return DDI_FAILURE;
     }
-
+    WRITE_ONCE(nvis->detaching, NV_TRUE);
+    remove_modeset = !nvis->modeset_detach_done;
+    rw_exit(&nv_illumos_devices_lock);
+    sema_v(&nvis->ldata_lock);
+    /* Reservation denies new opens, while NVKMS may drop its existing ref.
+     * No list/ldata lock is held through this reentrant callback. */
+    if (remove_modeset) nvidia_modeset_remove(nv->gpu_id);
+    sema_p(&nvis->ldata_lock);
+    nvis->modeset_detach_done = NV_TRUE;
+    if (nvis->usage_count != 0 || nvis->console_open_count != 0) goto retained;
+    /* Device/list/minors stay published throughout the bounded stop attempt.
+     * Card-info reentry can take the reader lock; opens cannot take ldata. */
+    if (nv_stop_device(nv, sp) != 0) goto retained;
+    status = nv_cleanup_retry(nv);
+    if (status != NV_OK)
+    {
+        WRITE_ONCE(nvis->cleanup_pending, NV_TRUE);
+        nvis->cleanup_error = status;
+        goto retained;
+    }
+    /* No new usage owner can enter while detaching+ldata are held. */
+    rw_enter(&nv_illumos_devices_lock, RW_WRITER);
+    if (nvis->lookup_refs != 0)
+    {
+        rw_exit(&nv_illumos_devices_lock);
+        goto retained;
+    }
     for (pp = &nv_illumos_devices; *pp != NULL; pp = &(*pp)->next)
     {
-        if (*pp == nvis)
-        {
-            *pp = nvis->next;
-            break;
-        }
+        if (*pp == nvis) { *pp = nvis->next; break; }
     }
     nv_minor_bitmap &= ~(1U << nvis->minor_num);
     rw_exit(&nv_illumos_devices_lock);
-
     rm_notify_gpu_removal(sp, nv);
-    rm_check_for_gpu_surprise_removal(sp, nv);
-
-    nv_stop_device(nv, sp);
-
     nv_console_detach(nvis);
-
     rm_cleanup_dynamic_power_management(sp, nv);
-
     ddi_remove_minor_node(dip, NULL);
-
     nv->removed = NV_TRUE;
-
-    if (nv->flags & NV_FLAG_PERSISTENT_SW_STATE)
-    {
-        rm_disable_gpu_state_persistence(sp, nv);
-        nv_shutdown_adapter(sp, nv);
-        nv_dev_free_stacks(nvis);
-    }
-
     sema_v(&nvis->ldata_lock);
-
-    /* Wait out status queries still using nv from nv_get_adapter_state(). */
+    /* Wait out status readers which found the old nv before list removal. */
     rw_enter(&nv_adapter_state_lock, RW_WRITER);
     rw_exit(&nv_adapter_state_lock);
-
     rm_i2c_remove_adapters(sp, nv);
     rm_free_private_state(sp, nv);
-
     nv_lock_destroy_locks(sp, nv);
     list_destroy(&nvis->open_files);
-
     ddi_set_driver_private(dip, NULL);
     pci_config_teardown(&nvis->pci_cfg);
     kmem_free(nvis, sizeof (*nvis));
-
+    rc = DDI_SUCCESS;
+    goto done;
+retained:
+    WRITE_ONCE(nvis->detaching, NV_FALSE);
+    sema_v(&nvis->ldata_lock);
+done:
     nv_stack_free(sp);
-    return (DDI_SUCCESS);
+    return rc;
 }
 
 static int

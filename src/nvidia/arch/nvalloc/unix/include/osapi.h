@@ -201,3 +201,9 @@ static inline NvBool rm_is_system_notebook(void)
 }
 
 #endif // _OSAPI_H_
+
+#if defined(NV_SUNOS)
+NvBool RmInitAdapterChecked(nv_state_t *, NV_STATUS *);
+NV_STATUS RmPrepareShutdownAdapterChecked(nv_state_t *);
+NV_STATUS RmShutdownAdapterChecked(nv_state_t *);
+#endif
