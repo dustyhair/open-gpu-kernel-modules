@@ -37,7 +37,8 @@
     "src/nvidia/inc/kernel/os/os.h": "2524bcf8fa4b274833e944f5c4c39079e3fc8f7511f5b1d11884767b31b2d45a",
     "src/nvidia/src/kernel/gpu/gpu.c": "8cfb0a5654f595ae13b44ef3e132ab00804e9d2461349c56925ef3b484effc98",
     "src/nvidia/src/kernel/gpu/gpu_op_event_import.c": "574ba63d97fac652298772af9050a5d663da23061dcea05d3e713e11faef33dc",
-    "kernel-illumos/Makefile": "6f4aa8c677f28ab4f9c6f984aa8fe1f6523e3998ce0b270470e0f438f60faa21"
+    "kernel-illumos/Makefile": "6f4aa8c677f28ab4f9c6f984aa8fe1f6523e3998ce0b270470e0f438f60faa21",
+    "src/nvidia/Makefile": "901160b8c34a90b5290575d18a1ddc6719b6b6e8c1b754cffcb312455c8fce3f"
   },
   "source_floor": {
     "illumos": "e87b80a2efc26d1ec13ca4930287ccc2e8ca2508",
@@ -70,5 +71,6 @@
   "outer_cache_merge_orders_identical": true,
   "HAT57_candidate_source": "104b626490c974c34f6cde7b476e408cf2ffccd2",
   "HAT57_runtime_accepted": false,
-  "build_configuration_fix": "nvidia_mem.o explicitly uses _MACHDEP, matching private HAT/cpuset layout needed by Cache57; first full frontend compile failure preserved"
+  "build_configuration_fix": "nvidia_mem.o explicitly uses _MACHDEP, matching private HAT/cpuset layout needed by Cache57; first full frontend compile failure preserved",
+  "checked_RM_export_fix": "SunOS-only GNU ld export roots retain the3 real checked RM API sections. Full link audit exposed --gc-sections dropping previously syntax-only APIs. No stub or otherOS export change."
 }

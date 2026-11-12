@@ -158,6 +158,14 @@ else
 endif
 EXPORTS_LINK_COMMAND = exports_link_command.txt
 
+# The illumos frontend calls these checked companions across the RM boundary.
+# Keep their real sections through --gc-sections only for the SunOS port.
+ifeq ($(TARGET_OS),SunOS)
+  NV_KERNEL_O_LDFLAGS += --undefined=rm_init_adapter_checked
+  NV_KERNEL_O_LDFLAGS += --undefined=rm_prepare_shutdown_adapter_checked
+  NV_KERNEL_O_LDFLAGS += --undefined=rm_shutdown_adapter_checked
+endif
+
 ifeq ($(TARGET_ARCH),x86_64)
   COMPILER_TYPE := $(call GET_COMPILER_TYPE, $(CC))
   ENDBR_SUPPORTED := $(call AS_HAS_INSTR, endbr64)
