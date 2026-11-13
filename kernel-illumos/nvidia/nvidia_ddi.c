@@ -352,6 +352,15 @@ nv_console_detach(nv_illumos_state_t *nvis)
     nvis->console_fb = NULL;
 }
 
+/*
+ * Physical attach is deliberately observable on the serial console.  These
+ * fixed milestones contain no pointers or private firmware data.  They make
+ * a stopped attach distinguishable from a machine that was paused by a
+ * serial BREAK before the next experiment changes any recovery policy.
+ */
+#define NV_ATTACH_DIAG(dip, stage) \
+    dev_err((dip), CE_NOTE, "RTX615_ATTACH_DIAG %s", (stage))
+
 static int
 nv_attach_gpu(dev_info_t *dip)
 {
@@ -365,8 +374,10 @@ nv_attach_gpu(dev_info_t *dip)
     char name[32];
     int rc;
 
+    NV_ATTACH_DIAG(dip, "A00 enter");
     if (pci_config_setup(dip, &cfg) != DDI_SUCCESS)
         return (DDI_FAILURE);
+    NV_ATTACH_DIAG(dip, "A01 pci-config-ready");
 
     vendor = pci_config_get16(cfg, PCI_CONF_VENID);
     device = pci_config_get16(cfg, PCI_CONF_DEVID);
@@ -374,24 +385,29 @@ nv_attach_gpu(dev_info_t *dip)
     subdevice = pci_config_get16(cfg, PCI_CONF_SUBSYSID);
     class = pci_config_get8(cfg, PCI_CONF_BASCLASS);
     subclass = pci_config_get8(cfg, PCI_CONF_SUBCLASS);
+    NV_ATTACH_DIAG(dip, "A02 pci-identifiers-read");
 
     if (nv_pci_dip_bdf(dip, &bus, &slot, &func) != DDI_SUCCESS)
     {
         pci_config_teardown(&cfg);
         return (DDI_FAILURE);
     }
+    NV_ATTACH_DIAG(dip, "A03 bdf-ready");
 
     if (nv_stack_alloc(&sp) != 0)
     {
         pci_config_teardown(&cfg);
         return (DDI_FAILURE);
     }
+    NV_ATTACH_DIAG(dip, "A04 stack-ready");
 
+    NV_ATTACH_DIAG(dip, "A05 bar-firewall-begin");
     if (!rm_wait_for_bar_firewall(sp, 0, bus, slot, func, device, subdevice))
     {
         nv_printf(NV_DBG_ERRORS, "NVRM: failed to wait for bar firewall to lower\n");
         goto fail_early;
     }
+    NV_ATTACH_DIAG(dip, "A06 bar-firewall-complete");
 
     if (!rm_is_supported_pci_device(class, subclass, vendor, device,
             subvendor, subdevice, NV_FALSE))
@@ -401,6 +417,7 @@ nv_attach_gpu(dev_info_t *dip)
             0, bus, slot, func);
         goto fail_early;
     }
+    NV_ATTACH_DIAG(dip, "A07 pci-device-supported");
 
     nvis = kmem_zalloc(sizeof (*nvis), KM_SLEEP);
     nv = NV_STATE_PTR(nvis);
@@ -424,16 +441,20 @@ nv_attach_gpu(dev_info_t *dip)
     nv->interrupt_line = pci_config_get8(cfg, PCI_CONF_ILINE);
     nv->cpu_numa_node_id = -1;
     nv->ats_support = NV_FALSE;
+    NV_ATTACH_DIAG(dip, "A08 state-ready");
 
+    NV_ATTACH_DIAG(dip, "A09 bar-map-begin");
     if (nv_pci_map_bars(nvis) != 0)
     {
         dev_err(dip, CE_WARN, "no usable BARs assigned");
         goto fail_free;
     }
+    NV_ATTACH_DIAG(dip, "A10 bars-mapped");
 
     nv->handle = nv_pci_handle_for_dip(dip);
     if (nv->handle == NULL)
         goto fail_free;
+    NV_ATTACH_DIAG(dip, "A11 pci-handle-ready");
 
     nvis->dma_dev.dip = dip;
     nvis->dma_dev.nvis = nvis;
@@ -447,24 +468,31 @@ nv_attach_gpu(dev_info_t *dip)
     if (nv_pending_retry(dip) != NV_OK ||
         nv_dma_detect_remap(dip, &nvis->dma_remap) != NV_OK)
         goto fail_free;
+    NV_ATTACH_DIAG(dip, "A12 dma-policy-ready");
     if (nvis->dma_remap)
         dev_err(dip, CE_CONT, "?DMA is remapped by an IOMMU\n");
 
     /* Enable memory decode and bus mastering. */
     cmd = pci_config_get16(cfg, PCI_CONF_COMM);
     pci_config_put16(cfg, PCI_CONF_COMM, cmd | PCI_COMM_MAE | PCI_COMM_ME);
+    NV_ATTACH_DIAG(dip, "A13 pci-decode-busmaster-enabled");
 
     if (!nv_lock_init_locks(sp, nv))
         goto fail_free;
+    NV_ATTACH_DIAG(dip, "A14 locks-ready");
 
+    NV_ATTACH_DIAG(dip, "A15 rm-device-check-begin");
     if (rm_is_supported_device(sp, nv) != NV_OK)
         goto fail_locks;
+    NV_ATTACH_DIAG(dip, "A16 rm-device-supported");
 
+    NV_ATTACH_DIAG(dip, "A17 private-state-begin");
     if (!rm_init_private_state(sp, nv))
     {
         NV_DEV_PRINTF(NV_DBG_ERRORS, nv, "rm_init_private_state() failed!\n");
         goto fail_locks;
     }
+    NV_ATTACH_DIAG(dip, "A18 private-state-ready");
 
     if (nv->regs->cpu_address == 0 || nv->regs->size == 0 ||
         nv->fb->cpu_address == 0 || nv->fb->size == 0)
@@ -473,6 +501,7 @@ nv_attach_gpu(dev_info_t *dip)
             "BAR0 or BAR1 has no address assigned; check BIOS PCI resource settings\n");
         goto fail_private;
     }
+    NV_ATTACH_DIAG(dip, "A19 bar-addresses-ready");
 
     list_create(&nvis->open_files, sizeof (nv_illumos_file_private_t),
         offsetof(nv_illumos_file_private_t, open_link));
@@ -483,8 +512,11 @@ nv_attach_gpu(dev_info_t *dip)
     nv->primary_vga = nv_pci_is_primary_vga(nvis);
 
     rm_init_dynamic_power_management(sp, nv, NV_FALSE);
+    NV_ATTACH_DIAG(dip, "A20 dynamic-power-state-ready");
 
+    NV_ATTACH_DIAG(dip, "A21 uuid-query-begin");
     rm_get_gpu_uuid_raw(sp, nv);
+    NV_ATTACH_DIAG(dip, "A22 uuid-query-complete");
 
     (void) nv_parse_per_device_option_string(sp, nv);
     if (nv_parse_per_device_binary_option_string(sp, nv) != NV_OK)
@@ -492,8 +524,10 @@ nv_attach_gpu(dev_info_t *dip)
         NV_DEV_PRINTF(NV_DBG_WARNINGS, nv,
             "Per-device binary registry key parsing failed during attach\n");
     }
+    NV_ATTACH_DIAG(dip, "A23 registry-options-complete");
 
     rm_set_rm_firmware_requested(sp, nv);
+    NV_ATTACH_DIAG(dip, "A24 firmware-policy-recorded");
 
     /* Exclude the GPU if its UUID is in NVreg_ExcludedGpus. */
     {
@@ -510,6 +544,7 @@ nv_attach_gpu(dev_info_t *dip)
             os_free_mem(uuid);
         }
     }
+    NV_ATTACH_DIAG(dip, "A25 exclusion-check-complete");
 
     rw_enter(&nv_illumos_devices_lock, RW_WRITER);
     rc = nv_assign_minor(nvis);
@@ -519,16 +554,20 @@ nv_attach_gpu(dev_info_t *dip)
         dev_err(dip, CE_WARN, "too many NVIDIA GPUs");
         goto fail_pm;
     }
+    NV_ATTACH_DIAG(dip, "A26 minor-assigned");
 
     (void) snprintf(name, sizeof (name), "nvidia%u", nvis->minor_num);
     if (ddi_create_minor_node(dip, name, S_IFCHR, nvis->minor_num,
             NV_DDI_NT_NVIDIA, 0) != DDI_SUCCESS)
         goto fail_minor;
+    NV_ATTACH_DIAG(dip, "A27 minor-node-created");
 
     ddi_set_driver_private(dip, nvis);
+    NV_ATTACH_DIAG(dip, "A28 driver-private-published");
 
     if (nv_init_on_probe(nv) && !(nv->flags & NV_FLAG_EXCLUDE))
     {
+        NV_ATTACH_DIAG(dip, "A29 init-on-probe-begin");
         sema_p(&nvis->ldata_lock);
         rc = nv_start_device(nv, sp);
         sema_v(&nvis->ldata_lock);
@@ -538,21 +577,30 @@ nv_attach_gpu(dev_info_t *dip)
                 "NVRM: GPU %04x:%02x:%02x.%x init failed during attach (%d).\n",
                 0, bus, slot, func, rc);
         }
+        NV_ATTACH_DIAG(dip, "A30 init-on-probe-complete");
     }
+    else
+        NV_ATTACH_DIAG(dip, "A30 init-on-probe-skipped");
 
     rw_enter(&nv_illumos_devices_lock, RW_WRITER);
     nvis->next = nv_illumos_devices;
     nv_illumos_devices = nvis;
     rw_exit(&nv_illumos_devices_lock);
+    NV_ATTACH_DIAG(dip, "A31 device-list-published");
 
     rm_notify_gpu_addition(sp, nv);
+    NV_ATTACH_DIAG(dip, "A32 rm-addition-notified");
 
     nvidia_modeset_probe(nvis);
+    NV_ATTACH_DIAG(dip, "A33 modeset-probe-complete");
     nvidia_i2c_probe(nvis);
+    NV_ATTACH_DIAG(dip, "A34 i2c-probe-complete");
 
     rm_enable_dynamic_power_management(sp, nv);
+    NV_ATTACH_DIAG(dip, "A35 dynamic-power-enabled");
 
     nv_console_attach(nvis);
+    NV_ATTACH_DIAG(dip, "A36 console-check-complete");
 
     if (nv->ats_support)
         WRITE_ONCE(nv_ats_supported, NV_TRUE);
@@ -561,6 +609,7 @@ nv_attach_gpu(dev_info_t *dip)
 
     nv_stack_free(sp);
     ddi_report_dev(dip);
+    NV_ATTACH_DIAG(dip, "A37 attach-success");
     return (DDI_SUCCESS);
 
 fail_minor:
@@ -577,6 +626,7 @@ fail_locks:
 fail_free:
     kmem_free(nvis, sizeof (*nvis));
 fail_early:
+    NV_ATTACH_DIAG(dip, "AF attach-failure");
     pci_config_teardown(&cfg);
     nv_stack_free(sp);
     return (DDI_FAILURE);
