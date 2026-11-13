@@ -77,6 +77,14 @@ extern void nv_report_error_fini(void);
 extern void nv_modeset_interface_init(void);
 extern void nv_modeset_interface_fini(void);
 
+/*
+ * Physical attach is deliberately observable on the serial console.  These
+ * fixed milestones contain no pointers or private firmware data.  They make
+ * a stopped attach distinguishable from a machine that was paused by a
+ * serial BREAK before the next experiment changes any recovery policy.
+ */
+#define NV_ATTACH_DIAG(dip, stage) \
+    dev_err((dip), CE_NOTE, "RTX615_ATTACH_DIAG %s", (stage))
 
 /* Whether any attached GPU does, or does not, support ATS; read by UVM. */
 NvBool nv_ats_supported;
@@ -133,24 +141,32 @@ nv_global_init(dev_info_t *dip)
     int rc;
 
     ASSERT(MUTEX_HELD(&nv_global_lock));
+    NV_ATTACH_DIAG(dip, "G00 global-init-enter");
 
     if (nv_rm_initialized)
+    {
+        NV_ATTACH_DIAG(dip, "G01 global-init-already-complete");
         return (0);
+    }
 
     nv_registry_load(dip);
+    NV_ATTACH_DIAG(dip, "G02 registry-loaded");
 
     if (nv_stack_alloc(&sp) != 0)
     {
         nv_registry_unload();
         return (ENOMEM);
     }
+    NV_ATTACH_DIAG(dip, "G03 stack-ready");
 
     nv_pci_handles_init();
     nv_dma_init();
+    NV_ATTACH_DIAG(dip, "G04 pci-dma-global-ready");
 
     rc = nv_queue_init(&nv_global_queue, "nvidia_queue");
     if (rc != 0)
         goto fail_queue;
+    NV_ATTACH_DIAG(dip, "G05 global-queue-ready");
 
     rc = nv_caps_init();
     if (rc != 0)
@@ -158,6 +174,7 @@ nv_global_init(dev_info_t *dip)
         nv_printf(NV_DBG_ERRORS, "NVRM: failed to initialize capabilities.\n");
         goto fail_caps;
     }
+    NV_ATTACH_DIAG(dip, "G06 capabilities-ready");
 
     rc = nv_caps_imex_init();
     if (rc != 0)
@@ -165,18 +182,22 @@ nv_global_init(dev_info_t *dip)
         nv_printf(NV_DBG_ERRORS, "NVRM: failed to initialize IMEX channels.\n");
         goto fail_imex;
     }
+    NV_ATTACH_DIAG(dip, "G07 imex-ready");
 
     rc = nvlink_drivers_init();
     if (rc != 0)
         goto fail_nvlink;
+    NV_ATTACH_DIAG(dip, "G08 nvlink-ready");
 
 
+    NV_ATTACH_DIAG(dip, "G09 rm-init-begin");
     if (!rm_init_rm(sp))
     {
         nv_printf(NV_DBG_ERRORS, "NVRM: rm_init_rm() failed!\n");
         rc = EIO;
         goto fail_rm;
     }
+    NV_ATTACH_DIAG(dip, "G10 rm-init-complete");
 
     nv_ctl_device.nv_state.os_state = &nv_ctl_device;
     nv_ctl_device.nv_state.flags = NV_FLAG_CONTROL;
@@ -185,6 +206,7 @@ nv_global_init(dev_info_t *dip)
         rc = ENOMEM;
         goto fail_locks;
     }
+    NV_ATTACH_DIAG(dip, "G11 control-locks-ready");
 
     if (rm_read_registry_dword(sp, NV_STATE_PTR(&nv_ctl_device),
             NV_DMA_REMAP_PEER_MMIO, &data) == NV_OK)
@@ -194,6 +216,7 @@ nv_global_init(dev_info_t *dip)
 
     nv_init_sp = sp;
     nv_rm_initialized = NV_TRUE;
+    NV_ATTACH_DIAG(dip, "G12 global-init-success");
     return (0);
 
 fail_locks:
@@ -207,6 +230,7 @@ fail_imex:
 fail_caps:
     nv_queue_fini(&nv_global_queue);
 fail_queue:
+    NV_ATTACH_DIAG(dip, "GF global-init-failure");
     nv_dma_fini();
     nv_pci_handles_fini();
     nv_stack_free(sp);
@@ -351,15 +375,6 @@ nv_console_detach(nv_illumos_state_t *nvis)
     gfxp_fb_softc_free(nvis->console_fb);
     nvis->console_fb = NULL;
 }
-
-/*
- * Physical attach is deliberately observable on the serial console.  These
- * fixed milestones contain no pointers or private firmware data.  They make
- * a stopped attach distinguishable from a machine that was paused by a
- * serial BREAK before the next experiment changes any recovery policy.
- */
-#define NV_ATTACH_DIAG(dip, stage) \
-    dev_err((dip), CE_NOTE, "RTX615_ATTACH_DIAG %s", (stage))
 
 static int
 nv_attach_gpu(dev_info_t *dip)
@@ -725,6 +740,7 @@ nvidia_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 {
     int rc;
 
+    NV_ATTACH_DIAG(dip, "D00 ddi-attach-enter");
     switch (cmd)
     {
         case DDI_ATTACH:
@@ -740,19 +756,32 @@ nvidia_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
     }
 
     mutex_enter(&nv_global_lock);
+    NV_ATTACH_DIAG(dip, "D01 global-lock-held");
     rc = nv_global_init(dip);
     if (rc != 0)
     {
+        NV_ATTACH_DIAG(dip, "DF global-init-failed");
         mutex_exit(&nv_global_lock);
         return (DDI_FAILURE);
     }
+    NV_ATTACH_DIAG(dip, "D02 global-init-complete");
 
     if (nv_dip_is_pseudo(dip))
+    {
+        NV_ATTACH_DIAG(dip, "D03 control-attach-begin");
         rc = nv_attach_ctl(dip);
+    }
     else if (nvswitch_dip_is_nvswitch(dip))
+    {
+        NV_ATTACH_DIAG(dip, "D03 nvswitch-attach-begin");
         rc = nvswitch_attach(dip);
+    }
     else
+    {
+        NV_ATTACH_DIAG(dip, "D03 gpu-attach-begin");
         rc = nv_attach_gpu(dip);
+    }
+    NV_ATTACH_DIAG(dip, "D04 ddi-attach-return");
     mutex_exit(&nv_global_lock);
 
     return (rc);
@@ -886,12 +915,14 @@ _init(void)
 {
     int rc;
 
+    cmn_err(CE_NOTE, "RTX615_ATTACH_DIAG M00 module-init-enter");
     nv_os_init();
 
     nv_stack_cache = kmem_cache_create("nvidia_stack_cache",
         sizeof (nvidia_stack_t), 16, NULL, NULL, NULL, NULL, NULL, 0);
     if (nv_stack_cache == NULL)
         return (ENOMEM);
+    cmn_err(CE_NOTE, "RTX615_ATTACH_DIAG M01 stack-cache-ready");
 
     mutex_init(&nv_global_lock, NULL, MUTEX_DRIVER, NULL);
     rw_init(&nv_illumos_devices_lock, NULL, RW_DRIVER, NULL);
@@ -911,11 +942,13 @@ _init(void)
         rc = ENOMEM;
         goto fail;
     }
+    cmn_err(CE_NOTE, "RTX615_ATTACH_DIAG M02 shared-subsystems-ready");
 
     rc = nv_clone_init();
     if (rc != 0)
         goto fail_uvm;
 
+    cmn_err(CE_NOTE, "RTX615_ATTACH_DIAG M03 mod-install-begin");
     rc = mod_install(&nvidia_modlinkage);
     if (rc != 0)
     {
@@ -923,6 +956,7 @@ _init(void)
         goto fail_uvm;
     }
 
+    cmn_err(CE_NOTE, "RTX615_ATTACH_DIAG M04 module-init-success");
     return (0);
 
 fail_uvm:
