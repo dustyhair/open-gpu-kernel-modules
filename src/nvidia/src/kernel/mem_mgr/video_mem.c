@@ -1190,7 +1190,7 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
     if (!rmapiLockIsWriteOwner() || (!rmGpuLockIsOwner() &&
         !rmDeviceGpuLockIsOwner(gpu->gpuInstance))) return NV_ERR_INVALID_LOCK_STATE;
     device = NV_GET_NV_PRIV(NV_GET_NV_STATE(gpu)); m = memory->pMemDesc;
-    if (device == NULL || !ref->pClient->bDisabled || gpuIsCCFeatureEnabled(gpu) ||
+    if (device == NULL || gpuIsCCFeatureEnabled(gpu) ||
         IsSLIEnabled(gpu) || gpumgrGetBcEnabledStatus(gpu) ||
         gpu->pGpuArch->bGpuArchIsZeroFb || m == NULL ||
         m->_addressSpace != ADDR_FBMEM || m->Allocated != 0 ||
@@ -1212,6 +1212,10 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
         listCount(&ref->interBackRefsContext) != 0 ||
         mapCount(&ref->interMappingContextMap) != 0)
         return NV_ERR_NOT_SUPPORTED;
+    if (!ref->pClient->bDisabled)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_ACTIVE_FREE A03 vidmem client=0x%x resource=0x%x\n",
+            ref->pClient->hClient, ref->hResource);
     record = _vidmemRetireRecord(memory);
     if (record == NULL) {
         if (!memory->bConstructed || !memory->bRegisteredWithGsp || memory->bRpcAlloc ||

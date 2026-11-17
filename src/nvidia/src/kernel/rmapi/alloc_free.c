@@ -1144,13 +1144,17 @@ static NV_STATUS _rmPrepareLeafChannelGroupFreeChecked(RsResourceRef *ref)
     gpu = GPU_RES_GET_GPU(group);
     if (!IsTU102(gpu) || IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu)) return NV_OK;
     if (!rmapiLockIsWriteOwner() || !rmGpuLockIsOwner()) return NV_ERR_INVALID_LOCK_STATE;
-    if (!ref->pClient->bDisabled || gpuIsCCFeatureEnabled(gpu) || IsSLIEnabled(gpu) ||
+    if (gpuIsCCFeatureEnabled(gpu) || IsSLIEnabled(gpu) ||
         group->pKernelChannelGroup == NULL ||
         serverGetShareRefCount(&g_resServ, staticCast(group->pKernelChannelGroup, RsShared)) != 1 ||
         listCount(&ref->cpuMappings) != 0 || listCount(&ref->backRefs) != 0 ||
         multimapCountItems(&ref->childRefMap) != 0) return NV_ERR_NOT_SUPPORTED;
     channels = kchannelGetIter(ref->pClient, ref);
     if (clientRefOrderedIterNext(ref->pClient, &channels)) return NV_ERR_NOT_SUPPORTED;
+    if (!ref->pClient->bDisabled)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_ACTIVE_FREE A00 leaf-group client=0x%x resource=0x%x\n",
+            ref->pClient->hClient, ref->hResource);
     resource = staticCast(group, RmResource);
     if (!resource->bRpcFree) return NV_OK;
     NV_RM_RPC_FREE(gpu, ref->pClient->hClient, ref->pParentRef->hResource,

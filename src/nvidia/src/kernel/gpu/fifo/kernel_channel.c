@@ -1246,10 +1246,10 @@ static NV_STATUS _kchannelRetireIdleChecked(RsResourceRef *ref)
     NV_STATUS status;
     if (!rmapiLockIsWriteOwner() || (!rmGpuLockIsOwner() &&
         !rmDeviceGpuLockIsOwner(gpu->gpuInstance))) return NV_ERR_INVALID_LOCK_STATE;
-    /* Only automatic retirement of a disabled client. Raw doorbells remain
-     * hardware-blocked by acknowledged DISABLE; ordinary controls are denied
-     * by the actual disabled client and per-channel use admission. */
-    if (device == NULL || !ref->pClient->bDisabled || !IsTU102(gpu) ||
+    /* Raw doorbells become hardware-blocked by acknowledged DISABLE before
+     * the idle wait. The API write lock prevents a concurrent client call
+     * from republishing this channel while its explicit free is in progress. */
+    if (device == NULL || !IsTU102(gpu) ||
         IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu) || gpuIsCCFeatureEnabled(gpu) ||
         IsSLIEnabled(gpu) || gpu->pGpuArch->bGpuArchIsZeroFb ||
         channel->refCount != 1) return NV_ERR_NOT_SUPPORTED;
@@ -1262,6 +1262,10 @@ static NV_STATUS _kchannelRetireIdleChecked(RsResourceRef *ref)
         subRef = it.pResourceRef;
     }
     if (subRef == NULL) return NV_ERR_NOT_SUPPORTED;
+    if (!ref->pClient->bDisabled)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_ACTIVE_FREE A01 channel client=0x%x resource=0x%x\n",
+            ref->pClient->hClient, ref->hResource);
     deviceHandle = deviceRef->hResource;
     record = _kchannelRetireRecord(gpu, ref);
     if (record == NULL) {
@@ -1319,7 +1323,21 @@ NV_STATUS kchannelAdmitVaRetireChecked(RsClient *client, OBJGPU *gpu, OBJVASPACE
 {
     RS_ITERATOR it;
     NV_STATUS status;
-    if (!rmapiLockIsWriteOwner() || !client->bDisabled) return NV_ERR_NOT_SUPPORTED;
+    if (!rmapiLockIsWriteOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    if (!client->bDisabled) {
+        if (scope != NULL) return NV_ERR_NOT_SUPPORTED;
+        it = clientRefIter(client, NULL, classId(KernelChannel),
+                           RS_ITERATE_DESCENDANTS, NV_TRUE);
+        while (clientRefIterNext(client, &it)) {
+            KernelChannel *channel =
+                dynamicCast(it.pResourceRef->pResource, KernelChannel);
+            if (GPU_RES_GET_GPU(channel) == gpu) return NV_ERR_STATE_IN_USE;
+        }
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_ACTIVE_FREE A02 channel-empty client=0x%x\n",
+            client->hClient);
+        return NV_OK;
+    }
     if (scope != NULL) {
         status = _kchannelNoForeignVaChecked(client, gpu, scope);
         if (status != NV_OK) return status;
