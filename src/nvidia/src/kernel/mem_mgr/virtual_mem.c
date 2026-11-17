@@ -1558,9 +1558,66 @@ static NV_STATUS _virtmemMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
     Memory *memory = staticCast(vm, Memory);
     MEMORY_DESCRIPTOR *root = p->pSrcMemDesc;
     CLI_DMA_MAPPING_INFO *map = NULL;
+    Memory *source = dynamicCast(p->pMemoryRef->pResource, Memory);
     NVOS46_PARAMETERS rpc = {0};
-    NV_STATUS status = _vmmGpuContract(p->pGpu, memory);
+    NvBool localSplit = !memory->bRpcAlloc &&
+        gpuIsSplitVasManagementServerClientRmEnabled(p->pGpu);
+    NV_STATUS status;
     NvU64 base, alignment;
+    if (localSplit) {
+        status = _vmmFbShapeObserveContract(p->pGpu, memory);
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_DIAG S00 contract=0x%x flags=0x%x flags2=0x%x offset=0x%llx length=0x%llx dma=0x%llx\n",
+            status, p->flags, p->flags2, p->offset, p->length, *p->pDmaOffset);
+        if (status != NV_OK) return status;
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_DIAG S01 dest=%u as=%u alloc=%u ref=%u size=0x%llx base=0x%llx rpcalloc=%u source=%u memeq=%u registered=%u constructed=%u srcref=%u hw=%u kva=%u\n",
+            memory->pMemDesc != NULL,
+            memory->pMemDesc != NULL ? memory->pMemDesc->_addressSpace : 0,
+            memory->pMemDesc != NULL ? memory->pMemDesc->Allocated : 0,
+            memory->pMemDesc != NULL ? memory->pMemDesc->RefCount : 0,
+            memory->pMemDesc != NULL ? memory->pMemDesc->Size : 0,
+            memory->pMemDesc != NULL ? memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0) : 0,
+            memory->bRpcAlloc, source != NULL,
+            source != NULL && source->pMemDesc == root,
+            source != NULL && source->bRegisteredWithGsp,
+            source != NULL && source->bConstructed,
+            source != NULL ? source->RefCount : 0,
+            source != NULL && source->pHwResource != NULL,
+            source != NULL && source->KernelVAddr != NvP64_NULL);
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_DIAG S02 root=%u as=%u alloc=%u ref=%u dup=%u child=%u parent=%u iommu=%u iref=%u ichild=%u inext=%u iid=%u busid=%u pma=%u heap=%u memdata=%u releasecb=%u destroycb=%u internal=%u standby=%u deferred=%u subdev=%u egm=%u cpuonly=%u syscoh=%u skipiommu=%u cache=%u p2pcache=%u\n",
+            root != NULL, root != NULL ? root->_addressSpace : 0,
+            root != NULL ? root->Allocated : 0, root != NULL ? root->RefCount : 0,
+            root != NULL ? root->DupCount : 0, root != NULL ? root->childDescriptorCnt : 0,
+            root != NULL && root->_pParentDescriptor != NULL,
+            root != NULL && root->_pIommuMappings != NULL,
+            root != NULL && root->_pIommuMappings != NULL ? root->_pIommuMappings->refcount : 0,
+            root != NULL && root->_pIommuMappings != NULL && root->_pIommuMappings->link.pChildren != NULL,
+            root != NULL && root->_pIommuMappings != NULL && root->_pIommuMappings->pNext != NULL,
+            root != NULL && root->_pIommuMappings != NULL ? root->_pIommuMappings->iovaspaceId : 0,
+            p->pGpu->busInfo.iovaspaceId,
+            root != NULL && root->pPmaAllocInfo != NULL, root != NULL && root->pHeap != NULL,
+            root != NULL && memdescGetMemData(root) != NULL,
+            root != NULL && root->_pMemDataReleaseCallback != NULL,
+            root != NULL && memdescGetDestroyCallbackList(root) != NULL,
+            root != NULL && root->_pInternalMapping != NULL,
+            root != NULL && root->_pStandbyBuffer != NULL,
+            root != NULL && root->bDeferredFree,
+            root != NULL && memdescHasSubDeviceMemDescs(root),
+            root != NULL && memdescIsEgm(root),
+            root != NULL && memdescGetFlag(root, MEMDESC_FLAGS_CPU_ONLY),
+            root != NULL && memdescGetFlag(root, MEMDESC_FLAGS_MAP_SYSCOH_OVER_BAR1),
+            root != NULL && memdescGetFlag(root, MEMDESC_FLAGS_SKIP_IOMMU_MAPPING),
+            root != NULL ? memdescGetGpuCacheAttrib(root) : 0,
+            root != NULL ? memdescGetGpuP2PCacheAttrib(root) : 0);
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_DIAG S03 srcsame=%u subdev=%u fla=%u mask=0x%x expected=0x%x stop-before-local-map=1\n",
+            p->pSrcGpu == p->pGpu, p->bSubdeviceHandleProvided, p->bFlaMapping,
+            p->gpuMask, NVBIT(gpuGetInstance(p->pGpu)));
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    status = _vmmGpuContract(p->pGpu, memory);
     if (status != NV_OK) return status;
     if (memory->pMemDesc == NULL || memory->pMemDesc->_addressSpace != ADDR_VIRTUAL) return NV_ERR_NOT_SUPPORTED;
     base = memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0);
