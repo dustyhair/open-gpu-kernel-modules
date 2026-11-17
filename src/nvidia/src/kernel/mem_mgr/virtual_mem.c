@@ -1711,10 +1711,20 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     expected = base;
     status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
         p->hBroadcastDevice, vm->hVASpace, &scope);
-    if (status != NV_OK) return status;
+    if (status != NV_OK) {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_MAP L02 stage=scope status=0x%x base=0x%llx\n",
+            status, expected);
+        return status;
+    }
     status = intermapCreateDmaMapping(RES_GET_CLIENT(vm), vm, &map,
                                       p->flags, p->flags2);
-    if (status != NV_OK) return status;
+    if (status != NV_OK) {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_MAP L02 stage=create status=0x%x base=0x%llx\n",
+            status, expected);
+        return status;
+    }
     map->DmaOffset = *p->pDmaOffset;
     map->checkedLength = p->length;
     map->checkedMemory = p->pMemoryRef->hResource;
@@ -1722,11 +1732,17 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     map->checkedAddressSpace = ADDR_SYSMEM;
     status = memdescCreateSubMem(&map->pMemDesc, root, p->pGpu, 0, p->length);
     if (status != NV_OK) {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_MAP L02 stage=submem status=0x%x base=0x%llx\n",
+            status, expected);
         intermapFreeDmaMapping(map);
         return status;
     }
     status = _vmmLocalSysViewCheck(map->pMemDesc);
     if (status != NV_OK) {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_MAP L02 stage=view status=0x%x base=0x%llx\n",
+            status, expected);
         memdescDestroy(map->pMemDesc);
         map->pMemDesc = NULL;
         intermapFreeDmaMapping(map);
@@ -1738,6 +1754,9 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     status = intermapRegisterDmaMapping(RES_GET_CLIENT(vm), vm, map,
                                         expected, p->gpuMask);
     if (status != NV_OK) {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_MAP L02 stage=register status=0x%x base=0x%llx\n",
+            status, expected);
         memdescDestroy(map->pMemDesc);
         map->pMemDesc = NULL;
         intermapFreeDmaMapping(map);
@@ -1747,11 +1766,18 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     ++((nv_priv_t *)NV_GET_NV_PRIV(NV_GET_NV_STATE(p->pGpu)))->vmm_mapping_count;
     map->checkedPhase = VMM_PHASE_MAP_SENT;
     status = dmaAllocMap(p->pGpu, GPU_GET_DMA(p->pGpu), scope, vm, source, map);
-    if (status != NV_OK)
+    if (status != NV_OK) {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_MAP L02 stage=dma-map status=0x%x base=0x%llx dma=0x%llx\n",
+            status, expected, map->DmaOffset);
         return status == NV_ERR_GPU_IN_FULLCHIP_RESET ?
                NV_ERR_INVALID_STATE : status;
+    }
     if (map->DmaOffset != expected) {
         map->checkedPhase = VMM_PHASE_ADDRESS_UNKNOWN;
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_MAP L02 stage=address status=0x%x base=0x%llx dma=0x%llx\n",
+            NV_ERR_INVALID_STATE, expected, map->DmaOffset);
         return NV_ERR_INVALID_STATE;
     }
     *p->pDmaOffset = expected;
@@ -1759,15 +1785,28 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         map->checkedPhase = VMM_PHASE_LOCAL_MAPPED_NO_KERNEL;
         subdevInst = gpumgrGetSubDeviceInstanceFromGpu(
             gpumgrGetParentGPU(p->pGpu));
-        if (subdevInst >= NV_MAX_SUBDEVICES)
+        if (subdevInst >= NV_MAX_SUBDEVICES) {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_SYSMEM_MAP L02 stage=subdevice status=0x%x base=0x%llx subdev=%u\n",
+                NV_ERR_INVALID_STATE, expected, subdevInst);
             return NV_ERR_INVALID_STATE;
+        }
         status = memdescMapOld(map->pMemDesc, 0, map->pMemDesc->Size,
             NV_TRUE, NV_PROTECT_READ_WRITE,
             &map->KernelVAddr[subdevInst], &map->KernelPriv);
-        if (status != NV_OK)
+        if (status != NV_OK) {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_SYSMEM_MAP L02 stage=cpu-map status=0x%x base=0x%llx subdev=%u\n",
+                status, expected, subdevInst);
             return status;
-        if (map->KernelVAddr[subdevInst] == NULL || map->KernelPriv == NULL)
+        }
+        if (map->KernelVAddr[subdevInst] == NULL || map->KernelPriv == NULL) {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_SYSMEM_MAP L02 stage=cpu-map-result status=0x%x base=0x%llx subdev=%u kva=%u priv=%u\n",
+                NV_ERR_INVALID_STATE, expected, subdevInst,
+                map->KernelVAddr[subdevInst] != NULL, map->KernelPriv != NULL);
             return NV_ERR_INVALID_STATE;
+        }
     }
     map->checkedPhase = VMM_PHASE_MAPPED;
     NV_PRINTF(LEVEL_ERROR,
