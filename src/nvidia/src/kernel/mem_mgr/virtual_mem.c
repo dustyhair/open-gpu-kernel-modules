@@ -1314,13 +1314,33 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
     NvU64 base, alignment, requestedPageSize;
     NvU32 fixedFlags = DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE);
     NvU32 pageSizeFlag = DRF_VAL(OS46, _FLAGS, _PAGE_SIZE, p->flags);
+    NV_STATUS rootStatus;
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F00 flags=0x%x flags2=0x%x page=%u offset=0x%llx length=0x%llx dma=0x%llx\n",
+        p->flags, p->flags2, pageSizeFlag, p->offset, p->length, *p->pDmaOffset);
     if (status != NV_OK) return status;
     if (source == NULL || dynamicCast(source, VideoMemory) == NULL ||
         source->pMemDesc != root || !source->bRegisteredWithGsp ||
         source->bRpcAlloc || !source->bConstructed || source->RefCount != 1 ||
-        source->pHwResource != NULL || source->KernelVAddr != NvP64_NULL)
+        source->pHwResource != NULL || source->KernelVAddr != NvP64_NULL) {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FBMAP_DIAG F01 source=%u video=%u memeq=%u registered=%u rpcalloc=%u constructed=%u ref=%u hw=%u kva=%u\n",
+            source != NULL, source != NULL && dynamicCast(source, VideoMemory) != NULL,
+            source != NULL && source->pMemDesc == root,
+            source != NULL && source->bRegisteredWithGsp,
+            source != NULL && source->bRpcAlloc,
+            source != NULL && source->bConstructed,
+            source != NULL ? source->RefCount : 0,
+            source != NULL && source->pHwResource != NULL,
+            source != NULL && source->KernelVAddr != NvP64_NULL);
         return NV_ERR_NOT_SUPPORTED;
-    if (memory->pMemDesc == NULL || memory->pMemDesc->_addressSpace != ADDR_VIRTUAL) return NV_ERR_NOT_SUPPORTED;
+    }
+    if (memory->pMemDesc == NULL || memory->pMemDesc->_addressSpace != ADDR_VIRTUAL) {
+        NV_PRINTF(LEVEL_ERROR, "RTX615_FBMAP_DIAG F02 vmdesc=%u addrspace=%u\n",
+            memory->pMemDesc != NULL,
+            memory->pMemDesc != NULL ? memory->pMemDesc->_addressSpace : 0);
+        return NV_ERR_NOT_SUPPORTED;
+    }
     switch (pageSizeFlag) {
         case NVOS46_FLAGS_PAGE_SIZE_4KB:
             requestedPageSize = RM_PAGE_SIZE;
@@ -1338,22 +1358,32 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
             requestedPageSize = RM_PAGE_SIZE_512M;
             break;
         default:
+            NV_PRINTF(LEVEL_ERROR, "RTX615_FBMAP_DIAG F03 unsupported-page=%u\n", pageSizeFlag);
             return NV_ERR_NOT_SUPPORTED;
     }
     fixedFlags |= DRF_NUM(OS46, _FLAGS, _PAGE_SIZE, pageSizeFlag);
     base = memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0);
+    rootStatus = _vmmFbRootCheck(root, p->pGpu, 1);
     if (p->pSrcGpu != p->pGpu || p->bSubdeviceHandleProvided || p->bFlaMapping ||
         p->gpuMask != NVBIT(gpuGetInstance(p->pGpu)) ||
         p->flags != fixedFlags || p->flags2 != 0 ||
-        _vmmFbRootCheck(root, p->pGpu, 1) != NV_OK || p->offset != 0 ||
+        rootStatus != NV_OK || p->offset != 0 ||
         p->length != root->Size ||
         p->length == 0 || *p->pDmaOffset > NV_U64_MAX - p->length ||
         (*p->pDmaOffset & (requestedPageSize - 1)) != 0 ||
         (p->length & (requestedPageSize - 1)) != 0 ||
         vm->pDmaMappingList != NULL || *p->pDmaOffset < base ||
         p->length > memory->pMemDesc->Size ||
-        *p->pDmaOffset - base > memory->pMemDesc->Size - p->length)
+        *p->pDmaOffset - base > memory->pMemDesc->Size - p->length) {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FBMAP_DIAG F04 srcsame=%u subdev=%u fla=%u mask=0x%x expected=0x%x flags=0x%x fixed=0x%x flags2=0x%x root=0x%x off=0x%llx len=0x%llx rootsize=0x%llx reqpage=0x%llx list=%u dma=0x%llx base=0x%llx vmsize=0x%llx\n",
+            p->pSrcGpu == p->pGpu, p->bSubdeviceHandleProvided, p->bFlaMapping,
+            p->gpuMask, NVBIT(gpuGetInstance(p->pGpu)), p->flags, fixedFlags,
+            p->flags2, rootStatus, p->offset, p->length, root->Size,
+            requestedPageSize, vm->pDmaMappingList != NULL, *p->pDmaOffset,
+            base, memory->pMemDesc->Size);
         return NV_ERR_NOT_SUPPORTED;
+    }
     status = intermapCreateDmaMapping(RES_GET_CLIENT(vm), vm, &map, p->flags, p->flags2);
     if (status != NV_OK) return status;
     alignment = memdescGetPageSize(root, map->addressTranslation);
