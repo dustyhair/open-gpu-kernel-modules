@@ -261,6 +261,112 @@ static NV_SYSMEM_LIFETIME *_memSysmemOwner(Memory *memory)
     return NULL;
 }
 
+/*
+ * A checked allocation can have multiple Memory wrappers after an RM
+ * DupObject.  The single lifetime record continues to own the backing; the
+ * circular Memory dup list owns the individual resource-server wrappers.
+ */
+static NV_SYSMEM_LIFETIME *_memSysmemBackingOwner(Memory *memory)
+{
+    NV_SYSMEM_LIFETIME *owner, *match = NULL;
+    MEMORY_DESCRIPTOR *descriptor;
+
+    if (memory == NULL || !rmapiLockIsOwner() ||
+        (descriptor = memory->pMemDesc) == NULL)
+        return NULL;
+
+    for (owner = nvSysmemOwners; owner != NULL; owner = owner->next)
+    {
+        if (owner->descriptor != descriptor || owner->memory == NULL)
+            continue;
+        if (match != NULL)
+            return NULL;
+        match = owner;
+    }
+    return match;
+}
+
+static NV_STATUS
+_memValidateSysmemDupGroupChecked(NV_SYSMEM_LIFETIME *owner)
+{
+    MEMORY_DESCRIPTOR *descriptor;
+    Memory *first, *memory;
+    NvU32 count = 0, descriptorOwners = 0;
+
+    if (!rmapiLockIsWriteOwner() || owner == NULL ||
+        (descriptor = owner->descriptor) == NULL ||
+        (first = owner->memory) == NULL)
+        return NV_ERR_INVALID_LOCK_STATE;
+    if (owner->remote != NV_SYSMEM_LOCAL || !owner->published ||
+        owner->retiring || owner->released || owner->lastError != NV_OK ||
+        descriptor->_addressSpace != ADDR_SYSMEM ||
+        descriptor->Allocated == 0 || descriptor->RefCount == 0 ||
+        descriptor->DupCount == 0 ||
+        descriptor->Allocated != descriptor->RefCount ||
+        descriptor->RefCount != descriptor->DupCount ||
+        memdescGetMemData(descriptor) == NULL ||
+        descriptor->_pIommuMappings != NULL ||
+        descriptor->childDescriptorCnt != 0 ||
+        descriptor->_pParentDescriptor != NULL ||
+        memdescIsSubMemoryMemDesc(descriptor) ||
+        memdescHasSubDeviceMemDescs(descriptor) ||
+        descriptor->_pInternalMapping != NULL ||
+        descriptor->_pStandbyBuffer != NULL ||
+        descriptor->bInvalidateL2OnFree ||
+        memdescGetDestroyCallbackList(descriptor) != NULL ||
+        descriptor->_pMemDataReleaseCallback != NULL ||
+        memdescIsCarveoutMemory(descriptor) ||
+        memdescGetFlag(descriptor, MEMDESC_FLAGS_GUEST_ALLOCATED) ||
+        memdescGetFlag(descriptor, MEMDESC_FLAGS_PEER_IO_MEM) ||
+        memdescGetFlag(descriptor, MEMDESC_FLAGS_ALLOC_FROM_SCANOUT_CARVEOUT))
+        return NV_ERR_NOT_SUPPORTED;
+
+    memory = first;
+    do
+    {
+        RsResourceRef *ref;
+
+        if (memory == NULL || memory->dupListItem.pNext == NULL ||
+            memory->dupListItem.pPrev == NULL ||
+            memory->pMemDesc != descriptor || memory->pGpu != descriptor->pGpu ||
+            memory->pDevice == NULL || !memory->bConstructed ||
+            memory->bRpcAlloc || memory->bRegisteredWithGsp ||
+            staticCast(memory, RmResource)->bRpcFree ||
+            memory->pHwResource != NULL ||
+            memory->KernelVAddr != NvP64_NULL ||
+            memory->KernelMapPriv != NvP64_NULL ||
+            memory->vgpuNsIntr.isSemaMemValidationEnabled)
+            return NV_ERR_NOT_SUPPORTED;
+
+        ref = RES_GET_REF(memory);
+        if (ref == NULL || ref->pResource != staticCast(memory, RsResource) ||
+            ref->externalClassId != NV01_MEMORY_SYSTEM ||
+            ref->internalClassId != classId(SystemMemory) ||
+            listCount(&ref->cpuMappings) != 0 ||
+            listCount(&ref->backRefs) != 0 ||
+            mapCount(&ref->interMappingContextMap) != 0 ||
+            listCount(&ref->interBackRefsMappable) != 0 ||
+            listCount(&ref->interBackRefsContext) != 0 ||
+            multimapCountItems(&ref->childRefMap) != 0 ||
+            multimapCountItems(&ref->depRefMap) != 0 ||
+            multimapCountItems(&ref->depBackRefMap) != 0)
+            return NV_ERR_NOT_SUPPORTED;
+
+        if (memory->isMemDescOwner)
+            descriptorOwners++;
+        count++;
+        if (count > descriptor->DupCount)
+            return NV_ERR_INVALID_STATE;
+        memory = memory->dupListItem.pNext;
+    } while (memory != first);
+
+    if (count != descriptor->DupCount || descriptorOwners != 1 ||
+        memdescGetKernelMapping(descriptor) != NvP64_NULL ||
+        memdescGetKernelMappingPriv(descriptor) != NvP64_NULL)
+        return NV_ERR_NOT_SUPPORTED;
+    return NV_OK;
+}
+
 NvBool memHasSysmemLifetimeChecked(Memory *memory)
 {
     return _memSysmemOwner(memory) != NULL;
@@ -294,7 +400,7 @@ NV_STATUS memCheckSysmemUseChecked(RsResourceRef *ref)
     if (memory == NULL) return NV_OK;
     if (!rmapiLockIsOwner()) return NV_ERR_INVALID_LOCK_STATE;
     if (memory->pMemDesc == NULL) return NV_ERR_INVALID_OBJECT;
-    owner = _memSysmemOwner(memory);
+    owner = _memSysmemBackingOwner(memory);
     if (owner != NULL && (owner->retiring || owner->released ||
                          owner->remote == NV_SYSMEM_REMOTE_UNCERTAIN))
         return NV_ERR_STATE_IN_USE;
@@ -697,6 +803,66 @@ static NV_STATUS _memDetachSysmemNotifierChecked(Memory *memory, NvBool release)
     return NV_OK;
 }
 
+/*
+ * Release one wrapper from a checked shared SystemMemory descriptor.  The
+ * backing owner moves only when its current wrapper is the one being freed.
+ * All operations after the btree unlink are non-fallible under the validated
+ * RefCount/Allocated/DupCount equality.
+ */
+static NV_STATUS
+_memPrepareSharedSysmemFreeChecked(RsResourceRef *ref,
+                                   NV_SYSMEM_LIFETIME *owner,
+                                   Memory *memory,
+                                   NvBool release)
+{
+    MEMORY_DESCRIPTOR *descriptor = memory->pMemDesc;
+    Memory *successor;
+    NV_STATUS status;
+
+    status = _memValidateSysmemDupGroupChecked(owner);
+    if (status != NV_OK)
+        return status;
+    if (descriptor->DupCount <= 1)
+        return NV_ERR_INVALID_STATE;
+    if (ref != RES_GET_REF(memory))
+        return NV_ERR_INVALID_OBJECT;
+
+    status = _memDetachSysmemNotifierChecked(memory, NV_FALSE);
+    if (status != NV_OK || !release)
+        return status;
+
+    successor = memory->dupListItem.pNext;
+    status = _memDestructCommonWithDeviceChecked(memory);
+    if (status != NV_OK)
+        return status;
+
+    NV_ASSERT(successor != NULL && successor != memory);
+    NV_ASSERT(descriptor->DupCount > 0);
+    NV_ASSERT(descriptor->RefCount == descriptor->DupCount + 1);
+    NV_ASSERT(descriptor->Allocated == descriptor->RefCount);
+
+    if (owner->memory == memory)
+    {
+        owner->memory = successor;
+        owner->client = RES_GET_CLIENT_HANDLE(successor);
+        owner->parent = RES_GET_PARENT_HANDLE(successor);
+        owner->handle = RES_GET_HANDLE(successor);
+    }
+
+    descriptor->Allocated--;
+    memory->pMemDesc = NULL;
+    memory->KernelVAddr = NvP64_NULL;
+    memory->KernelMapPriv = NvP64_NULL;
+    memdescDestroy(descriptor);
+
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_EGL_DUPLIFE D02 wrapper-release client=0x%x resource=0x%x "
+        "remaining=%u owner_client=0x%x owner_resource=0x%x\n",
+        ref->pClient->hClient, ref->hResource, descriptor->DupCount,
+        owner->client, owner->handle);
+    return NV_OK;
+}
+
 /* SPDX-License-Identifier: MIT */
 NV_STATUS
 memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
@@ -711,7 +877,7 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
         m->_addressSpace != ADDR_SYSMEM)
         return NV_OK;
     diag = ref->externalClassId == NV01_MEMORY_SYSTEM;
-    owner = _memSysmemOwner(memory);
+    owner = _memSysmemBackingOwner(memory);
     if (owner == NULL)
     {
         if (diag)
@@ -728,6 +894,8 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
     }
     if (!rmapiLockIsWriteOwner()) return NV_ERR_INVALID_LOCK_STATE;
     if (owner->released) return NV_OK;
+    if (m->DupCount > 1)
+        return _memPrepareSharedSysmemFreeChecked(ref, owner, memory, release);
     if (diag)
         NV_PRINTF(LEVEL_ERROR,
         "RTX615_SYSMEM_DIAG M00 client=0x%x resource=0x%x class=0x%x "
@@ -1861,13 +2029,31 @@ memCopyConstruct_IMPL
     Subdevice         *pDstSubDevice = NULL;
     RsResourceRef     *pSrcParentRef = pSrcRef->pParentRef;
     RsResourceRef     *pDstParentRef = pDstRef->pParentRef;
-
 #if defined(NV_SUNOS)
-    if (memHasSysmemLifetimeChecked(pMemorySrc)) return NV_ERR_NOT_SUPPORTED;
+    NV_SYSMEM_LIFETIME *checkedOwner = NULL;
 #endif
+
     NV_ASSERT_OR_RETURN(pSrcParentRef != NULL, NV_ERR_INVALID_OBJECT_PARENT);
     NV_ASSERT_OR_RETURN(pDstParentRef != NULL, NV_ERR_INVALID_OBJECT_PARENT);
     NV_ASSERT_OR_RETURN(pMemorySrc != NULL, NV_ERR_INVALID_OBJECT_HANDLE);
+
+#if defined(NV_SUNOS)
+    checkedOwner = _memSysmemBackingOwner(pMemorySrc);
+    if (checkedOwner != NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_EGL_DUPLIFE D00 copy-admit src_client=0x%x src=0x%x "
+            "dst_client=0x%x dst=0x%x ref=%u dup=%u alloc=%u\n",
+            pSrcClient->hClient, pSrcRef->hResource,
+            pDstClient->hClient, pDstRef->hResource,
+            pMemorySrc->pMemDesc->RefCount,
+            pMemorySrc->pMemDesc->DupCount,
+            pMemorySrc->pMemDesc->Allocated);
+        status = _memValidateSysmemDupGroupChecked(checkedOwner);
+        if (status != NV_OK)
+            return status;
+    }
+#endif
 
     NV_CHECK_OK_OR_RETURN(LEVEL_INFO, memIsReady(pMemorySrc, NV_TRUE));
 
@@ -1988,6 +2174,20 @@ memCopyConstruct_IMPL
     pMemoryDst->dupListItem.pPrev = pMemorySrc;
     pMemorySrc->dupListItem.pNext = pMemoryDst;
     pMemoryDst->dupListItem.pNext->dupListItem.pPrev = pMemoryDst;
+
+#if defined(NV_SUNOS)
+    if (checkedOwner != NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_EGL_DUPLIFE D01 copy-published src_client=0x%x src=0x%x "
+            "dst_client=0x%x dst=0x%x ref=%u dup=%u alloc=%u\n",
+            pSrcClient->hClient, pSrcRef->hResource,
+            pDstClient->hClient, pDstRef->hResource,
+            pMemoryDst->pMemDesc->RefCount,
+            pMemoryDst->pMemDesc->DupCount,
+            pMemoryDst->pMemDesc->Allocated);
+    }
+#endif
 
 done:
 

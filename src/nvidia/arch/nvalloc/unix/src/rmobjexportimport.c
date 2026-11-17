@@ -108,6 +108,9 @@ RmObjExportDeviceMap objExportDeviceMap;
 // dup an exported object, memory allocator, map etc.
 //
 NvU64 objExportImportRefCount;
+#if defined(NV_SUNOS)
+static NvBool objExportImportRetiring;
+#endif
 
 //
 // Static functions for internal use to code in this file.
@@ -247,6 +250,10 @@ static NV_STATUS RmRefObjExportImport(void)
     NV_STATUS rmStatus = NV_OK;
     RM_API   *pRmApi = rmapiGetInterface(RMAPI_API_LOCK_INTERNAL);
 
+#if defined(NV_SUNOS)
+    if (objExportImportRetiring)
+        return NV_ERR_STATE_IN_USE;
+#endif
     if ((objExportImportRefCount++) != 0)
     {
         NV_ASSERT(hObjExportRmClient != 0);
@@ -570,6 +577,69 @@ void RmFreeObjExportHandle(RmObjExportHandle hObject)
 
     RmUnrefObjExportImport();
 }
+
+#if defined(NV_SUNOS)
+NV_STATUS RmRetryObjExportImportChecked(void)
+{
+    RM_API *pRmApi = rmapiGetInterface(RMAPI_API_LOCK_INTERNAL);
+    NV_STATUS status;
+
+    if (!objExportImportRetiring)
+        return NV_OK;
+    if (objExportImportRefCount != 1 || hObjExportRmClient == 0 ||
+        pMemAllocator == NULL)
+        return NV_ERR_INVALID_STATE;
+
+    status = pRmApi->Free(pRmApi, hObjExportRmClient, hObjExportRmClient);
+    if (status != NV_OK)
+        return status;
+
+    hObjExportRmClient = 0;
+    mapDestroy(&objExportDeviceMap);
+    mapDestroy(&objExportHandleMap);
+    portMemAllocatorRelease(pMemAllocator);
+    pMemAllocator = NULL;
+    objExportImportRefCount = 0;
+    objExportImportRetiring = NV_FALSE;
+    return NV_OK;
+}
+
+NV_STATUS
+RmFreeObjExportHandleChecked(RmObjExportHandle hObject, NvBool *pObjectFreed)
+{
+    RM_API *pRmApi = rmapiGetInterface(RMAPI_API_LOCK_INTERNAL);
+    void *pHandleRef;
+    NV_STATUS status;
+
+    if (pObjectFreed == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    *pObjectFreed = NV_FALSE;
+    if (!RmValidateHandleAgainstInternalHandles(hObject) ||
+        objExportImportRetiring)
+        return NV_ERR_INVALID_STATE;
+
+    pHandleRef = mapFind(&objExportHandleMap, hObject);
+    if (pHandleRef == NULL || objExportImportRefCount == 0)
+        return NV_ERR_OBJECT_NOT_FOUND;
+
+    status = pRmApi->Free(pRmApi, hObjExportRmClient,
+                          (NvHandle)mapKey(&objExportHandleMap, pHandleRef));
+    if (status != NV_OK)
+        return status;
+
+    mapRemove(&objExportHandleMap, pHandleRef);
+    *pObjectFreed = NV_TRUE;
+
+    if (objExportImportRefCount > 1)
+    {
+        objExportImportRefCount--;
+        return NV_OK;
+    }
+
+    objExportImportRetiring = NV_TRUE;
+    return RmRetryObjExportImportChecked();
+}
+#endif
 
 NV_STATUS RmImportObject(NvHandle hDstClient, NvHandle hDstParent,
                          NvHandle *phDstObject, RmObjExportHandle hSrcObject,

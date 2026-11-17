@@ -33,6 +33,12 @@ NV_STATUS RmExportObject(NvHandle hSrcClient, NvHandle hSrcObject,
 
 void RmFreeObjExportHandle(RmObjExportHandle hObject);
 
+#if defined(NV_SUNOS)
+NV_STATUS RmFreeObjExportHandleChecked(RmObjExportHandle hObject,
+                                      NvBool *pObjectFreed);
+NV_STATUS RmRetryObjExportImportChecked(void);
+#endif
+
 NV_STATUS RmImportObject(NvHandle hDstClient, NvHandle hDstParent,
                          NvHandle *phDstObject, RmObjExportHandle hSrcObject,
                          NvU8 *pObjectType);

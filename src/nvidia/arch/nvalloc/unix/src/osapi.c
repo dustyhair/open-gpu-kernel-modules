@@ -6559,10 +6559,9 @@ NV_STATUS NV_API_CALL rm_cleanup_file_private_checked(nvidia_stack_t *sp, nv_sta
     RM_API *api;
     RM_API_CONTEXT context = {0};
     NV_STATUS status;
+    NvU32 i;
     NV_ENTER_RM_RUNTIME(sp, fp);
     if (!file->bCleanupRmapi && file->handles == NULL) { status = NV_OK; goto finish; }
-    /* Export/duplicate ownership needs its own checked migration. */
-    if (file->handles != NULL) { status = NV_ERR_NOT_SUPPORTED; goto finish; }
     api = rmapiGetInterface(RMAPI_EXTERNAL);
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
     threadStateSetTimeoutOverride(&threadState, 10 * 1000);
@@ -6570,7 +6569,36 @@ NV_STATUS NV_API_CALL rm_cleanup_file_private_checked(nvidia_stack_t *sp, nv_sta
     if (status != NV_OK) goto thread_done;
     status = rmapiLockAcquire(RMAPI_LOCK_FLAGS_LOW_PRIORITY, RM_LOCK_MODULES_OSAPI);
     if (status == NV_OK) {
-        status = RmFreeUnusedClientsChecked(nv, file);
+        if (file->handles != NULL)
+        {
+            for (i = 0; i < file->maxHandles; i++)
+            {
+                NvBool objectFreed = NV_FALSE;
+                if (file->handles[i] == 0)
+                    continue;
+                status = RmFreeObjExportHandleChecked(file->handles[i],
+                                                      &objectFreed);
+                if (objectFreed)
+                    file->handles[i] = 0;
+                NV_PRINTF(LEVEL_ERROR,
+                    "RTX615_EGL_DUPLIFE E00 export-close slot=%u freed=%u "
+                    "status=0x%x\n", i, objectFreed, status);
+                if (status != NV_OK)
+                    break;
+            }
+            if (status == NV_OK)
+                status = RmRetryObjExportImportChecked();
+            if (status == NV_OK)
+            {
+                os_free_mem(file->handles);
+                file->handles = NULL;
+                file->maxHandles = 0;
+                NV_PRINTF(LEVEL_ERROR,
+                    "RTX615_EGL_DUPLIFE E01 export-close complete\n");
+            }
+        }
+        if (status == NV_OK)
+            status = RmFreeUnusedClientsChecked(nv, file);
         if (status == NV_OK)
             status = serverFreeDisabledClients(&g_resServ, RM_LOCK_STATES_API_LOCK_ACQUIRED, 0);
         rmapiLockRelease();
