@@ -1331,7 +1331,13 @@ NV_STATUS kchannelAdmitVaRetireChecked(RsClient *client, OBJGPU *gpu, OBJVASPACE
         while (clientRefIterNext(client, &it)) {
             KernelChannel *channel =
                 dynamicCast(it.pResourceRef->pResource, KernelChannel);
-            if (GPU_RES_GET_GPU(channel) == gpu) return NV_ERR_STATE_IN_USE;
+            if (GPU_RES_GET_GPU(channel) == gpu) {
+                NV_PRINTF(LEVEL_ERROR,
+                    "RTX615_ACTIVE_FREE A04 channel-present client=0x%x "
+                    "resource=0x%x\n",
+                    client->hClient, it.pResourceRef->hResource);
+                return NV_ERR_STATE_IN_USE;
+            }
         }
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_ACTIVE_FREE A02 channel-empty client=0x%x\n",

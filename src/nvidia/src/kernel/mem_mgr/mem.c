@@ -449,6 +449,32 @@ memAdmitSysmemCpuUnmapChecked
     if (owner == NULL)
         return NV_OK;
 
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_CPUUNMAP_DIAG U00 client=0x%x resource=0x%x internal=0x%x "
+        "owner=%u remote=%u published=%u retiring=%u released=%u "
+        "constructed=%u registered=%u rpcalloc=%u rpcfree=%u hw=%u "
+        "alloc=%u memdata=%u iommu=%u ref=%u dup=%u childdesc=%u "
+        "cpu=%u back=%u child=%u dep=%u depback=%u context=%u "
+        "kernel=%u privgpu=%u offset=0x%llx length=0x%llx size=0x%llx "
+        "flags=0x%x ranges=%u\n",
+        ref->pClient->hClient, ref->hResource, ref->internalClassId,
+        owner->memory == memory && owner->descriptor == m,
+        owner->remote, owner->published, owner->retiring, owner->released,
+        memory->bConstructed, memory->bRegisteredWithGsp, memory->bRpcAlloc,
+        staticCast(memory, RmResource)->bRpcFree, memory->pHwResource != NULL,
+        m->Allocated, memdescGetMemData(m) != NULL,
+        m->_pIommuMappings != NULL, m->RefCount, m->DupCount,
+        m->childDescriptorCnt, (NvU32)listCount(&ref->cpuMappings),
+        (NvU32)listCount(&ref->backRefs),
+        (NvU32)multimapCountItems(&ref->childRefMap),
+        (NvU32)multimapCountItems(&ref->depRefMap),
+        (NvU32)multimapCountItems(&ref->depBackRefMap),
+        mapping->pContextRef != NULL,
+        mapping->pPrivate != NULL && mapping->pPrivate->bKernel,
+        mapping->pPrivate != NULL && mapping->pPrivate->pGpu == memory->pGpu,
+        mapping->offset, mapping->length, memdescGetSize(m), mapping->flags,
+        mapping->pPrivate != NULL ? mapping->pPrivate->memArea.numRanges : 0);
+
     if (owner->memory != memory || owner->descriptor != m ||
         owner->device == NULL || owner->remote != NV_SYSMEM_LOCAL ||
         !owner->published || owner->retiring || owner->released ||

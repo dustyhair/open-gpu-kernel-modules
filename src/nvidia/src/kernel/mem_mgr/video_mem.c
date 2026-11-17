@@ -1218,6 +1218,14 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
             ref->pClient->hClient, ref->hResource);
     record = _vidmemRetireRecord(memory);
     if (record == NULL) {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FB_FREE_DIAG F00 client=0x%x resource=0x%x "
+            "constructed=%u registered=%u rpcalloc=%u dup=%u selfnext=%u "
+            "selfprev=%u\n",
+            ref->pClient->hClient, ref->hResource, memory->bConstructed,
+            memory->bRegisteredWithGsp, memory->bRpcAlloc, m->DupCount,
+            memory->dupListItem.pNext == memory,
+            memory->dupListItem.pPrev == memory);
         if (!memory->bConstructed || !memory->bRegisteredWithGsp || memory->bRpcAlloc ||
             m->DupCount != 1 || memory->dupListItem.pNext != memory ||
             memory->dupListItem.pPrev != memory) return NV_ERR_NOT_SUPPORTED;
