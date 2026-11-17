@@ -1800,7 +1800,7 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
                 status, expected, subdevInst);
             return status;
         }
-        if (map->KernelVAddr[subdevInst] == NULL || map->KernelPriv == NULL) {
+        if (map->KernelVAddr[subdevInst] == NULL) {
             NV_PRINTF(LEVEL_ERROR,
                 "RTX615_SYSMEM_MAP L02 stage=cpu-map-result status=0x%x base=0x%llx subdev=%u kva=%u priv=%u\n",
                 NV_ERR_INVALID_STATE, expected, subdevInst,
@@ -1979,8 +1979,8 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
     if (subdevInst >= NV_MAX_SUBDEVICES)
         return NV_ERR_INVALID_STATE;
     if (map->checkedPhase == VMM_PHASE_MAPPED) {
-        if (needKernel != (map->KernelPriv != NULL) ||
-            needKernel != (map->KernelVAddr[subdevInst] != NULL))
+        if (needKernel != (map->KernelVAddr[subdevInst] != NULL) ||
+            (!needKernel && map->KernelPriv != NULL))
             return NV_ERR_INVALID_STATE;
         status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
             p->hBroadcastDevice, vm->hVASpace, &scope);
@@ -1998,7 +1998,7 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
     }
     if (map->checkedPhase == VMM_PHASE_MAPPED ||
         map->checkedPhase == VMM_PHASE_LOCAL_MAPPED_NO_KERNEL) {
-        if (map->KernelPriv != NULL) {
+        if (map->KernelVAddr[subdevInst] != NULL) {
             memdescUnmapOld(map->pMemDesc, NV_TRUE,
                             map->KernelVAddr[subdevInst], map->KernelPriv);
             map->KernelVAddr[subdevInst] = NULL;
