@@ -6525,6 +6525,10 @@ static NV_STATUS RmFreeUnusedClientsChecked(
     // abandoned clients with matching 'nvfp' pointers.
     //
     status = rmapiGetClientHandlesFromOSInfo(nvfp, &pClientList, &numClients);
+    if (status == NV_WARN_NOTHING_TO_DO)
+    {
+        status = NV_OK;
+    }
     if (status != NV_OK)
     {
         return status;
