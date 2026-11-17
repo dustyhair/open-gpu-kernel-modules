@@ -52,6 +52,7 @@ struct _def_client_dma_mapping_info
 {
 #if defined(NV_SUNOS)
     NvU32 checkedPhase;
+    NvU32 checkedAddressSpace;
     NvU64 checkedLength;
     NvHandle checkedMemory;
 #endif

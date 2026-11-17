@@ -24,6 +24,10 @@
 #include "rmapi/rmapi.h"
 #if defined(NV_SUNOS)
 #include "mem_mgr/mem.h"
+#include "gpu/fifo/kernel_channel.h"
+#include "gpu/fifo/kernel_channel_group_api.h"
+#include "gpu/fifo/kernel_channel_group.h"
+#include "mem_mgr/video_mem.h"
 NV_STATUS clientPrepareInterUnmapsChecked(RsClient *, CALL_CONTEXT *, RS_LOCK_INFO *);
 #endif
 #include "rmapi/rmapi_specific.h"
@@ -1126,6 +1130,38 @@ serverUpdateLockFlagsForFree
     return NV_OK;
 }
 
+/* SPDX-License-Identifier: MIT */
+#if defined(NV_SUNOS)
+static NV_STATUS _rmPrepareLeafChannelGroupFreeChecked(RsResourceRef *ref)
+{
+    KernelChannelGroupApi *group = dynamicCast(ref->pResource, KernelChannelGroupApi);
+    OBJGPU *gpu;
+    RmResource *resource;
+    NV_STATUS status;
+    RS_ORDERED_ITERATOR channels;
+    if (group == NULL) return NV_OK;
+    gpu = GPU_RES_GET_GPU(group);
+    if (!IsTU102(gpu) || IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu)) return NV_OK;
+    if (!rmapiLockIsWriteOwner() || !rmGpuLockIsOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    if (!ref->pClient->bDisabled || gpuIsCCFeatureEnabled(gpu) || IsSLIEnabled(gpu) ||
+        group->pKernelChannelGroup == NULL ||
+        serverGetShareRefCount(&g_resServ, staticCast(group->pKernelChannelGroup, RsShared)) != 1 ||
+        listCount(&ref->cpuMappings) != 0 || listCount(&ref->backRefs) != 0 ||
+        multimapCountItems(&ref->childRefMap) != 0) return NV_ERR_NOT_SUPPORTED;
+    channels = kchannelGetIter(ref->pClient, ref);
+    if (clientRefOrderedIterNext(ref->pClient, &channels)) return NV_ERR_NOT_SUPPORTED;
+    resource = staticCast(group, RmResource);
+    if (!resource->bRpcFree) return NV_OK;
+    NV_RM_RPC_FREE(gpu, ref->pClient->hClient, ref->pParentRef->hResource,
+                   ref->hResource, status);
+    if (status != NV_OK)
+        return status == NV_ERR_GPU_IN_FULLCHIP_RESET ? NV_ERR_INVALID_STATE : status;
+    /* Acknowledged completion; generic post-preDestruct RPC must not repeat. */
+    resource->bRpcFree = NV_FALSE;
+    return NV_OK;
+}
+#endif
+
 NV_STATUS
 rmapiFreeResourcePrologue
 (
@@ -1152,6 +1188,10 @@ rmapiFreeResourcePrologue
     tmpStatus = memCheckSysmemAncestorFreeChecked(pRmFreeParams->hClient,
                                                   pResourceRef->hResource);
     if (tmpStatus != NV_OK) return tmpStatus;
+    tmpStatus = _rmPrepareLeafChannelGroupFreeChecked(pResourceRef);
+    if (tmpStatus != NV_OK) return tmpStatus;
+    tmpStatus = kchannelPrepareFreeRetireChecked(pResourceRef);
+    if (tmpStatus != NV_OK) return tmpStatus;
     CALL_CONTEXT checkedContext = {0};
     checkedContext.pServer = &g_resServ;
     checkedContext.pClient = pResourceRef->pClient;
@@ -1161,6 +1201,8 @@ rmapiFreeResourcePrologue
     /* Before any destructive callback or zeroing of intermapping ownership. */
     tmpStatus = clientPrepareInterUnmapsChecked(pResourceRef->pClient,
         &checkedContext, pRmFreeParams->pLockInfo);
+    if (tmpStatus != NV_OK) return tmpStatus;
+    tmpStatus = vidmemPrepareFreeRetireChecked(pResourceRef, NV_FALSE);
     if (tmpStatus != NV_OK) return tmpStatus;
     tmpStatus = memPrepareSysmemFreeChecked(pResourceRef, NV_FALSE);
     if (tmpStatus != NV_OK) return tmpStatus;
@@ -1179,6 +1221,8 @@ rmapiFreeResourcePrologue
 
     CliDelObjectEvents(pResourceRef);
 #if defined(NV_SUNOS)
+    tmpStatus = vidmemPrepareFreeRetireChecked(pResourceRef, NV_TRUE);
+    if (tmpStatus != NV_OK) return tmpStatus;
     return memPrepareSysmemFreeChecked(pResourceRef, NV_TRUE);
 #endif
 

@@ -2505,6 +2505,8 @@ NV_STATUS osPrepareGpuShutdownChecked(OBJGPU *pGpu)
         if (status != NV_OK) return status;
         return nv_cleanup_retry(nv);
     }
+    if (nvp->fb_retire != NULL) return NV_ERR_STATE_IN_USE;
+    if (nvp->channel_retire != NULL) return NV_ERR_STATE_IN_USE;
     if (nvp->vmm_mapping_count != 0) return NV_ERR_STATE_IN_USE;
     if (!nvp->shutdown_terminal)
     {

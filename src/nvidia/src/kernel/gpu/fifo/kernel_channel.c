@@ -26,6 +26,12 @@
 #include "kernel/gpu/fifo/kernel_channel.h"
 
 #include "kernel/core/locks.h"
+#if defined(NV_SUNOS)
+#include "nv.h"
+#include "nv-priv.h"
+#include "ctrl/ctrl2080/ctrl2080fifo.h"
+#include "rmapi/rs_utils.h"
+#endif
 #include "gpu/subdevice/subdevice.h"
 #include "kernel/diagnostics/gpu_acct.h"
 #include "kernel/gpu/conf_compute/conf_compute.h"
@@ -1192,6 +1198,199 @@ cleanup:
     return status;
 }
 
+/* SPDX-License-Identifier: MIT */
+#if defined(NV_SUNOS)
+/* These are acknowledged protocol phases, not a software GPU-idle predicate.
+ * Resource/API ownership is retained until the real destructor finishes. */
+typedef struct nv_channel_retire {
+    struct nv_channel_retire *next;
+    RsResourceRef *ref;
+    NvU32 phase;
+} NV_CHANNEL_RETIRE;
+enum { NV_CH_DISABLED = 1, NV_CH_IDLED, NV_CH_REMOTE_FREED };
+static volatile NvU32 nvChannelRetireCount;
+static NV_CHANNEL_RETIRE *_kchannelRetireRecord(OBJGPU *gpu, RsResourceRef *ref)
+{
+    nv_priv_t *device = NV_GET_NV_PRIV(NV_GET_NV_STATE(gpu));
+    NV_CHANNEL_RETIRE *record;
+    if (device == NULL) return NULL;
+    for (record = device->channel_retire; record != NULL; record = record->next)
+        if (record->ref == ref) return record;
+    return NULL;
+}
+NvBool kchannelRetirePendingChecked(void)
+{
+    return portAtomicOrU32(&nvChannelRetireCount, 0) != 0;
+}
+NV_STATUS kchannelCheckUseRetireChecked(RsResourceRef *ref)
+{
+    KernelChannel *channel;
+    if (ref == NULL || ref->pResource == NULL) return NV_OK;
+    channel = dynamicCast(ref->pResource, KernelChannel);
+    if (channel == NULL) return NV_OK;
+    if (!rmapiLockIsOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    return _kchannelRetireRecord(GPU_RES_GET_GPU(channel), ref) != NULL ?
+           NV_ERR_STATE_IN_USE : NV_OK;
+}
+static NV_STATUS _kchannelRetireIdleChecked(RsResourceRef *ref)
+{
+    KernelChannel *channel = dynamicCast(ref->pResource, KernelChannel);
+    OBJGPU *gpu = GPU_RES_GET_GPU(channel);
+    nv_priv_t *device = NV_GET_NV_PRIV(NV_GET_NV_STATE(gpu));
+    NV_CHANNEL_RETIRE *record;
+    RsResourceRef *deviceRef, *subRef = NULL;
+    RS_ITERATOR it;
+    NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS disable = {0};
+    NvHandle clientHandle = ref->pClient->hClient;
+    NvHandle deviceHandle, channelHandle = ref->hResource;
+    NV_STATUS status;
+    if (!rmapiLockIsWriteOwner() || (!rmGpuLockIsOwner() &&
+        !rmDeviceGpuLockIsOwner(gpu->gpuInstance))) return NV_ERR_INVALID_LOCK_STATE;
+    /* Only automatic retirement of a disabled client. Raw doorbells remain
+     * hardware-blocked by acknowledged DISABLE; ordinary controls are denied
+     * by the actual disabled client and per-channel use admission. */
+    if (device == NULL || !ref->pClient->bDisabled || !IsTU102(gpu) ||
+        IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu) || gpuIsCCFeatureEnabled(gpu) ||
+        IsSLIEnabled(gpu) || gpu->pGpuArch->bGpuArchIsZeroFb ||
+        channel->refCount != 1) return NV_ERR_NOT_SUPPORTED;
+    status = refFindAncestorOfType(ref, classId(Device), &deviceRef);
+    if (status != NV_OK)
+            return status == NV_ERR_GPU_IN_FULLCHIP_RESET ? NV_ERR_INVALID_STATE : status;
+    it = clientRefIter(ref->pClient, deviceRef, classId(Subdevice), RS_ITERATE_CHILDREN, NV_TRUE);
+    while (clientRefIterNext(ref->pClient, &it)) {
+        if (subRef != NULL) return NV_ERR_NOT_SUPPORTED;
+        subRef = it.pResourceRef;
+    }
+    if (subRef == NULL) return NV_ERR_NOT_SUPPORTED;
+    deviceHandle = deviceRef->hResource;
+    record = _kchannelRetireRecord(gpu, ref);
+    if (record == NULL) {
+        record = portMemAllocNonPaged(sizeof(*record));
+        if (record == NULL) return NV_ERR_NO_MEMORY;
+        portMemSet(record, 0, sizeof(*record)); record->ref = ref;
+        record->next = device->channel_retire; device->channel_retire = record;
+        portAtomicIncrementU32(&nvChannelRetireCount);
+    }
+    if (record->phase < NV_CH_DISABLED) {
+        disable.bDisable = NV_TRUE; disable.numChannels = 1;
+        disable.bOnlyDisableScheduling = NV_FALSE;
+        disable.bRewindGpPut = NV_FALSE; disable.pRunlistPreemptEvent = NvP64_NULL;
+        disable.hClientList[0] = clientHandle; disable.hChannelList[0] = channelHandle;
+        NV_RM_RPC_CONTROL(gpu, clientHandle, subRef->hResource,
+            NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS, &disable, sizeof(disable), status);
+        if (status != NV_OK)
+            return status == NV_ERR_GPU_IN_FULLCHIP_RESET ? NV_ERR_INVALID_STATE : status;
+        record->phase = NV_CH_DISABLED;
+    }
+    if (record->phase < NV_CH_IDLED) {
+        /* Existing IDLE_CHANNELS protocol waits for pending engine work.
+         * No wait is replaced by a lock/refcount or a local state toggle. */
+        NV_RM_RPC_IDLE_CHANNELS(gpu, &clientHandle, &deviceHandle, &channelHandle, 1,
+            DRF_DEF(OS30, _FLAGS, _CHANNEL, _LIST) |
+            DRF_NUM(OS30, _FLAGS, _IDLE, NVOS30_FLAGS_IDLE_ALL_ENGINES |
+                NVOS30_FLAGS_IDLE_PUSH_BUFFER | NVOS30_FLAGS_IDLE_CACHE1),
+            1000000, status);
+        if (status != NV_OK)
+            return status == NV_ERR_GPU_IN_FULLCHIP_RESET ? NV_ERR_INVALID_STATE : status;
+        record->phase = NV_CH_IDLED;
+    }
+    return NV_OK;
+}
+static NV_STATUS _kchannelNoForeignVaChecked(RsClient *client, OBJGPU *gpu, OBJVASPACE *va)
+{
+    RmClient **entry;
+    if (!rmGpuLockIsOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    if (va == NULL) return NV_ERR_NOT_SUPPORTED;
+    for (entry = serverutilGetFirstClientUnderLock(); entry != NULL;
+         entry = serverutilGetNextClientUnderLock(entry)) {
+        RsClient *other = staticCast(*entry, RsClient);
+        RS_ITERATOR it;
+        if (other == client) continue;
+        it = clientRefIter(other, NULL, classId(KernelChannel), RS_ITERATE_DESCENDANTS, NV_TRUE);
+        while (clientRefIterNext(other, &it)) {
+            KernelChannel *channel = dynamicCast(it.pResourceRef->pResource, KernelChannel);
+            if (GPU_RES_GET_GPU(channel) == gpu && channel->pVAS == va)
+                return NV_ERR_NOT_SUPPORTED;
+        }
+    }
+    return NV_OK;
+}
+NV_STATUS kchannelAdmitVaRetireChecked(RsClient *client, OBJGPU *gpu, OBJVASPACE *scope)
+{
+    RS_ITERATOR it;
+    NV_STATUS status;
+    if (!rmapiLockIsWriteOwner() || !client->bDisabled) return NV_ERR_NOT_SUPPORTED;
+    if (scope != NULL) {
+        status = _kchannelNoForeignVaChecked(client, gpu, scope);
+        if (status != NV_OK) return status;
+    }
+    it = clientRefIter(client, NULL, classId(KernelChannel), RS_ITERATE_DESCENDANTS, NV_TRUE);
+    while (clientRefIterNext(client, &it)) {
+        KernelChannel *channel = dynamicCast(it.pResourceRef->pResource, KernelChannel);
+        if (GPU_RES_GET_GPU(channel) != gpu || (scope != NULL && channel->pVAS != scope)) continue;
+        status = _kchannelNoForeignVaChecked(client, gpu, channel->pVAS);
+        if (status != NV_OK) return status;
+    }
+    it = clientRefIter(client, NULL, classId(KernelChannel), RS_ITERATE_DESCENDANTS, NV_TRUE);
+    while (clientRefIterNext(client, &it)) {
+        KernelChannel *channel = dynamicCast(it.pResourceRef->pResource, KernelChannel);
+        if (GPU_RES_GET_GPU(channel) != gpu || (scope != NULL && channel->pVAS != scope)) continue;
+        status = _kchannelRetireIdleChecked(it.pResourceRef);
+        if (status != NV_OK) return status;
+    }
+    return NV_OK;
+}
+NV_STATUS kchannelPrepareFreeRetireChecked(RsResourceRef *ref)
+{
+    KernelChannel *channel = dynamicCast(ref->pResource, KernelChannel);
+    OBJGPU *gpu;
+    NV_CHANNEL_RETIRE *record;
+    NV_STATUS status;
+    if (channel == NULL) return NV_OK;
+    gpu = GPU_RES_GET_GPU(channel);
+    if (!IsTU102(gpu) || IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu)) return NV_OK;
+    /* Existing internally allocated-group teardown discards a nested FREE
+     * status. Descendant remote FREE migration is a separate required route. */
+    if (channel->pKernelChannelGroupApi == NULL ||
+        channel->pKernelChannelGroupApi->pKernelChannelGroup == NULL ||
+        channel->pKernelChannelGroupApi->pKernelChannelGroup->bAllocatedByRm ||
+        listCount(&ref->cpuMappings) != 0 || listCount(&ref->backRefs) != 0 ||
+        multimapCountItems(&ref->childRefMap) != 0) return NV_ERR_NOT_SUPPORTED;
+    status = _kchannelRetireIdleChecked(ref);
+    if (status != NV_OK) return status;
+    record = _kchannelRetireRecord(gpu, ref);
+    if (record->phase < NV_CH_REMOTE_FREED) {
+        NV_RM_RPC_FREE(gpu, ref->pClient->hClient, ref->pParentRef->hResource,
+                       ref->hResource, status);
+        if (status != NV_OK)
+            return status == NV_ERR_GPU_IN_FULLCHIP_RESET ? NV_ERR_INVALID_STATE : status;
+        record->phase = NV_CH_REMOTE_FREED;
+        staticCast(channel, RmResource)->bRpcFree = NV_FALSE;
+    }
+    return NV_OK;
+}
+static NvBool _kchannelRemoteFreeRetiredChecked(KernelChannel *channel)
+{
+    NV_CHANNEL_RETIRE *record = _kchannelRetireRecord(GPU_RES_GET_GPU(channel), RES_GET_REF(channel));
+    return record != NULL && record->phase == NV_CH_REMOTE_FREED;
+}
+static void _kchannelFinishRetireChecked(KernelChannel *channel)
+{
+    OBJGPU *gpu = GPU_RES_GET_GPU(channel);
+    nv_priv_t *device = NV_GET_NV_PRIV(NV_GET_NV_STATE(gpu));
+    NV_CHANNEL_RETIRE **link, *record;
+    if (device == NULL) return;
+    for (link = &device->channel_retire; *link != NULL; link = &(*link)->next)
+        if ((*link)->ref == RES_GET_REF(channel)) break;
+    record = *link;
+    if (record != NULL) {
+        NV_ASSERT(record->phase == NV_CH_REMOTE_FREED);
+        *link = record->next; portMemFree(record);
+        portAtomicDecrementU32(&nvChannelRetireCount);
+    }
+}
+#endif
+
 void
 kchannelDestruct_IMPL
 (
@@ -1261,7 +1460,11 @@ skipChannelCounterDecrement:;
     pKernelChannel->pEccErrContextMemDesc = NULL;
 
     // GSP and vGPU support
-    if ((IS_GSP_CLIENT(pGpu) || IS_VIRTUAL(pGpu)))
+    if ((IS_GSP_CLIENT(pGpu) || IS_VIRTUAL(pGpu))
+#if defined(NV_SUNOS)
+        && !_kchannelRemoteFreeRetiredChecked(pKernelChannel)
+#endif
+        )
     {
         //
         // GSP:
@@ -1338,6 +1541,9 @@ skipChannelCounterDecrement:;
         NV_ASSERT_OK(confComputeGetKeyPairByChannel(pGpu, pConfCompute, pKernelChannel, &h2dKey, &d2hKey));
         NV_ASSERT_OK(confComputeCheckAndPerformKeyRotation(pGpu, pConfCompute, h2dKey, d2hKey));
     }
+#if defined(NV_SUNOS)
+    _kchannelFinishRetireChecked(pKernelChannel);
+#endif
 }
 
 NV_STATUS

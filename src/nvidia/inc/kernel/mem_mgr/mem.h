@@ -25,3 +25,7 @@ NV_STATUS memAbortSysmemResourceChecked(RsResourceRef *, NvBool *);
 #if defined(NV_SUNOS)
 void memCompleteNoDeviceDestroyChecked(Memory *);
 #endif
+
+#if defined(NV_SUNOS)
+NV_STATUS memDetachFbMetadataChecked(Memory *);
+#endif

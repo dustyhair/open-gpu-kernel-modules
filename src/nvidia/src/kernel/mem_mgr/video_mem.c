@@ -22,6 +22,11 @@
  */
 
 #include "mem_mgr/video_mem.h"
+#if defined(NV_SUNOS)
+#include "nv.h"
+#include "nv-priv.h"
+#include "gpu/fifo/kernel_channel.h"
+#endif
 #include "gpu/mem_mgr/mem_desc.h"
 #include "gpu/mem_mgr/heap.h"
 #include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h"
@@ -1139,6 +1144,122 @@ done:
     return rmStatus;
 }
 
+/* SPDX-License-Identifier: MIT */
+#if defined(NV_SUNOS)
+typedef struct nv_fb_retire {
+    struct nv_fb_retire *next;
+    RsResourceRef *ref;
+    NvBool remoteDone, localDetached;
+} NV_FB_RETIRE;
+static volatile NvU32 nvFbRetireCount;
+static NV_FB_RETIRE *_vidmemRetireRecord(Memory *memory)
+{
+    nv_priv_t *device = NV_GET_NV_PRIV(NV_GET_NV_STATE(memory->pGpu));
+    NV_FB_RETIRE *record;
+    if (device == NULL) return NULL;
+    for (record = device->fb_retire; record != NULL; record = record->next)
+        if (record->ref == RES_GET_REF(memory)) return record;
+    return NULL;
+}
+NvBool vidmemRetirePendingChecked(void)
+{
+    return portAtomicOrU32(&nvFbRetireCount, 0) != 0;
+}
+NV_STATUS vidmemCheckUseRetireChecked(RsResourceRef *ref)
+{
+    VideoMemory *video;
+    if (ref == NULL || ref->pResource == NULL) return NV_OK;
+    video = dynamicCast(ref->pResource, VideoMemory);
+    if (video == NULL) return NV_OK;
+    if (!rmapiLockIsOwner()) return NV_ERR_INVALID_LOCK_STATE;
+    return _vidmemRetireRecord(staticCast(video, Memory)) != NULL ?
+           NV_ERR_STATE_IN_USE : NV_OK;
+}
+NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
+{
+    VideoMemory *video = dynamicCast(ref->pResource, VideoMemory);
+    Memory *memory;
+    MEMORY_DESCRIPTOR *m;
+    OBJGPU *gpu;
+    nv_priv_t *device;
+    NV_FB_RETIRE *record;
+    NV_STATUS status;
+    if (video == NULL) return NV_OK;
+    memory = staticCast(video, Memory); gpu = memory->pGpu;
+    if (gpu == NULL || !IsTU102(gpu) || IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu)) return NV_OK;
+    if (!rmapiLockIsWriteOwner() || (!rmGpuLockIsOwner() &&
+        !rmDeviceGpuLockIsOwner(gpu->gpuInstance))) return NV_ERR_INVALID_LOCK_STATE;
+    device = NV_GET_NV_PRIV(NV_GET_NV_STATE(gpu)); m = memory->pMemDesc;
+    if (device == NULL || !ref->pClient->bDisabled || gpuIsCCFeatureEnabled(gpu) ||
+        IsSLIEnabled(gpu) || gpumgrGetBcEnabledStatus(gpu) ||
+        gpu->pGpuArch->bGpuArchIsZeroFb || m == NULL ||
+        m->_addressSpace != ADDR_FBMEM || m->Allocated != 0 ||
+        m->RefCount != 1 || m->childDescriptorCnt != 0 || m->_pParentDescriptor != NULL ||
+        m->_pIommuMappings != NULL || m->_subDeviceAllocCount != 1 ||
+        memdescHasSubDeviceMemDescs(m) || memdescGetMemData(m) != NULL ||
+        m->_pMemDataReleaseCallback != NULL || memdescGetDestroyCallbackList(m) != NULL ||
+        m->_pInternalMapping != NULL || m->_pStandbyBuffer != NULL || m->bDeferredFree ||
+        m->pPmaAllocInfo == NULL || m->pPmaAllocInfo->refCount != 1 ||
+        m->pHeap == NULL || memdescGetCustomHeap(m) != MEMDESC_CUSTOM_HEAP_NONE ||
+        memory->pHwResource != NULL || memory->KernelVAddr != NvP64_NULL ||
+        memory->RefCount != 1 ||
+        kbusShouldRefcountConstruct_HAL(gpu, GPU_GET_KERNEL_BUS(gpu), m) ||
+        listCount(&ref->cpuMappings) != 0 || listCount(&ref->backRefs) != 0 ||
+        multimapCountItems(&ref->childRefMap) != 0 ||
+        multimapCountItems(&ref->depRefMap) != 0 ||
+        multimapCountItems(&ref->depBackRefMap) != 0 ||
+        listCount(&ref->interBackRefsMappable) != 0 ||
+        listCount(&ref->interBackRefsContext) != 0 ||
+        mapCount(&ref->interMappingContextMap) != 0)
+        return NV_ERR_NOT_SUPPORTED;
+    record = _vidmemRetireRecord(memory);
+    if (record == NULL) {
+        if (!memory->bConstructed || !memory->bRegisteredWithGsp || memory->bRpcAlloc ||
+            m->DupCount != 1 || memory->dupListItem.pNext != memory ||
+            memory->dupListItem.pPrev != memory) return NV_ERR_NOT_SUPPORTED;
+        record = portMemAllocNonPaged(sizeof(*record));
+        if (record == NULL) return NV_ERR_NO_MEMORY;
+        portMemSet(record, 0, sizeof(*record)); record->ref = ref;
+        record->next = device->fb_retire; device->fb_retire = record;
+        portAtomicIncrementU32(&nvFbRetireCount);
+    }
+    if (!record->remoteDone) {
+        status = kchannelAdmitVaRetireChecked(ref->pClient, gpu, NULL);
+        if (status != NV_OK) return status;
+        NV_RM_RPC_FREE(gpu, ref->pClient->hClient, ref->pParentRef->hResource,
+                       ref->hResource, status);
+        if (status != NV_OK)
+            return status == NV_ERR_GPU_IN_FULLCHIP_RESET ? NV_ERR_INVALID_STATE : status;
+        record->remoteDone = NV_TRUE;
+        memory->bRegisteredWithGsp = NV_FALSE;
+        staticCast(memory, RmResource)->bRpcFree = NV_FALSE;
+    }
+    if (release && !record->localDetached) {
+        /* Checked metadata detach returns actual btree failure. It cannot
+         * free PMA pages or drop the descriptor needed for retry here. */
+        status = memDetachFbMetadataChecked(memory);
+        if (status != NV_OK) return status;
+        record->localDetached = NV_TRUE;
+    }
+    return NV_OK;
+}
+static void _vidmemFinishRetireChecked(VideoMemory *video)
+{
+    Memory *memory = staticCast(video, Memory);
+    nv_priv_t *device = NV_GET_NV_PRIV(NV_GET_NV_STATE(memory->pGpu));
+    NV_FB_RETIRE **link, *record;
+    if (device == NULL) return;
+    for (link = &device->fb_retire; *link != NULL; link = &(*link)->next)
+        if ((*link)->ref == RES_GET_REF(video)) break;
+    record = *link;
+    if (record != NULL) {
+        NV_ASSERT(record->remoteDone && record->localDetached);
+        *link = record->next; portMemFree(record);
+        portAtomicDecrementU32(&nvFbRetireCount);
+    }
+}
+#endif
+
 void
 vidmemDestruct_IMPL
 (
@@ -1245,6 +1366,9 @@ vidmemDestruct_IMPL
         MemoryManager      *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
         memmgrFreeFromScanoutCarveoutRegion(pGpu, pMemoryManager, pMemDesc);
     }
+#if defined(NV_SUNOS)
+    _vidmemFinishRetireChecked(pVideoMemory);
+#endif
 }
 
 NV_STATUS

@@ -25,6 +25,8 @@
 #if defined(NV_SUNOS)
 #include "nv.h"
 #include "nv-priv.h"
+#include "mem_mgr/video_mem.h"
+#include "gpu/fifo/kernel_channel.h"
 #include "mem_mgr/io_vaspace.h"
 #endif
 #include "mem_mgr/vaspace.h"
@@ -1257,6 +1259,174 @@ static NV_STATUS _vmmReleaseViewChecked(MEMORY_DESCRIPTOR **owner)
     memdescDestroy(m); *owner = NULL;
     return NV_OK;
 }
+/* SPDX-License-Identifier: MIT */
+#if defined(NV_SUNOS)
+/* PMA owns physical FB pages, not an OS DMA handle. The original PMA
+ * construction route creates an unallocated descriptor plus pPmaAllocInfo. */
+static NV_STATUS _vmmFbRootCheck(MEMORY_DESCRIPTOR *root, OBJGPU *gpu, NvU32 refs)
+{
+    if (root == NULL || root->pGpu != gpu || root->_addressSpace != ADDR_FBMEM ||
+        root->Allocated != 0 || root->RefCount != refs || root->DupCount != 1 ||
+        root->_pParentDescriptor != NULL || root->childDescriptorCnt != refs - 1 ||
+        root->_pIommuMappings != NULL || root->pPmaAllocInfo == NULL ||
+        root->pPmaAllocInfo->refCount != 1 || root->pHeap == NULL ||
+        memdescGetMemData(root) != NULL || root->_pMemDataReleaseCallback != NULL ||
+        memdescGetDestroyCallbackList(root) != NULL || root->_pInternalMapping != NULL ||
+        root->_pStandbyBuffer != NULL || root->bDeferredFree ||
+        memdescHasSubDeviceMemDescs(root) || memdescIsEgm(root) ||
+        memdescGetGpuCacheAttrib(root) != NV_MEMORY_CACHED ||
+        memdescGetGpuP2PCacheAttrib(root) != NV_MEMORY_UNCACHED)
+        return NV_ERR_NOT_SUPPORTED;
+    return NV_OK;
+}
+static NV_STATUS _vmmFbViewCheck(MEMORY_DESCRIPTOR *view)
+{
+    if (view == NULL || view->_pParentDescriptor == NULL ||
+        view->_addressSpace != ADDR_FBMEM || view->Allocated != 0 ||
+        view->RefCount != 1 || view->childDescriptorCnt != 0 ||
+        view->_pIommuMappings != NULL || view->pPmaAllocInfo != NULL ||
+        view->subMemOffset != 0 || view->Size != view->_pParentDescriptor->Size ||
+        memdescGetMemData(view) != NULL || view->_pMemDataReleaseCallback != NULL ||
+        memdescGetDestroyCallbackList(view) != NULL || view->_pInternalMapping != NULL ||
+        view->_pStandbyBuffer != NULL || view->bDeferredFree ||
+        memdescHasSubDeviceMemDescs(view)) return NV_ERR_NOT_SUPPORTED;
+    return _vmmFbRootCheck(view->_pParentDescriptor, view->pGpu, 2);
+}
+static NV_STATUS _vmmReleaseFbViewChecked(MEMORY_DESCRIPTOR **owner)
+{
+    NV_STATUS status = _vmmFbViewCheck(*owner);
+    if (status != NV_OK) return status;
+    /* Unallocated, no IOVA/callback/OS owner. This drops only the borrowed
+     * metadata view and parent ref 2->1. PMA/backing is still Memory-owned. */
+    memdescDestroy(*owner); *owner = NULL;
+    return NV_OK;
+}
+#endif
+
+static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
+{
+    Memory *memory = staticCast(vm, Memory);
+    MEMORY_DESCRIPTOR *root = p->pSrcMemDesc;
+    CLI_DMA_MAPPING_INFO *map = NULL;
+    Memory *source = dynamicCast(p->pMemoryRef->pResource, Memory);
+    NVOS46_PARAMETERS rpc = {0};
+    NV_STATUS status = _vmmGpuContract(p->pGpu, memory);
+    NvU64 base, alignment;
+    if (status != NV_OK) return status;
+    if (source == NULL || dynamicCast(source, VideoMemory) == NULL ||
+        source->pMemDesc != root || !source->bRegisteredWithGsp ||
+        source->bRpcAlloc || !source->bConstructed || source->RefCount != 1 ||
+        source->pHwResource != NULL || source->KernelVAddr != NvP64_NULL)
+        return NV_ERR_NOT_SUPPORTED;
+    if (memory->pMemDesc == NULL || memory->pMemDesc->_addressSpace != ADDR_VIRTUAL) return NV_ERR_NOT_SUPPORTED;
+    base = memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0);
+    if (p->pSrcGpu != p->pGpu || p->bSubdeviceHandleProvided || p->bFlaMapping ||
+        p->gpuMask != NVBIT(gpuGetInstance(p->pGpu)) ||
+        p->flags != DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE) || p->flags2 != 0 ||
+        _vmmFbRootCheck(root, p->pGpu, 1) != NV_OK || p->offset != 0 ||
+        p->length != root->Size ||
+        p->length == 0 || *p->pDmaOffset > NV_U64_MAX - p->length ||
+        vm->pDmaMappingList != NULL || *p->pDmaOffset < base ||
+        p->length > memory->pMemDesc->Size ||
+        *p->pDmaOffset - base > memory->pMemDesc->Size - p->length)
+        return NV_ERR_NOT_SUPPORTED;
+    status = intermapCreateDmaMapping(RES_GET_CLIENT(vm), vm, &map, p->flags, p->flags2);
+    if (status != NV_OK) return status;
+    alignment = memdescGetPageSize(root, map->addressTranslation);
+    if (alignment == 0) alignment = 1; /* exact tracking fallback */
+    if ((alignment & (alignment - 1)) != 0 ||
+        (*p->pDmaOffset & (alignment - 1)) != 0 ||
+        (p->length & (alignment - 1)) != 0) {
+        intermapFreeDmaMapping(map); return NV_ERR_NOT_SUPPORTED;
+    }
+    /* Aligned start/length and the earlier checked sum also make the
+     * tracking btree's RM_ALIGN_UP(end, alignment) representable. */
+    /* Reserve CLI ownership before creating a borrowed view or sending RPC.
+     * The temporary root pointer is not owned and is cleared after insertion. */
+    map->pMemDesc = root;
+    map->DmaOffset = *p->pDmaOffset; map->checkedLength = p->length;
+    map->checkedMemory = p->pMemoryRef->hResource;
+    map->checkedPhase = VMM_PHASE_PREPARED;
+    map->checkedAddressSpace = ADDR_FBMEM;
+    status = intermapRegisterDmaMapping(RES_GET_CLIENT(vm), vm, map, map->DmaOffset, p->gpuMask);
+    if (status != NV_OK) { map->pMemDesc = NULL; intermapFreeDmaMapping(map); return status; }
+    map->pMemDesc = NULL;
+    portAtomicIncrementU32(&vmmCheckedMappings);
+    ++((nv_priv_t *)NV_GET_NV_PRIV(NV_GET_NV_STATE(p->pGpu)))->vmm_mapping_count;
+    status = memdescCreateSubMem(&map->pMemDesc, root, p->pGpu, 0, p->length);
+    if (status != NV_OK) return status;
+    status = _vmmFbViewCheck(map->pMemDesc);
+    if (status != NV_OK) { map->checkedPhase = VMM_PHASE_INVALID_VIEW; return status; }
+    rpc.hClient = RES_GET_CLIENT_HANDLE(vm); rpc.hDevice = p->hBroadcastDevice;
+    rpc.hDma = RES_GET_HANDLE(vm); rpc.hMemory = map->checkedMemory;
+    rpc.offset = 0; rpc.length = p->length; rpc.flags = p->flags;
+    rpc.dmaOffset = map->DmaOffset;
+    map->checkedPhase = VMM_PHASE_MAP_SENT;
+    NV_RM_RPC_MAP_MEMORY_DMA(p->pGpu, &rpc, status);
+    if (status == NV_OK) {
+        if (rpc.dmaOffset != map->DmaOffset) {
+            map->checkedPhase = VMM_PHASE_ADDRESS_UNKNOWN; return NV_ERR_INVALID_STATE;
+        }
+        map->checkedPhase = VMM_PHASE_MAPPED;
+    }
+    return status == NV_ERR_GPU_IN_FULLCHIP_RESET ? NV_ERR_INVALID_STATE : status;
+}
+
+static NV_STATUS _virtmemFbUnmapChecked(VirtualMemory *vm, RS_RES_UNMAP_FROM_PARAMS *p)
+{
+    Memory *memory = staticCast(vm, Memory);
+    CLI_DMA_MAPPING_INFO *map;
+    NVOS47_PARAMETERS rpc = {0};
+    NV_STATUS status = _vmmGpuContract(p->pGpu, memory);
+    NvU32 phase;
+    OBJVASPACE *scope = NULL;
+    if (status != NV_OK) return status;
+    map = intermapGetDmaMapping(vm, p->dmaOffset, p->gpuMask);
+    if (map == NULL) return NV_ERR_OBJECT_NOT_FOUND;
+    if (p->bSubdeviceHandleProvided || p->gpuMask != NVBIT(gpuGetInstance(p->pGpu)) ||
+        map->pNext != NULL || map->bP2P || map->KernelPriv != NULL ||
+        map->checkedPhase == 0 || map->checkedPhase == VMM_PHASE_INVALID_VIEW ||
+        map->checkedPhase == VMM_PHASE_ADDRESS_UNKNOWN ||
+        map->checkedMemory != p->hMemory || p->hMemory == NV01_NULL_OBJECT ||
+        p->dmaOffset != map->DmaOffset || p->size != map->checkedLength ||
+        p->size == 0 || p->dmaOffset > NV_U64_MAX - p->size || p->flags != 0)
+        return NV_ERR_NOT_SUPPORTED;
+    phase = map->checkedPhase;
+    if (phase == VMM_PHASE_PREPARED && map->pMemDesc == NULL)
+        map->checkedPhase = phase = VMM_PHASE_VIEW_RELEASED;
+    if (phase != VMM_PHASE_VIEW_RELEASED) {
+        status = _vmmFbViewCheck(map->pMemDesc);
+        if (status != NV_OK) return status;
+    }
+    if (phase < VMM_PHASE_REMOTE_UNMAPPED) {
+        status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
+            p->hBroadcastDevice, vm->hVASpace, &scope);
+        if (status != NV_OK) return status;
+        status = kchannelAdmitVaRetireChecked(RES_GET_CLIENT(vm), p->pGpu, scope);
+        if (status != NV_OK) return status;
+        rpc.hClient = RES_GET_CLIENT_HANDLE(vm); rpc.hDevice = p->hBroadcastDevice;
+        rpc.hDma = RES_GET_HANDLE(vm); rpc.hMemory = p->hMemory;
+        rpc.dmaOffset = p->dmaOffset; rpc.size = 0; rpc.flags = 0;
+        /* Actual synchronous RPC response, with deferred invalidation FALSE.
+         * This is mapping-specific firmware retirement, not GPU work idle.
+         * The caller must already synchronize consumers of this VA. */
+        map->checkedPhase = VMM_PHASE_UNMAP_SENT;
+        NV_RM_RPC_UNMAP_MEMORY_DMA(p->pGpu, &rpc, status);
+        if (status != NV_OK)
+            return status == NV_ERR_GPU_IN_FULLCHIP_RESET ? NV_ERR_INVALID_STATE : status;
+        map->checkedPhase = VMM_PHASE_REMOTE_UNMAPPED;
+    }
+    if (map->checkedPhase == VMM_PHASE_REMOTE_UNMAPPED) {
+        status = _vmmReleaseFbViewChecked(&map->pMemDesc);
+        if (status != NV_OK) return status;
+        map->checkedPhase = VMM_PHASE_VIEW_RELEASED;
+    }
+    status = intermapDelDmaMapping(RES_GET_CLIENT(vm), vm, p->dmaOffset, p->gpuMask);
+    if (status != NV_OK) return status;
+    portAtomicDecrementU32(&vmmCheckedMappings);
+    --((nv_priv_t *)NV_GET_NV_PRIV(NV_GET_NV_STATE(p->pGpu)))->vmm_mapping_count;
+    return NV_OK;
+}
 static NV_STATUS _virtmemMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
 {
     Memory *memory = staticCast(vm, Memory);
@@ -1398,7 +1568,11 @@ virtmemMapTo_IMPL
 {
 #if defined(NV_SUNOS)
     if (pParams->pGpu != NULL && IsTU102(pParams->pGpu))
+    {
+        if (pParams->pSrcMemDesc != NULL && pParams->pSrcMemDesc->_addressSpace == ADDR_FBMEM)
+            return _virtmemFbMapChecked(pVirtualMemory, pParams);
         return _virtmemMapChecked(pVirtualMemory, pParams);
+    }
 #endif
     NV_STATUS   status                = NV_ERR_NOT_SUPPORTED;
     Memory         *pMemory           = staticCast(pVirtualMemory, Memory);
@@ -1877,7 +2051,13 @@ virtmemUnmapFrom_IMPL
     OBJVASPACE *pVas              = NULL;
 #if defined(NV_SUNOS)
     if (pParams->pGpu != NULL && IsTU102(pParams->pGpu))
+    {
+        CLI_DMA_MAPPING_INFO *checked = intermapGetDmaMapping(pVirtualMemory,
+            pParams->dmaOffset, pParams->gpuMask);
+        if (checked != NULL && checked->checkedAddressSpace == ADDR_FBMEM)
+            return _virtmemFbUnmapChecked(pVirtualMemory, pParams);
         return _virtmemUnmapChecked(pVirtualMemory, pParams);
+    }
 #endif
     NV_STATUS   status            = NV_OK;
     NvBool      bIsIndirectPeer   = NV_FALSE;

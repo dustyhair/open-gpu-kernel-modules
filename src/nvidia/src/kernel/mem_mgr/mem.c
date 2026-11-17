@@ -26,6 +26,8 @@
 #include "mem_mgr/system_mem.h"
 #include "mem_mgr/no_device_mem.h"
 #include "rmapi/mapping_list.h"
+#include "gpu/fifo/kernel_channel.h"
+#include "mem_mgr/video_mem.h"
 #include "nv.h"
 #include "nv-priv.h"
 #endif
@@ -243,7 +245,7 @@ static volatile NvU32 nvSysmemOwnerCount;
 
 NvBool NV_API_CALL rm_sysmem_owners_pending(void)
 {
-    return portAtomicOrU32(&nvSysmemOwnerCount, 0) != 0 || virtmemCheckedMappingsPending();
+    return portAtomicOrU32(&nvSysmemOwnerCount, 0) != 0 || virtmemCheckedMappingsPending() || kchannelRetirePendingChecked() || vidmemRetirePendingChecked();
 }
 
 static NV_SYSMEM_LIFETIME *_memSysmemOwner(Memory *memory)
@@ -279,6 +281,10 @@ NV_STATUS memCheckSysmemUseChecked(RsResourceRef *ref)
     NV_SYSMEM_LIFETIME *owner;
     if (ref == NULL || ref->pResource == NULL) return NV_OK;
     NV_STATUS status = virtmemCheckUseChecked(ref);
+    if (status != NV_OK) return status;
+    status = kchannelCheckUseRetireChecked(ref);
+    if (status != NV_OK) return status;
+    status = vidmemCheckUseRetireChecked(ref);
     if (status != NV_OK) return status;
     memory = dynamicCast(ref->pResource, Memory);
     if (memory == NULL) return NV_OK;
@@ -2058,5 +2064,16 @@ void memCompleteNoDeviceDestroyChecked(Memory *memory)
 {
     NV_SYSMEM_LIFETIME *owner = _memSysmemOwner(memory);
     if (owner != NULL && owner->released) _memRemoveSysmemOwner(owner);
+}
+#endif
+
+#if defined(NV_SUNOS)
+NV_STATUS memDetachFbMetadataChecked(Memory *memory)
+{
+    if (!rmapiLockIsWriteOwner() || memory->pHwResource != NULL ||
+        memory->KernelVAddr != NvP64_NULL || memory->pMemDesc == NULL ||
+        memory->pMemDesc->_addressSpace != ADDR_FBMEM)
+        return NV_ERR_NOT_SUPPORTED;
+    return _memDestructCommonWithDeviceChecked(memory);
 }
 #endif

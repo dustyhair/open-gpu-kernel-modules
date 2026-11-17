@@ -310,6 +310,8 @@ typedef struct
      * the real successful TU102 reset/FWSEC/Booter completion chain. */
     struct nv_sysmem_lifetime *sysmem_owners;
     NvU32 vmm_mapping_count;
+    struct nv_channel_retire *channel_retire;
+    struct nv_fb_retire *fb_retire;
     NvBool shutdown_checked;
     NvBool shutdown_terminal;
     NvBool shutdown_bootstrap_attempted;
