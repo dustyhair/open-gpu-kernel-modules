@@ -1650,8 +1650,28 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     NvU32 subdevInst;
     NvBool needKernel = FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING,
                                     _ENABLE, p->flags);
+    NV_STATUS rootStatus = _vmmLocalSysRootCheck(root, p->pGpu, 1);
 
     if (status != NV_OK) return status;
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_SYSMEM_MAP L01 dest_rpc=%u dest_desc=%u dest_as=%u dest_alloc=%u dest_ref=%u dest_parent=%u dest_size=0x%llx src=%u src_same=%u src_reg=%u src_rpc=%u src_ctor=%u src_ref=%u src_hw=%u src_kva=%u root_gpu_same=%u root_size=0x%llx root_status=0x%x flags=0x%x flags2=0x%x off=0x%llx len=0x%llx dma=0x%llx list=%u\n",
+        memory->bRpcAlloc, memory->pMemDesc != NULL,
+        memory->pMemDesc != NULL ? memory->pMemDesc->_addressSpace : 0,
+        memory->pMemDesc != NULL ? memory->pMemDesc->Allocated : 0,
+        memory->pMemDesc != NULL ? memory->pMemDesc->RefCount : 0,
+        memory->pMemDesc != NULL && memory->pMemDesc->_pParentDescriptor != NULL,
+        memory->pMemDesc != NULL ? memory->pMemDesc->Size : 0,
+        source != NULL, source != NULL && source->pMemDesc == root,
+        source != NULL && source->bRegisteredWithGsp,
+        source != NULL && source->bRpcAlloc,
+        source != NULL && source->bConstructed,
+        source != NULL ? source->RefCount : 0,
+        source != NULL && source->pHwResource != NULL,
+        source != NULL && source->KernelVAddr != NvP64_NULL,
+        root != NULL && root->pGpu == p->pGpu,
+        root != NULL ? root->Size : 0, rootStatus, p->flags, p->flags2,
+        p->offset, p->length, *p->pDmaOffset,
+        vm->pDmaMappingList != NULL);
     if (memory->bRpcAlloc || memory->pMemDesc == NULL ||
         memory->pMemDesc->_addressSpace != ADDR_VIRTUAL ||
         memory->pMemDesc->Allocated != 0 ||
@@ -1666,7 +1686,7 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         (p->flags != cacheFlags && p->flags != (cacheFlags | kernelFlags)) ||
         p->flags2 != 0 || p->offset != 0 || *p->pDmaOffset != 0 ||
         p->length == 0 || vm->pDmaMappingList != NULL ||
-        _vmmLocalSysRootCheck(root, p->pGpu, 1) != NV_OK ||
+        rootStatus != NV_OK ||
         p->length > root->Size || p->length > memory->pMemDesc->Size)
         return NV_ERR_NOT_SUPPORTED;
 
