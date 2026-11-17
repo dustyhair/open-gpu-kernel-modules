@@ -121,6 +121,46 @@ static void       RmUnrefObjExportImport  (void);
 static RmObjExportHandle RmGenerateObjExportHandle  (void);
 static NV_STATUS         RmUnrefObjExportHandle     (RmObjExportHandle hObject);
 
+static NvBool
+RmIsInternalObjExportHandle(RmObjExportHandle hObject)
+{
+    RmObjExportDeviceMapIter iter = mapIterAll(&objExportDeviceMap);
+
+    while (mapIterNext(&iter))
+    {
+        RmObjExportDevice *pDevice = iter.pValue;
+
+        if ((pDevice->hRmDevice != 0 && hObject == pDevice->hRmDevice) ||
+            (pDevice->hRmSubDevice != 0 && hObject == pDevice->hRmSubDevice) ||
+            (pDevice->hGpuInstSub != 0 && hObject == pDevice->hGpuInstSub))
+        {
+            return NV_TRUE;
+        }
+    }
+
+    return NV_FALSE;
+}
+
+#if defined(NV_SUNOS)
+static NvU64
+RmCountExternalObjExportHandles(void)
+{
+    RmObjExportHandleMapIter iter = mapIterAll(&objExportHandleMap);
+    NvU64 count = 0;
+
+    while (mapIterNext(&iter))
+    {
+        RmObjExportHandle hObject =
+            (RmObjExportHandle)mapKey(&objExportHandleMap, iter.pValue);
+
+        if (!RmIsInternalObjExportHandle(hObject))
+            count++;
+    }
+
+    return count;
+}
+#endif
+
 //
 // Free the RmObjExportHandle.
 //
@@ -211,8 +251,6 @@ static RmObjExportHandle RmGenerateObjExportHandle(void)
 //
 static NvBool RmValidateHandleAgainstInternalHandles(RmObjExportHandle hObject)
 {
-    RmObjExportDeviceMapIter iter;
-
     //
     // No external RmObjExportHandle could be valid if hObjExportRmClient has
     // not been allocated yet, or if it is equal to any of the handles used
@@ -224,21 +262,7 @@ static NvBool RmValidateHandleAgainstInternalHandles(RmObjExportHandle hObject)
         return NV_FALSE;
     }
 
-    iter = mapIterAll(&objExportDeviceMap);
-    while (mapIterNext(&iter))
-    {
-        RmObjExportDevice *pRmObjExportDevice = iter.pValue;
-
-        if (pRmObjExportDevice->hRmDevice != 0 &&
-            (hObject == pRmObjExportDevice->hRmDevice ||
-             hObject == pRmObjExportDevice->hRmSubDevice ||
-             hObject == pRmObjExportDevice->hGpuInstSub))
-        {
-            return NV_FALSE;
-        }
-    }
-
-    return NV_TRUE;
+    return !RmIsInternalObjExportHandle(hObject);
 }
 
 //
@@ -587,7 +611,7 @@ NV_STATUS RmRetryObjExportImportChecked(void)
     if (!objExportImportRetiring)
         return NV_OK;
     if (objExportImportRefCount != 1 || hObjExportRmClient == 0 ||
-        pMemAllocator == NULL || mapCount(&objExportHandleMap) != 0)
+        pMemAllocator == NULL || RmCountExternalObjExportHandles() != 0)
         return NV_ERR_INVALID_STATE;
 
     status = pRmApi->Free(pRmApi, hObjExportRmClient, hObjExportRmClient);
@@ -621,7 +645,7 @@ RmFreeObjExportHandleChecked(RmObjExportHandle hObject, NvBool *pObjectFreed)
     pHandleRef = mapFind(&objExportHandleMap, hObject);
     if (pHandleRef == NULL || objExportImportRefCount == 0)
         return NV_ERR_OBJECT_NOT_FOUND;
-    if (mapCount(&objExportHandleMap) != objExportImportRefCount)
+    if (RmCountExternalObjExportHandles() != objExportImportRefCount)
         return NV_ERR_INVALID_STATE;
 
     status = pRmApi->Free(pRmApi, hObjExportRmClient,
@@ -635,12 +659,12 @@ RmFreeObjExportHandleChecked(RmObjExportHandle hObject, NvBool *pObjectFreed)
     if (objExportImportRefCount > 1)
     {
         objExportImportRefCount--;
-        if (mapCount(&objExportHandleMap) != objExportImportRefCount)
+        if (RmCountExternalObjExportHandles() != objExportImportRefCount)
             return NV_ERR_INVALID_STATE;
         return NV_OK;
     }
 
-    if (mapCount(&objExportHandleMap) != 0)
+    if (RmCountExternalObjExportHandles() != 0)
         return NV_ERR_INVALID_STATE;
     objExportImportRetiring = NV_TRUE;
     return RmRetryObjExportImportChecked();

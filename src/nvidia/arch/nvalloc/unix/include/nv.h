@@ -668,6 +668,7 @@ struct nv_file_private_t
     NvU32 deviceInstance;
     NvU32 gpuInstanceId;
     NvU8 metadata[64];
+    NvBool bExportHandlesCleanupOnly;
 
     nv_file_private_t * PORT_ATOMIC ctl_nvfp;
     void *ctl_nvfp_priv;

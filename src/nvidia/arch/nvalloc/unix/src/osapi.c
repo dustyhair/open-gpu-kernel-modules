@@ -6593,6 +6593,7 @@ NV_STATUS NV_API_CALL rm_cleanup_file_private_checked(nvidia_stack_t *sp, nv_sta
                 os_free_mem(file->handles);
                 file->handles = NULL;
                 file->maxHandles = 0;
+                file->bExportHandlesCleanupOnly = NV_FALSE;
                 NV_PRINTF(LEVEL_ERROR,
                     "RTX615_EGL_DUPLIFE E01 export-close complete\n");
             }

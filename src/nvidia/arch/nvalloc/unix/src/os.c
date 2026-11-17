@@ -2568,6 +2568,7 @@ _initializeExportObjectFd
     nvfp->maxHandles        = maxObjects;
     nvfp->deviceInstance    = deviceInstance;
     nvfp->gpuInstanceId     = gpuInstanceId;
+    nvfp->bExportHandlesCleanupOnly = NV_FALSE;
 
     if (metadata != NULL)
     {
@@ -2576,6 +2577,40 @@ _initializeExportObjectFd
 
     return NV_OK;
 }
+
+#if defined(NV_SUNOS)
+static NvBool
+_exportObjectFdHasHandles(nv_file_private_t *nvfp)
+{
+    NvU32 i;
+
+    if (nvfp->handles == NULL)
+        return NV_FALSE;
+
+    for (i = 0; i < nvfp->maxHandles; i++)
+    {
+        if (nvfp->handles[i] != 0)
+            return NV_TRUE;
+    }
+
+    return NV_FALSE;
+}
+
+static void
+_resetEmptyExportObjectFd(nv_file_private_t *nvfp)
+{
+    NV_ASSERT(nvfp->handles != NULL);
+    NV_ASSERT(!_exportObjectFdHasHandles(nvfp));
+
+    os_free_mem(nvfp->handles);
+    nvfp->handles = NULL;
+    nvfp->maxHandles = 0;
+    nvfp->deviceInstance = NV_MAX_DEVICES;
+    nvfp->gpuInstanceId = NV_U32_MAX;
+    nvfp->bExportHandlesCleanupOnly = NV_FALSE;
+    os_mem_set(nvfp->metadata, 0, sizeof(nvfp->metadata));
+}
+#endif
 
 NV_STATUS
 cliresCtrlCmdOsUnixExportObjectToFd_IMPL
@@ -2722,6 +2757,14 @@ cliresCtrlCmdOsUnixExportObjectsToFd_IMPL
         goto done;
     }
 
+#if defined(NV_SUNOS)
+    if (nvfp->bExportHandlesCleanupOnly)
+    {
+        status = NV_ERR_STATE_IN_USE;
+        goto done;
+    }
+#endif
+
     ct_assert(sizeof(nvfp->metadata) == sizeof(pParams->metadata));
 
     /* Setup export FD if not done */
@@ -2848,7 +2891,10 @@ done:
                     exportHandles[i], &objectFreed);
                 if (!objectFreed && nvfp != NULL && nvfp->handles != NULL &&
                     nvfp->handles[i + pParams->index] == 0)
+                {
                     nvfp->handles[i + pParams->index] = exportHandles[i];
+                    nvfp->bExportHandlesCleanupOnly = NV_TRUE;
+                }
                 if (cleanup != NV_OK)
                     status = cleanup;
 #else
@@ -2869,6 +2915,9 @@ done:
         os_free_mem(nvfp->handles);
         nvfp->handles = NULL;
         nvfp->maxHandles = 0;
+#else
+        if (!_exportObjectFdHasHandles(nvfp))
+            _resetEmptyExportObjectFd(nvfp);
 #endif
     }
 
@@ -2907,6 +2956,9 @@ cliresCtrlCmdOsUnixImportObjectFromFd_IMPL
     }
 
     if ((nvfp->handles == NULL) || (nvfp->handles[0] == 0) ||
+#if defined(NV_SUNOS)
+        nvfp->bExportHandlesCleanupOnly ||
+#endif
         (nvfp->maxHandles < 1))
     {
         status = NV_ERR_INVALID_PARAMETER;
@@ -2952,6 +3004,9 @@ cliresCtrlCmdOsUnixImportObjectsFromFd_IMPL
     }
 
     if ((nvfp->handles == NULL) ||
+#if defined(NV_SUNOS)
+        nvfp->bExportHandlesCleanupOnly ||
+#endif
         (pParams->numObjects >
            NV0000_CTRL_OS_UNIX_IMPORT_OBJECTS_TO_FD_MAX_OBJECTS))
     {
@@ -3039,7 +3094,11 @@ cliresCtrlCmdOsUnixGetExportObjectInfo_IMPL
         goto done;
     }
 
-    if (nvfp->handles == NULL)
+    if (nvfp->handles == NULL
+#if defined(NV_SUNOS)
+        || nvfp->bExportHandlesCleanupOnly
+#endif
+       )
     {
         status = NV_ERR_INVALID_PARAMETER;
         goto done;
