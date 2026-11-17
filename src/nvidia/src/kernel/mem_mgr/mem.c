@@ -27,6 +27,7 @@
 #include "mem_mgr/no_device_mem.h"
 #include "rmapi/mapping_list.h"
 #include "gpu/fifo/kernel_channel.h"
+#include "gpu/gr/kernel_graphics.h"
 #include "mem_mgr/video_mem.h"
 #include "nv.h"
 #include "nv-priv.h"
@@ -245,7 +246,10 @@ static volatile NvU32 nvSysmemOwnerCount;
 
 NvBool NV_API_CALL rm_sysmem_owners_pending(void)
 {
-    return portAtomicOrU32(&nvSysmemOwnerCount, 0) != 0 || virtmemCheckedMappingsPending() || kchannelRetirePendingChecked() || vidmemRetirePendingChecked();
+    return portAtomicOrU32(&nvSysmemOwnerCount, 0) != 0 ||
+           virtmemCheckedMappingsPending() || kchannelRetirePendingChecked() ||
+           vidmemRetirePendingChecked() ||
+           kgraphicsGoldenRetainedPendingChecked();
 }
 
 static NV_SYSMEM_LIFETIME *_memSysmemOwner(Memory *memory)

@@ -87,6 +87,25 @@ typedef struct KGRAPHICS_PRIVATE_DATA
     NvBool bInitialized;
     KGRAPHICS_STATIC_INFO staticInfo;
 } KGRAPHICS_PRIVATE_DATA;
+
+#if defined(NV_SUNOS)
+static volatile NvU32 nvIllumosGoldenRetainedCount;
+
+NvBool
+kgraphicsGoldenRetainedPendingChecked(void)
+{
+    return portAtomicOrU32(&nvIllumosGoldenRetainedCount, 0) != 0;
+}
+
+static NvBool
+_kgraphicsRetainPhysicalGoldenChecked(OBJGPU *pGpu)
+{
+    return IsTU102(pGpu) && IS_GSP_CLIENT(pGpu) && !IS_VIRTUAL(pGpu) &&
+           !IS_MIG_IN_USE(pGpu) && !gpuIsCCFeatureEnabled(pGpu) &&
+           !IsSLIEnabled(pGpu) && !pGpu->pGpuArch->bGpuArchIsZeroFb;
+}
+#endif
+
 static NV_STATUS _kgraphicsMapGlobalCtxBuffer(OBJGPU *pGpu, KernelGraphics *pKernelGraphics, NvU32 gfid, OBJVASPACE *,
                                        KernelGraphicsContext *, GR_GLOBALCTX_BUFFER, NvBool bIsReadOnly);
 static NV_STATUS _kgraphicsPostSchedulingEnableHandler(OBJGPU *, void *);
@@ -2176,6 +2195,10 @@ kgraphicsCreateGoldenImageChannel_IMPL
 
     bNeedMIGWar = IS_MIG_IN_USE(pGpu);
     bRetainGoldenImageChannel = bNeedMIGWar && IS_VIRTUAL(pGpu);
+#if defined(NV_SUNOS)
+    bRetainGoldenImageChannel = bRetainGoldenImageChannel ||
+        _kgraphicsRetainPhysicalGoldenChecked(pGpu);
+#endif
 
     if (!bRetainGoldenImageChannel && pKernelGraphics->goldenImageChannelInfo.bConstructed)
     {
@@ -2556,6 +2579,15 @@ kgraphicsCreateGoldenImageChannel_IMPL
     {
         pKernelGraphics->goldenImageChannelInfo.hClient = hClientId;
         pKernelGraphics->goldenImageChannelInfo.bConstructed = NV_TRUE;
+#if defined(NV_SUNOS)
+        if (_kgraphicsRetainPhysicalGoldenChecked(pGpu))
+        {
+            portAtomicIncrementU32(&nvIllumosGoldenRetainedCount);
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_GOLDEN_RETAIN R00 client=0x%x retained=1 "
+                "cleanup=reboot-only\n", hClientId);
+        }
+#endif
     }
 
 cleanup:
@@ -2677,6 +2709,16 @@ kgraphicsDestroyGoldenImageChannel_IMPL
 
     if (!pGoldenImageChannelInfo->bConstructed)
         return;
+
+#if defined(NV_SUNOS)
+    if (_kgraphicsRetainPhysicalGoldenChecked(pGpu))
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_GOLDEN_RETAIN R01 client=0x%x destroy-refused=1 "
+            "cleanup=reboot-only\n", pGoldenImageChannelInfo->hClient);
+        return;
+    }
+#endif
 
     NV_ASSERT_OR_RETURN_VOID(gpumgrIsParentGPU(pGpu));
 
