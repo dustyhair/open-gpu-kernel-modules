@@ -260,8 +260,7 @@ NvBool NV_API_CALL os_is_nvswitch_present(void)
             for (func = 0; func < 8; func++)
             {
                 bdf = PCI_GETBDF(bus, slot, func);
-                if (pci_cfgacc_get16(NULL, bdf, PCI_CONF_VENID) !=
-                    PCI_VENDOR_ID_NVIDIA)
+                if (pci_cfgacc_get16(NULL, bdf, PCI_CONF_VENID) != 0x10de)
                     continue;
 
                 if (pci_cfgacc_get8(NULL, bdf, PCI_CONF_BASCLASS) ==
