@@ -1704,11 +1704,17 @@ serverCopyResource
     CLIENT_ENTRY       *pClientEntryDst = NULL;
     RsClient           *pClientSrc;
     RsClient           *pClientDst;
-    RsResourceRef      *pResourceRefSrc;
+    RsResourceRef      *pResourceRefSrc = NULL;
     LOCK_ACCESS_TYPE    topLockAccess;
+    NvBool              bCanCopy = NV_FALSE;
 
     NvHandle hClientSrc = pParams->hClientSrc;
     NvHandle hClientDst = pParams->hClientDst;
+
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S00 enter src_client=0x%x src=0x%x dst_client=0x%x dst_parent=0x%x dst=0x%x\n",
+              hClientSrc, pParams->hResourceSrc, hClientDst,
+              pParams->hParentDst, pParams->hResourceDst);
 
     if (!pServer->bConstructed)
         return NV_ERR_NOT_READY;
@@ -1716,10 +1722,15 @@ serverCopyResource
     NV_ASSERT_OR_RETURN(pLockInfo != NULL, NV_ERR_INVALID_ARGUMENT);
 
     status = serverCopyResourceLookupLockFlags(pServer, RS_LOCK_TOP, pParams, &topLockAccess);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S01 lookup-lock-flags status=0x%x\n",
+              status);
     if (status != NV_OK)
         goto done;
 
     status = serverTopLock_Prologue(pServer, topLockAccess, pLockInfo, &releaseFlags);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S02 top-lock status=0x%x\n", status);
     if (status != NV_OK)
         goto done;
 
@@ -1727,6 +1738,9 @@ serverCopyResource
                                                hClientSrc, hClientDst, NV_TRUE,
                                                pLockInfo, &releaseFlags,
                                                &pClientEntrySrc, &pClientEntryDst);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S03 dual-client-lock status=0x%x\n",
+              status);
     if (status != NV_OK)
         goto done;
 
@@ -1743,12 +1757,22 @@ serverCopyResource
         status = NV_ERR_INVALID_STATE;
         goto done;
     }
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S04 clients-active src=%u dst=%u\n",
+              pClientSrc->bActive, pClientDst->bActive);
 
     status = clientValidate(pClientDst, pParams->pSecInfo);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S05 client-validate status=0x%x\n",
+              status);
     if (status != NV_OK)
         goto done;
 
     status = clientGetResourceRef(pClientSrc, pParams->hResourceSrc, &pResourceRefSrc);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S06 source-ref status=0x%x class=0x%x\n",
+              status,
+              status == NV_OK ? pResourceRefSrc->externalClassId : 0);
     if (status != NV_OK)
     {
         NV_PRINTF(LEVEL_NOTICE, "Failed to find handle 0x%x under client 0x%x\n", pParams->hResourceSrc, pParams->hClientSrc);
@@ -1757,8 +1781,14 @@ serverCopyResource
 
 #if defined(NV_SUNOS)
     status = memCheckSysmemUseChecked(pResourceRefSrc);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S07 sysmem-use status=0x%x\n",
+              status);
     if (status != NV_OK) goto done;
 #endif
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S08 source-invalidated=%u\n",
+              pResourceRefSrc->bInvalidated);
     if (pResourceRefSrc->bInvalidated)
     {
         status = NV_ERR_RESOURCE_LOST;
@@ -1766,19 +1796,28 @@ serverCopyResource
     }
 
     status = clientGetResourceRef(pClientDst, pParams->hParentDst, &pParams->pDstParentRef);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S09 destination-parent status=0x%x\n",
+              status);
     if (status != NV_OK)
     {
         NV_PRINTF(LEVEL_NOTICE, "Failed to find handle 0x%x under client 0x%x\n", pParams->hParentDst, pParams->hClientDst);
         goto done;
     }
 
-    if (!resCanCopy(pResourceRefSrc->pResource))
+    bCanCopy = resCanCopy(pResourceRefSrc->pResource);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S10 can-copy=%u\n", bCanCopy);
+    if (!bCanCopy)
     {
         status = NV_ERR_INVALID_ARGUMENT;
         goto done;
     }
 
     status = clientAssignResourceHandle(pClientDst, &pParams->hResourceDst);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S11 assign-handle status=0x%x dst=0x%x\n",
+              status, pParams->hResourceDst);
     if (status != NV_OK)
         goto done;
 
@@ -1787,14 +1826,23 @@ serverCopyResource
     pParams->pDstClient = pClientDst;
 
     status = serverUpdateLockFlagsForCopy(pServer, pParams);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S12 update-lock-flags status=0x%x\n",
+              status);
     if (status != NV_OK)
         goto done;
 
     status = serverResLock_Prologue(pServer, LOCK_ACCESS_WRITE, pParams->pLockInfo, &releaseFlags, 0);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S13 resource-lock status=0x%x\n",
+              status);
     if (status != NV_OK)
         goto done;
 
     status = clientCopyResource(pClientDst, pServer, pParams);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S14 client-copy status=0x%x\n",
+              status);
     if (status != NV_OK)
         goto done;
 
@@ -1802,6 +1850,10 @@ serverCopyResource
     //          hClientDst, hResourceDst, hClientSrc, hResourceSrc);
 
 done:
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW S99 done status=0x%x class=0x%x\n",
+              status,
+              pResourceRefSrc != NULL ? pResourceRefSrc->externalClassId : 0);
     serverResLock_Epilogue(pServer, LOCK_ACCESS_WRITE, pParams->pLockInfo, &releaseFlags);
 
     if (pClientEntrySrc != NULL && pClientEntryDst != NULL)

@@ -524,7 +524,15 @@ clientCopyResource_IMPL
     RsResourceRef *pParentRef = NULL;
     NV_STATUS status;
 
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW C00 enter src_client=0x%x src=0x%x dst_client=0x%x dst_parent=0x%x class=0x%x\n",
+              pParams->pSrcClient->hClient, pParams->hResourceSrc,
+              pClientDst->hClient, pParams->hParentDst,
+              pParams->pSrcRef->externalClassId);
+
     status = clientGetResourceRef(pClientDst, pParams->hParentDst, &pParentRef);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW C01 parent-ref status=0x%x\n", status);
     if (status != NV_OK)
         return status;
 
@@ -575,6 +583,9 @@ clientCopyResource_IMPL
 
     NV_ASSERT_OK(resservRestoreTlsCallContext(pOldContext));
 
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW C02 access-check status=0x%x\n", status);
+
     if (status != NV_OK)
         return status;
 
@@ -593,7 +604,12 @@ clientCopyResource_IMPL
     params.pLockInfo = pParams->pLockInfo;
     params.allocFlags = pParams->flags;
 
-    return _clientAllocResourceHelper(pClientDst, pServer, &params, &pParams->hResourceDst);
+    status = _clientAllocResourceHelper(pClientDst, pServer, &params,
+                                        &pParams->hResourceDst);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW C03 alloc-helper status=0x%x dst=0x%x\n",
+              status, pParams->hResourceDst);
+    return status;
 }
 
 static

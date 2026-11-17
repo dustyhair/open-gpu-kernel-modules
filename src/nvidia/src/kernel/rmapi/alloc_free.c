@@ -1511,9 +1511,18 @@ resservResourceFactory
     OBJGPU     *pGpu = NULL;
     NvU32       prevGpuInst = NV_U32_MAX;
 
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW F00 factory-enter class=0x%x parent=0x%x\n",
+              pParams->externalClassId, pParams->hParent);
+
     pResDesc = RsResInfoByExternalClassId(pParams->externalClassId);
     if (pResDesc == NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "RTX615_EGL_COPYFLOW F01 descriptor-missing class=0x%x\n",
+                  pParams->externalClassId);
         return NV_ERR_INVALID_CLASS;
+    }
 
     if (pCallContext->pResourceRef->pParentRef != NULL &&
         pCallContext->pResourceRef->pParentRef->pResource != NULL)
@@ -1545,12 +1554,19 @@ resservResourceFactory
         }
     }
 
-    if (pGpu != NULL &&
-        !RMCFG_FEATURE_PLATFORM_MODS &&
-        !gpuIsClassSupported(pGpu, pParams->externalClassId))
+    if (pGpu != NULL && !RMCFG_FEATURE_PLATFORM_MODS)
     {
-        NV_PRINTF(LEVEL_INFO, "Skipping unsupported class 0x%x\n", pParams->externalClassId);
-        return NV_ERR_NOT_SUPPORTED;
+        NvBool bClassSupported = gpuIsClassSupported(pGpu,
+                                                     pParams->externalClassId);
+        NV_PRINTF(LEVEL_ERROR,
+                  "RTX615_EGL_COPYFLOW F02 class-support class=0x%x supported=%u gpu=%u\n",
+                  pParams->externalClassId, bClassSupported,
+                  pGpu->gpuInstance);
+        if (!bClassSupported)
+        {
+            NV_PRINTF(LEVEL_INFO, "Skipping unsupported class 0x%x\n", pParams->externalClassId);
+            return NV_ERR_NOT_SUPPORTED;
+        }
     }
 
     if (pGpu != NULL)
@@ -1564,6 +1580,9 @@ resservResourceFactory
                                        NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY,
                                        pCallContext,
                                        pParams);
+    NV_PRINTF(LEVEL_ERROR,
+              "RTX615_EGL_COPYFLOW F03 object-create status=0x%x class=0x%x\n",
+              status, pParams->externalClassId);
     if (status != NV_OK)
     {
         goto done;
