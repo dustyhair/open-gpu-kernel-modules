@@ -1227,6 +1227,23 @@ static NV_STATUS _vmmGpuContract(OBJGPU *gpu, Memory *memory)
         gpuIsSplitVasManagementServerClientRmEnabled(gpu)) return NV_ERR_NOT_SUPPORTED;
     return NV_OK;
 }
+/* Diagnostic-only admission for the normal TU102 split-VAS FB-alias request.
+ * It deliberately stops before ownership publication or any PTE/RPC update. */
+static NV_STATUS _vmmFbShapeObserveContract(OBJGPU *gpu, Memory *memory)
+{
+    if (!rmapiLockIsWriteOwner() || (!rmGpuLockIsOwner() &&
+        !rmDeviceGpuLockIsOwner(gpu->gpuInstance))) return NV_ERR_INVALID_LOCK_STATE;
+    if (NV_GET_NV_PRIV(NV_GET_NV_STATE(gpu)) == NULL) return NV_ERR_INVALID_STATE;
+    if (!IsTU102(gpu) || IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu) ||
+        gpuIsCCFeatureEnabled(gpu) || gpu->pGpuArch->bGpuArchIsZeroFb ||
+        IsSLIEnabled(gpu) ||
+        !gpuIsSplitVasManagementServerClientRmEnabled(gpu))
+        return NV_ERR_NOT_SUPPORTED;
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG G01 shape-observe rpcalloc=%u split=1\n",
+        memory->bRpcAlloc);
+    return NV_OK;
+}
 /* A selected view has one root allocation owner plus this one subdescriptor.
  * Its IOVA submapping borrows the existing root binding. Releasing this view
  * must NOT unbind that root or invoke a fallible backing/cache destructor. */
@@ -1318,7 +1335,7 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
     CLI_DMA_MAPPING_INFO *map = NULL;
     Memory *source = dynamicCast(p->pMemoryRef->pResource, Memory);
     NVOS46_PARAMETERS rpc = {0};
-    NV_STATUS status = _vmmGpuContract(p->pGpu, memory);
+    NV_STATUS status = _vmmFbShapeObserveContract(p->pGpu, memory);
     NvU64 base, alignment, requestedPageSize;
     NvU32 fixedFlags = DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE);
     NvU32 pageSizeFlag = DRF_VAL(OS46, _FLAGS, _PAGE_SIZE, p->flags);
@@ -1392,6 +1409,10 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
             base, memory->pMemDesc->Size);
         return NV_ERR_NOT_SUPPORTED;
     }
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F05 shape-accepted rpcalloc=%u split=1 stop-before-map\n",
+        memory->bRpcAlloc);
+    return NV_ERR_NOT_SUPPORTED;
     status = intermapCreateDmaMapping(RES_GET_CLIENT(vm), vm, &map, p->flags, p->flags2);
     if (status != NV_OK) return status;
     alignment = memdescGetPageSize(root, map->addressTranslation);
