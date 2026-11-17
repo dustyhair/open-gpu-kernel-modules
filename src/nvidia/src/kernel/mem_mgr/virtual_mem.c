@@ -1344,22 +1344,35 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
         "RTX615_FBMAP_DIAG F00 flags=0x%x flags2=0x%x page=%u offset=0x%llx length=0x%llx dma=0x%llx\n",
         p->flags, p->flags2, pageSizeFlag, p->offset, p->length, *p->pDmaOffset);
     if (status != NV_OK) return status;
-    if (source == NULL || dynamicCast(source, VideoMemory) == NULL ||
-        source->pMemDesc != root || !source->bRegisteredWithGsp ||
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F01 source=%u video=%u memeq=%u registered=%u rpcalloc=%u constructed=%u ref=%u hw=%u kva=%u\n",
+        source != NULL, source != NULL && dynamicCast(source, VideoMemory) != NULL,
+        source != NULL && source->pMemDesc == root,
+        source != NULL && source->bRegisteredWithGsp,
+        source != NULL && source->bRpcAlloc,
+        source != NULL && source->bConstructed,
+        source != NULL ? source->RefCount : 0,
+        source != NULL && source->pHwResource != NULL,
+        source != NULL && source->KernelVAddr != NvP64_NULL);
+    /* The first real TU102 split-VAS FB alias is a plain Memory object with
+     * a hardware-resource owner.  Admit only that exact observed shape for
+     * further diagnostics; the unconditional stop below still forbids map. */
+    if (source == NULL || dynamicCast(source, VideoMemory) != NULL ||
+        source->pMemDesc != root || source->bRegisteredWithGsp ||
         source->bRpcAlloc || !source->bConstructed || source->RefCount != 1 ||
-        source->pHwResource != NULL || source->KernelVAddr != NvP64_NULL) {
-        NV_PRINTF(LEVEL_ERROR,
-            "RTX615_FBMAP_DIAG F01 source=%u video=%u memeq=%u registered=%u rpcalloc=%u constructed=%u ref=%u hw=%u kva=%u\n",
-            source != NULL, source != NULL && dynamicCast(source, VideoMemory) != NULL,
-            source != NULL && source->pMemDesc == root,
-            source != NULL && source->bRegisteredWithGsp,
-            source != NULL && source->bRpcAlloc,
-            source != NULL && source->bConstructed,
-            source != NULL ? source->RefCount : 0,
-            source != NULL && source->pHwResource != NULL,
-            source != NULL && source->KernelVAddr != NvP64_NULL);
+        source->pHwResource == NULL || source->KernelVAddr != NvP64_NULL) {
         return NV_ERR_NOT_SUPPORTED;
     }
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F01A plain-memory-shape-accepted stop-before-map=1\n");
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F02A vmdesc=%u addrspace=%u allocated=%u ref=%u size=0x%llx base=0x%llx\n",
+        memory->pMemDesc != NULL,
+        memory->pMemDesc != NULL ? memory->pMemDesc->_addressSpace : 0,
+        memory->pMemDesc != NULL ? memory->pMemDesc->Allocated : 0,
+        memory->pMemDesc != NULL ? memory->pMemDesc->RefCount : 0,
+        memory->pMemDesc != NULL ? memory->pMemDesc->Size : 0,
+        memory->pMemDesc != NULL ? memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0) : 0);
     if (memory->pMemDesc == NULL || memory->pMemDesc->_addressSpace != ADDR_VIRTUAL) {
         NV_PRINTF(LEVEL_ERROR, "RTX615_FBMAP_DIAG F02 vmdesc=%u addrspace=%u\n",
             memory->pMemDesc != NULL,
@@ -1389,6 +1402,29 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
     fixedFlags |= DRF_NUM(OS46, _FLAGS, _PAGE_SIZE, pageSizeFlag);
     base = memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0);
     rootStatus = _vmmFbRootCheck(root, p->pGpu, 1);
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F03A root=%u as=%u alloc=%u ref=%u dup=%u child=%u parent=%u iommu=%u pma=%u heap=%u memdata=%u releasecb=%u destroycb=%u internal=%u standby=%u deferred=%u subdev=%u egm=%u cache=%u p2pcache=%u status=0x%x\n",
+        root != NULL,
+        root != NULL ? root->_addressSpace : 0,
+        root != NULL ? root->Allocated : 0,
+        root != NULL ? root->RefCount : 0,
+        root != NULL ? root->DupCount : 0,
+        root != NULL ? root->childDescriptorCnt : 0,
+        root != NULL && root->_pParentDescriptor != NULL,
+        root != NULL && root->_pIommuMappings != NULL,
+        root != NULL && root->pPmaAllocInfo != NULL,
+        root != NULL && root->pHeap != NULL,
+        root != NULL && memdescGetMemData(root) != NULL,
+        root != NULL && root->_pMemDataReleaseCallback != NULL,
+        root != NULL && memdescGetDestroyCallbackList(root) != NULL,
+        root != NULL && root->_pInternalMapping != NULL,
+        root != NULL && root->_pStandbyBuffer != NULL,
+        root != NULL && root->bDeferredFree,
+        root != NULL && memdescHasSubDeviceMemDescs(root),
+        root != NULL && memdescIsEgm(root),
+        root != NULL ? memdescGetGpuCacheAttrib(root) : 0,
+        root != NULL ? memdescGetGpuP2PCacheAttrib(root) : 0,
+        rootStatus);
     if (p->pSrcGpu != p->pGpu || p->bSubdeviceHandleProvided || p->bFlaMapping ||
         p->gpuMask != NVBIT(gpuGetInstance(p->pGpu)) ||
         p->flags != fixedFlags || p->flags2 != 0 ||
