@@ -87,6 +87,14 @@
 // RMCONFIG: need definition of REGISTER_ALL_HALS()
 #include "g_hal_register.h"
 
+#if defined(NV_SUNOS)
+extern void nv_attach_diag_rm(const char *, NvU32);
+#define NV_RM_ATTACH_DIAG(stage, value) \
+    nv_attach_diag_rm((stage), (NvU32)(value))
+#else
+#define NV_RM_ATTACH_DIAG(stage, value) ((void)0)
+#endif
+
 typedef enum
 {
    RM_INIT_OK,
@@ -191,14 +199,18 @@ NV_STATUS osRmInitRm(void)
     OBJSYS    *pSys = SYS_GET_INSTANCE();
     NV_STATUS  status;
 
+    NV_RM_ATTACH_DIAG("O00 os-rm-init-enter", 0);
+
     if (os_is_efi_enabled())
     {
         pSys->setProperty(pSys, PDB_PROP_SYS_IS_UEFI, NV_TRUE);
     }
+    NV_RM_ATTACH_DIAG("O01 efi-check-complete", 0);
 
     // have to init this before the debug subsystem, which will
     // try to check the value of ResmanDebugLevel
     RmInitRegistry();
+    NV_RM_ATTACH_DIAG("O02 registry-ready", 0);
 
     NvU32 data = 0;
     if ((osReadRegistryDword(NULL,
@@ -256,29 +268,37 @@ NV_STATUS osRmInitRm(void)
                              NV_REG_STR_RM_SET_PCIE_TLP_RELAXED_ORDERING,
                              NV_REG_STR_RM_SET_PCIE_TLP_RELAXED_ORDERING_ENABLE);
     }
+    NV_RM_ATTACH_DIAG("O03 registry-options-complete", 0);
 
     // init the debug subsystem if necessary
+    NV_RM_ATTACH_DIAG("O04 debug-init-begin", 0);
     os_dbg_init();
     nvDbgInitRmMsg(NULL);
+    NV_RM_ATTACH_DIAG("O05 debug-init-complete", 0);
 
     // Force nvlog reinit since module params are now available
     NVLOG_UPDATE();
+    NV_RM_ATTACH_DIAG("O06 nvlog-update-complete", 0);
 
     // Register all supported hals
+    NV_RM_ATTACH_DIAG("O07 hal-register-begin", 0);
     status = REGISTER_ALL_HALS();
     if (status != NV_OK)
     {
         RmDestroyRegistry(NULL);
         return status;
     }
+    NV_RM_ATTACH_DIAG("O08 hal-register-complete", 0);
 
     rm_check_s0ix_regkey_and_platform_support();
+    NV_RM_ATTACH_DIAG("O09 s0ix-check-complete", 0);
 
     // Setup any ThreadState defaults
     threadStateInitSetupFlags(THREAD_STATE_SETUP_FLAGS_ENABLED |
                               THREAD_STATE_SETUP_FLAGS_TIMEOUT_ENABLED |
                               THREAD_STATE_SETUP_FLAGS_SLI_LOGIC_ENABLED |
                               THREAD_STATE_SETUP_FLAGS_DO_NOT_INCLUDE_SLEEP_TIME_ENABLED);
+    NV_RM_ATTACH_DIAG("O10 thread-defaults-ready", 0);
 
     return NV_OK;
 }

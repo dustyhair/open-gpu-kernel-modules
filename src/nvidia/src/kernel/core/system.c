@@ -59,6 +59,14 @@
 #include "gpu_mgr/gpu_db.h"
 #include "core/bin_data.h"
 
+#if defined(NV_SUNOS)
+extern void nv_attach_diag_rm(const char *, NvU32);
+#define NV_RM_ATTACH_DIAG(stage, value) \
+    nv_attach_diag_rm((stage), (NvU32)(value))
+#else
+#define NV_RM_ATTACH_DIAG(stage, value) ((void)0)
+#endif
+
 #if RMCFG_FEATURE_GSPRM_BULLSEYE || defined(GSPRM_BULLSEYE_ENABLE)
 #include "diagnostics/instrumentation_manager.h"
 #endif
@@ -185,21 +193,26 @@ sysConstruct_IMPL(OBJSYS *pSys)
     NvU32              uSec = 0;
 
     g_pSys = pSys;
+    NV_RM_ATTACH_DIAG("S00 system-construct-enter", 0);
 
     RMTRACE_INIT();
     RMTRACE_INIT_NEW();
 
     _sysInitStaticConfig(pSys);
+    NV_RM_ATTACH_DIAG("S01 static-config-ready", 0);
 
+    NV_RM_ATTACH_DIAG("S02 child-create-begin", 0);
     status = _sysCreateChildObjects(pSys);
     if (status != NV_OK)
     {
         goto failed;
     }
+    NV_RM_ATTACH_DIAG("S03 child-create-complete", 0);
 
     // Use the monotonic system clock for a unique value
     osGetSystemTime(&sec, &uSec);
     pSys->rmInstanceId = (NvU64)sec * 1000000 + (NvU64)uSec;
+    NV_RM_ATTACH_DIAG("S04 instance-id-ready", 0);
 
     {
         // Using Hypervisor native interface to detect
@@ -208,42 +221,54 @@ sysConstruct_IMPL(OBJSYS *pSys)
         if (pHypervisor)
             hypervisorDetection(pHypervisor, pOS);
     }
+    NV_RM_ATTACH_DIAG("S05 hypervisor-detection-complete", 0);
 
+    NV_RM_ATTACH_DIAG("S06 os-rm-init-begin", 0);
     status = osRmInitRm();
     if (status != NV_OK)
         goto failed;
+    NV_RM_ATTACH_DIAG("S07 os-rm-init-complete", 0);
 
     _sysNvSwitchDetection(pSys);
+    NV_RM_ATTACH_DIAG("S08 nvswitch-detection-complete", 0);
 
     // init cpu state
     RmInitCpuInfo();
+    NV_RM_ATTACH_DIAG("S09 cpu-info-ready", 0);
 
     // allocate locks, semaphores, whatever
     status = rmLocksAlloc(pSys);
     if (status != NV_OK)
         goto failed;
+    NV_RM_ATTACH_DIAG("S10 rm-locks-ready", 0);
 
     status = threadStateGlobalAlloc();
     if (status != NV_OK)
         goto failed;
+    NV_RM_ATTACH_DIAG("S11 thread-state-ready", 0);
 
     status = rmapiInitialize();
     if (status != NV_OK)
         goto failed;
+    NV_RM_ATTACH_DIAG("S12 rmapi-ready", 0);
 
     status = _sysInitMemExportCache(pSys);
     if (status != NV_OK)
         goto failed;
+    NV_RM_ATTACH_DIAG("S13 export-cache-ready", 0);
 
     status = _sysInitMemExportClient(pSys);
     if (status != NV_OK)
         goto failed;
+    NV_RM_ATTACH_DIAG("S14 export-client-ready", 0);
 
     status = opEventLogConstruct();
     if (status != NV_OK)
         goto failed;
+    NV_RM_ATTACH_DIAG("S15 event-log-ready", 0);
 
     bindataInitialize();
+    NV_RM_ATTACH_DIAG("S16 bindata-ready", 0);
 
     return NV_OK;
 
@@ -315,6 +340,7 @@ _sysCreateChildObjects(OBJSYS *pSys)
 
     for (i = 0; i < n; i++)
     {
+        NV_RM_ATTACH_DIAG("C00 child-begin", i);
         if (sysChildObjects[i].bDynamicConstruct)
         {
             NvLength offset = sysChildObjects[i].childOffset;
@@ -350,7 +376,12 @@ _sysCreateChildObjects(OBJSYS *pSys)
         //            is simply unsupported
         if (status == NV_ERR_NOT_SUPPORTED)
             status = NV_OK;
-        if (status != NV_OK) break;
+        if (status != NV_OK)
+        {
+            NV_RM_ATTACH_DIAG("CF child-failed", i);
+            break;
+        }
+        NV_RM_ATTACH_DIAG("C01 child-complete", i);
     }
 
     return status;
@@ -551,6 +582,8 @@ coreInitializeRm(void)
     NV_STATUS  status;
     OBJSYS    *pSys = NULL;
 
+    NV_RM_ATTACH_DIAG("R00 core-init-enter", g_pSys != NULL);
+
     //
     // Initialize libraries used by RM
     //
@@ -559,9 +592,11 @@ coreInitializeRm(void)
     status = portInitialize();
     if (status != NV_OK)
         return status;
+    NV_RM_ATTACH_DIAG("R01 port-ready", 0);
 
     // Required before any NvLog (NV_PRINTF) calls
     NVLOG_INIT(NULL);
+    NV_RM_ATTACH_DIAG("R02 nvlog-ready", 0);
 
     // Required before any NV_PRINTF() calls
     if (!DBG_INIT())
@@ -569,13 +604,17 @@ coreInitializeRm(void)
         status = NV_ERR_GENERIC;
         return status;
     }
+    NV_RM_ATTACH_DIAG("R03 debug-ready", 0);
 
     //
     // Initialize OBJSYS which spawns all the RM internal modules
     //
+    NV_RM_ATTACH_DIAG("R04 system-create-begin", 0);
     status = objCreate(&pSys, NVOC_NULL_OBJECT, OBJSYS);
+    NV_RM_ATTACH_DIAG("R05 system-create-return", status);
 
     nvAssertInit();
+    NV_RM_ATTACH_DIAG("R06 assert-ready", 0);
 
     return status;
  }

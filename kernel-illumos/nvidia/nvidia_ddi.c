@@ -86,6 +86,17 @@ extern void nv_modeset_interface_fini(void);
 #define NV_ATTACH_DIAG(dip, stage) \
     dev_err((dip), CE_NOTE, "RTX615_ATTACH_DIAG %s", (stage))
 
+/*
+ * The RM object uses this only in private diagnostic builds.  Keep the
+ * transport in the illumos wrapper so early RM initialization does not
+ * depend on NVLOG or the RM debug subsystem being ready.
+ */
+void
+nv_attach_diag_rm(const char *stage, NvU32 value)
+{
+    cmn_err(CE_NOTE, "RTX615_RM_DIAG %s %u", stage, value);
+}
+
 /* Whether any attached GPU does, or does not, support ATS; read by UVM. */
 NvBool nv_ats_supported;
 NvBool nv_non_ats_device_present;
