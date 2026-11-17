@@ -51,6 +51,8 @@ NvBool os_umem_map_allowed(void *, NvU32);
 #endif
 
 #include "class/cl0070.h" // NV01_MEMORY_VIRTUAL
+#include "class/cl0040.h" // NV01_MEMORY_LOCAL_USER
+#include "class/cl0080.h" // NV01_DEVICE_0
 #include "class/cl003e.h" // NV01_MEMORY_SYSTEM
 #include "class/cl50a0.h" // NV50_MEMORY_VIRTUAL
 
@@ -1204,6 +1206,51 @@ enum {
     ILLUMOS_WATCHDOG_VIRTUAL = 0x3141590f
 };
 #define ILLUMOS_WATCHDOG_PENDING_KEY 0x7000000000000000ULL
+
+NvBool
+virtmemMap40ExperimentalInterMap
+(
+    RsResourceRef *mapper,
+    RsResourceRef *mappable,
+    RsResourceRef *context,
+    NvU64 offset,
+    NvU64 length,
+    NvU32 flags,
+    NvU32 flags2
+)
+{
+    VirtualMemory *vm;
+    Memory *vmMemory;
+    Memory *srcMemory;
+    OBJGPU *gpu;
+
+    if (mapper == NULL || mappable == NULL || context == NULL ||
+        mapper->externalClassId != NV01_MEMORY_VIRTUAL ||
+        mappable->externalClassId != NV01_MEMORY_LOCAL_USER ||
+        context->externalClassId != NV01_DEVICE_0 ||
+        mapper->pParentRef != context || mappable->pParentRef != context ||
+        offset != 0 || length != 0x10000 || flags != 0 || flags2 != 0)
+        return NV_FALSE;
+
+    vm = dynamicCast(mapper->pResource, VirtualMemory);
+    vmMemory = dynamicCast(mapper->pResource, Memory);
+    srcMemory = dynamicCast(mappable->pResource, Memory);
+    if (vm == NULL || vmMemory == NULL || srcMemory == NULL ||
+        (gpu = vmMemory->pGpu) == NULL || srcMemory->pGpu != gpu ||
+        !IsTU102(gpu) || IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu) ||
+        IS_MIG_IN_USE(gpu) || gpuIsCCFeatureEnabled(gpu) ||
+        IsSLIEnabled(gpu) || gpu->pGpuArch->bGpuArchIsZeroFb ||
+        !gpuIsSplitVasManagementServerClientRmEnabled(gpu) ||
+        !vmMemory->bRpcAlloc || vmMemory->pMemDesc == NULL ||
+        vmMemory->pMemDesc->_addressSpace != ADDR_VIRTUAL ||
+        srcMemory->pMemDesc == NULL ||
+        srcMemory->pMemDesc->_addressSpace != ADDR_FBMEM ||
+        srcMemory->pMemDesc->Size < length)
+        return NV_FALSE;
+
+    return NV_TRUE;
+}
+
 static NvBool
 _virtmemWatchdogHybridMapperChecked(RsResourceRef *ref, NvU64 offset,
                                     NvU32 flags)
@@ -1294,14 +1341,35 @@ NV_STATUS virtmemCheckedMapFinalKey(RsResourceRef *ref, NvU64 *key)
 {
     VirtualMemory *vm;
     CLI_DMA_MAPPING_INFO *map;
+    CLI_DMA_MAPPING_INFO *pending = NULL;
 
     if (ref == NULL || key == NULL ||
         (vm = dynamicCast(ref->pResource, VirtualMemory)) == NULL ||
-        vm->pDmaMappingList == NULL ||
-        (map = vm->pDmaMappingList->Data) == NULL || map->pNext != NULL ||
-        !map->checkedHybrid)
+        vm->pDmaMappingList == NULL)
         return NV_ERR_OBJECT_NOT_FOUND;
-    *key = map->checkedKey;
+    map = vm->pDmaMappingList->Data;
+    if (map != NULL && map->pNext == NULL && map->checkedHybrid)
+    {
+        *key = map->checkedKey;
+        return NV_OK;
+    }
+    while (map != NULL)
+    {
+        if (map->map40Experimental && map->map40PendingFinalize)
+        {
+            if (pending != NULL)
+                return NV_ERR_INVALID_STATE;
+            pending = map;
+        }
+        map = map->pNext;
+    }
+    if (pending == NULL)
+        return NV_ERR_OBJECT_NOT_FOUND;
+    *key = pending->DmaOffset;
+    pending->checkedKey = pending->DmaOffset;
+    pending->map40PendingFinalize = NV_FALSE;
+    pending->map40Counted = NV_TRUE;
+    portAtomicIncrementU32(&vmmCheckedMappings);
     return NV_OK;
 }
 NV_STATUS virtmemCheckUseChecked(RsResourceRef *ref)
@@ -1312,6 +1380,9 @@ NV_STATUS virtmemCheckUseChecked(RsResourceRef *ref)
     vm = dynamicCast(ref->pResource, VirtualMemory);
     if (vm->pDmaMappingList == NULL) return NV_OK;
     map = vm->pDmaMappingList->Data;
+    if (map != NULL && map->map40Experimental &&
+        !map->map40PendingFinalize)
+        return NV_OK;
     return map != NULL && map->checkedPhase == VMM_PHASE_MAPPED ?
            NV_OK : NV_ERR_STATE_IN_USE;
 }
@@ -2336,7 +2407,19 @@ NvBool virtmemKeepFailedInterMapChecked(RsResourceRef *ref, NvU64 offset,
     if (map == NULL &&
         virtmemCheckedMapKey(ref, offset, flags, &key) == NV_OK && key != offset)
         map = intermapGetDmaMapping(vm, key, mask);
-    return map != NULL && map->checkedPhase != 0;
+    if (map != NULL && (map->checkedPhase != 0 || map->map40Experimental))
+        return NV_TRUE;
+    if (vm->pDmaMappingList != NULL)
+    {
+        map = vm->pDmaMappingList->Data;
+        while (map != NULL)
+        {
+            if (map->map40Experimental)
+                return NV_TRUE;
+            map = map->pNext;
+        }
+    }
+    return NV_FALSE;
 }
 #endif
 
@@ -2348,15 +2431,21 @@ virtmemMapTo_IMPL
 )
 {
 #if defined(NV_SUNOS)
+    NvBool bMap40Experimental = virtmemMap40ExperimentalInterMap(
+        RES_GET_REF(pVirtualMemory), pParams->pMemoryRef,
+        pParams->pMemoryRef != NULL ? pParams->pMemoryRef->pParentRef : NULL,
+        pParams->offset, pParams->length, pParams->flags, pParams->flags2);
     if (pParams->pGpu != NULL && IsTU102(pParams->pGpu))
     {
         if (RES_GET_HANDLE(pVirtualMemory) == ILLUMOS_WATCHDOG_VIRTUAL &&
             staticCast(pVirtualMemory, Memory)->bRpcAlloc &&
             gpuIsSplitVasManagementServerClientRmEnabled(pParams->pGpu))
             return _virtmemWatchdogHybridMapChecked(pVirtualMemory, pParams);
-        if (pParams->pSrcMemDesc != NULL && pParams->pSrcMemDesc->_addressSpace == ADDR_FBMEM)
+        if (!bMap40Experimental && pParams->pSrcMemDesc != NULL &&
+            pParams->pSrcMemDesc->_addressSpace == ADDR_FBMEM)
             return _virtmemFbMapChecked(pVirtualMemory, pParams);
-        return _virtmemMapChecked(pVirtualMemory, pParams);
+        if (!bMap40Experimental)
+            return _virtmemMapChecked(pVirtualMemory, pParams);
     }
 #endif
     NV_STATUS   status                = NV_ERR_NOT_SUPPORTED;
@@ -2400,7 +2489,7 @@ virtmemMapTo_IMPL
 
 #if defined(NV_SUNOS)
     /* A raw RM DMA map has no UVM owner to revoke it at process exit. */
-    if (!os_umem_map_allowed(pSrcMemDesc, hClient))
+    if (!bMap40Experimental && !os_umem_map_allowed(pSrcMemDesc, hClient))
         return NV_ERR_NOT_SUPPORTED;
 #endif
 
@@ -2432,6 +2521,14 @@ virtmemMapTo_IMPL
     status = intermapCreateDmaMapping(pClient, pVirtualMemory, &pDmaMappingInfo, flags, flags2);
     if (status != NV_OK)
         return status;
+#if defined(NV_SUNOS)
+    if (bMap40Experimental)
+    {
+        pDmaMappingInfo->map40Experimental = NV_TRUE;
+        pDmaMappingInfo->map40PendingFinalize = NV_TRUE;
+        pDmaMappingInfo->checkedKey = VMM_MAP40_PENDING_KEY;
+    }
+#endif
 
     if (bBar1P2P)
     {
@@ -2839,14 +2936,17 @@ virtmemUnmapFrom_IMPL
     {
         CLI_DMA_MAPPING_INFO *checked = intermapGetDmaMapping(pVirtualMemory,
             pParams->dmaOffset, pParams->gpuMask);
-        if (checked != NULL && checked->checkedHybrid)
-            return _virtmemWatchdogHybridUnmapChecked(pVirtualMemory, pParams);
-        if (checked != NULL && checked->checkedAddressSpace == ADDR_FBMEM)
-            return _virtmemFbUnmapChecked(pVirtualMemory, pParams);
-        if (checked != NULL && checked->checkedAddressSpace == ADDR_SYSMEM &&
-            !staticCast(pVirtualMemory, Memory)->bRpcAlloc)
-            return _virtmemLocalSysUnmapChecked(pVirtualMemory, pParams);
-        return _virtmemUnmapChecked(pVirtualMemory, pParams);
+        if (checked == NULL || !checked->map40Experimental)
+        {
+            if (checked != NULL && checked->checkedHybrid)
+                return _virtmemWatchdogHybridUnmapChecked(pVirtualMemory, pParams);
+            if (checked != NULL && checked->checkedAddressSpace == ADDR_FBMEM)
+                return _virtmemFbUnmapChecked(pVirtualMemory, pParams);
+            if (checked != NULL && checked->checkedAddressSpace == ADDR_SYSMEM &&
+                !staticCast(pVirtualMemory, Memory)->bRpcAlloc)
+                return _virtmemLocalSysUnmapChecked(pVirtualMemory, pParams);
+            return _virtmemUnmapChecked(pVirtualMemory, pParams);
+        }
     }
 #endif
     NV_STATUS   status            = NV_OK;
@@ -2986,7 +3086,12 @@ virtmemUnmapFrom_IMPL
     if (!pMemory->bRpcAlloc || gpuIsSplitVasManagementServerClientRmEnabled(pGpu))
     {
         // free mapping in context dma
-        dmaFreeMap(pGpu, GPU_GET_DMA(pGpu), pVas, pVirtualMemory, pDmaMappingInfoUnmap, pParams->flags);
+        status = dmaFreeMap(pGpu, GPU_GET_DMA(pGpu), pVas, pVirtualMemory,
+                            pDmaMappingInfoUnmap, pParams->flags);
+#if defined(NV_SUNOS)
+        if (pDmaMappingInfo->map40Experimental && status != NV_OK)
+            goto failed;
+#endif
 
         if ((memdescGetAddressSpace(memdescGetMemDescFromGpu(pDmaMappingInfo->pMemDesc, pGpu)) == ADDR_FBMEM) &&
              bIsIndirectPeer)
@@ -3001,7 +3106,21 @@ virtmemUnmapFrom_IMPL
     pDmaMappingInfo->pMemDesc = NULL;
 
     // delete client dma mapping
-    intermapDelDmaMapping(pClient, pVirtualMemory, pDmaMappingInfo->DmaOffset, gpuMask);
+#if defined(NV_SUNOS)
+    if (pDmaMappingInfo->map40Experimental)
+    {
+        NvBool bMap40Counted = pDmaMappingInfo->map40Counted;
+        status = intermapDelDmaMapping(pClient, pVirtualMemory,
+                                       pDmaMappingInfo->DmaOffset, gpuMask);
+        if (status != NV_OK)
+            return status;
+        if (bMap40Counted)
+            portAtomicDecrementU32(&vmmCheckedMappings);
+    }
+    else
+#endif
+        intermapDelDmaMapping(pClient, pVirtualMemory,
+                              pDmaMappingInfo->DmaOffset, gpuMask);
 
     if (pDmaMappingInfoLeft != NULL)
     {

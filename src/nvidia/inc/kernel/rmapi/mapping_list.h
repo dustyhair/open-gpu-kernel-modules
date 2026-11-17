@@ -65,6 +65,9 @@ struct _def_client_dma_mapping_info
     NvBool checkedRemoteMapped;
     NvBool checkedRemoteUnmapped;
     NvBool checkedLocalUnmapped;
+    NvBool map40Experimental;
+    NvBool map40PendingFinalize;
+    NvBool map40Counted;
 #endif
     NvU64                 DmaOffset;
     void*                 KernelVAddr[NV_MAX_SUBDEVICES];   // Kernel's virtual address, if required
@@ -196,8 +199,12 @@ enum { VMM_PHASE_PREPARED=1, VMM_PHASE_MAP_SENT, VMM_PHASE_MAPPED,
        VMM_PHASE_UNMAP_SENT, VMM_PHASE_REMOTE_UNMAPPED, VMM_PHASE_VIEW_RELEASED,
        VMM_PHASE_INVALID_VIEW, VMM_PHASE_ADDRESS_UNKNOWN,
        VMM_PHASE_LOCAL_MAPPED_NO_KERNEL };
+#define VMM_MAP40_PENDING_KEY 0x7000000000000001ULL
 NvBool virtmemCheckedMappingsPending(void);
 NvBool virtmemSelectedMapperChecked(RsResourceRef *);
+NvBool virtmemMap40ExperimentalInterMap(RsResourceRef *, RsResourceRef *,
+                                        RsResourceRef *, NvU64, NvU64,
+                                        NvU32, NvU32);
 NV_STATUS virtmemCheckUseChecked(RsResourceRef *);
 NV_STATUS virtmemCheckedMapKey(RsResourceRef *, NvU64, NvU32, NvU64 *);
 NV_STATUS virtmemCheckedMapFinalKey(RsResourceRef *, NvU64 *);

@@ -2388,6 +2388,7 @@ serverInterMap
     NvBool        bCheckedPrelinked = NV_FALSE;
 #if defined(NV_SUNOS) && !RS_STANDALONE
     NvU64         checkedMapKey = 0;
+    NvBool        bMap40Experimental = NV_FALSE;
 #endif
 
     NV_ASSERT_OR_RETURN(pLockInfo != NULL, NV_ERR_INVALID_ARGUMENT);
@@ -2464,6 +2465,9 @@ serverInterMap
 #if defined(NV_SUNOS) && !RS_STANDALONE
     if (virtmemSelectedMapperChecked(pMapperRef))
     {
+        bMap40Experimental = virtmemMap40ExperimentalInterMap(
+            pMapperRef, pMappableRef, pContextRef, pParams->dmaOffset,
+            pParams->length, pParams->flags, pParams->flags2);
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_MAP40_DIAG G00 client=0x%x mapper=0x%x mclass=0x%x mparent=0x%x source=0x%x sclass=0x%x sparent=0x%x context=0x%x cclass=0x%x cparent=0x%x offset=0x%llx length=0x%llx flags=0x%x flags2=0x%x\n",
             pClient->hClient,
@@ -2478,9 +2482,12 @@ serverInterMap
                 pContextRef->pParentRef->hResource : 0,
             pParams->dmaOffset, pParams->length,
             pParams->flags, pParams->flags2);
-        NV_ASSERT_OK_OR_GOTO(status,
-            virtmemCheckedMapKey(pMapperRef, pParams->dmaOffset,
-                                 pParams->flags, &checkedMapKey), done);
+        if (bMap40Experimental)
+            checkedMapKey = VMM_MAP40_PENDING_KEY;
+        else
+            NV_ASSERT_OK_OR_GOTO(status,
+                virtmemCheckedMapKey(pMapperRef, pParams->dmaOffset,
+                                     pParams->flags, &checkedMapKey), done);
         NV_ASSERT_OK_OR_GOTO(status, refCreateInterMapping(pMapperRef, &pMapping), done);
         pMapping->size = pParams->length;
         status = refAddInterMapping(pMapperRef, pMappableRef, checkedMapKey,
