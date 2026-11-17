@@ -2152,7 +2152,7 @@ kgraphicsCreateGoldenImageChannel_IMPL
     NvU64                                  gpFifoSize = NVA06F_GP_ENTRY__SIZE * gpFifoEntries;
     NvU64                                  chSize = gpFifoSize;
     RM_API                                *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
-    RsClient                              *pClientId;
+    RsClient                              *pClientId = NULL;
     KernelMIGManager                      *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
     NvBool                                 bNeedMIGWar;
     NvBool                                 bRetainGoldenImageChannel;
@@ -2432,6 +2432,11 @@ kgraphicsCreateGoldenImageChannel_IMPL
             pRmApi->AllocWithHandle(pRmApi, hClientId, hDeviceId, KGRAPHICS_CHANNEL_HANDLE_USERD,
                                     userdMemClass, pMemAllocParams, sizeof(NV_MEMORY_ALLOCATION_PARAMS)),
             cleanup);
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_GOLDEN_DIAG G00 client=0x%x userd=0x%x class=0x%x attr=0x%x attr2=0x%x flags=0x%x size=0x%x\n",
+            hClientId, KGRAPHICS_CHANNEL_HANDLE_USERD, userdMemClass,
+            pMemAllocParams->attr, pMemAllocParams->attr2,
+            pMemAllocParams->flags, ctrlSize);
     }
 
     // Get fifo channel class Id
@@ -2581,6 +2586,27 @@ cleanup:
     if (!(bRetainGoldenImageChannel && (status == NV_OK) &&
           pKernelGraphics->goldenImageChannelInfo.bConstructed))
     {
+        RsResourceRef *pUserdRef = NULL;
+        if (pClientId != NULL &&
+            clientGetResourceRef(pClientId, KGRAPHICS_CHANNEL_HANDLE_USERD,
+                                 &pUserdRef) == NV_OK)
+        {
+            RmResource *pUserdRm =
+                dynamicCast(pUserdRef->pResource, RmResource);
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_GOLDEN_DIAG G01 client=0x%x userd=0x%x "
+                "external=0x%x internal=0x%x rpcfree=%u cpu=%u back=%u "
+                "child=%u dep=%u depback=%u sharepol=%u\n",
+                hClientId, pUserdRef->hResource,
+                pUserdRef->externalClassId, pUserdRef->internalClassId,
+                pUserdRm != NULL ? pUserdRm->bRpcFree : 0,
+                (NvU32)listCount(&pUserdRef->cpuMappings),
+                (NvU32)listCount(&pUserdRef->backRefs),
+                (NvU32)multimapCountItems(&pUserdRef->childRefMap),
+                (NvU32)multimapCountItems(&pUserdRef->depRefMap),
+                (NvU32)multimapCountItems(&pUserdRef->depBackRefMap),
+                (NvU32)listCount(&pUserdRef->sharePolicyList));
+        }
         NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(status,
             pRmApi->Free(pRmApi, hClientId, hClientId));
     }

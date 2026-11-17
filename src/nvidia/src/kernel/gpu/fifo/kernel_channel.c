@@ -1349,6 +1349,30 @@ NV_STATUS kchannelPrepareFreeRetireChecked(RsResourceRef *ref)
     if (channel == NULL) return NV_OK;
     gpu = GPU_RES_GET_GPU(channel);
     if (!IsTU102(gpu) || IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu)) return NV_OK;
+    if (channel->pKernelChannelGroupApi != NULL &&
+        channel->pKernelChannelGroupApi->pKernelChannelGroup != NULL)
+    {
+        KernelChannelGroup *group =
+            channel->pKernelChannelGroupApi->pKernelChannelGroup;
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_GOLDEN_DIAG C00 client=0x%x channel=0x%x group=0x%x "
+            "disabled=%u allocated=%u channel_rpcfree=%u group_rpcfree=%u "
+            "groupid=%u chancount=%u chanpool=%u ctxpool=%u runlist=%u "
+            "engine=%u chanref=%u cpu=%u back=%u child=%u dep=%u depback=%u\n",
+            ref->pClient->hClient, ref->hResource,
+            RES_GET_HANDLE(channel->pKernelChannelGroupApi),
+            ref->pClient->bDisabled, group->bAllocatedByRm,
+            staticCast(channel, RmResource)->bRpcFree,
+            staticCast(channel->pKernelChannelGroupApi, RmResource)->bRpcFree,
+            group->grpID, group->chanCount,
+            group->pChannelBufPool != NULL, group->pCtxBufPool != NULL,
+            group->bRunlistAssigned, group->engineType, channel->refCount,
+            (NvU32)listCount(&ref->cpuMappings),
+            (NvU32)listCount(&ref->backRefs),
+            (NvU32)multimapCountItems(&ref->childRefMap),
+            (NvU32)multimapCountItems(&ref->depRefMap),
+            (NvU32)multimapCountItems(&ref->depBackRefMap));
+    }
     /* Existing internally allocated-group teardown discards a nested FREE
      * status. Descendant remote FREE migration is a separate required route. */
     if (channel->pKernelChannelGroupApi == NULL ||

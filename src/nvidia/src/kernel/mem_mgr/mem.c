@@ -616,13 +616,21 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
     MEMORY_DESCRIPTOR *m;
     NV_SYSMEM_LIFETIME *owner;
     NV_STATUS status;
-    NODE *node;
+    NODE *node = NULL;
+    NvBool diag;
     if (memory == NULL || (m = memory->pMemDesc) == NULL ||
         m->_addressSpace != ADDR_SYSMEM)
         return NV_OK;
+    diag = ref->externalClassId == NV01_MEMORY_SYSTEM;
     owner = _memSysmemOwner(memory);
     if (owner == NULL)
     {
+        if (diag)
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_SYSMEM_DIAG MLEG client=0x%x resource=0x%x "
+                "alloc=%u memdata=%u iommu=%u\n",
+                ref->pClient->hClient, ref->hResource, m->Allocated,
+                memdescGetMemData(m) != NULL, m->_pIommuMappings != NULL);
         /* Keep all other legacy shapes blocked, including allocated-zero
          * descriptors that still own MemData after an allocator abort. */
         return (m->Allocated == 0 && memdescGetMemData(m) == NULL &&
@@ -631,6 +639,35 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
     }
     if (!rmapiLockIsWriteOwner()) return NV_ERR_INVALID_LOCK_STATE;
     if (owner->released) return NV_OK;
+    if (diag)
+        NV_PRINTF(LEVEL_ERROR,
+        "RTX615_SYSMEM_DIAG M00 client=0x%x resource=0x%x class=0x%x "
+        "owner=%u remote=%u retiring=%u released=%u published=%u "
+        "lasterror=0x%x ownermem=%u ownerdesc=%u ownerdev=%u gpueq=%u "
+        "alloc=%u memdata=%u iommu=%u rpcalloc=%u rpcfree=%u hw=%u "
+        "constructed=%u registered=%u sema=%u internal=0x%x as=%u "
+        "ref=%u dup=%u childdesc=%u parentdesc=%u cpu=%u back=%u inter=%u "
+        "imappable=%u icontext=%u child=%u dep=%u depback=%u\n",
+        ref->pClient->hClient, ref->hResource, ref->externalClassId,
+        owner != NULL, owner->remote, owner->retiring, owner->released,
+        owner->published, owner->lastError, owner->memory == memory,
+        owner->descriptor == m, owner->device != NULL,
+        memory->pGpu == m->pGpu, m->Allocated, memdescGetMemData(m) != NULL,
+        m->_pIommuMappings != NULL, memory->bRpcAlloc,
+        staticCast(memory, RmResource)->bRpcFree,
+        memory->pHwResource != NULL, memory->bConstructed,
+        memory->bRegisteredWithGsp,
+        memory->vgpuNsIntr.isSemaMemValidationEnabled,
+        ref->internalClassId, m->_addressSpace, m->RefCount, m->DupCount,
+        m->childDescriptorCnt, m->_pParentDescriptor != NULL,
+        (NvU32)listCount(&ref->cpuMappings),
+        (NvU32)listCount(&ref->backRefs),
+        (NvU32)mapCount(&ref->interMappingContextMap),
+        (NvU32)listCount(&ref->interBackRefsMappable),
+        (NvU32)listCount(&ref->interBackRefsContext),
+        (NvU32)multimapCountItems(&ref->childRefMap),
+        (NvU32)multimapCountItems(&ref->depRefMap),
+        (NvU32)multimapCountItems(&ref->depBackRefMap));
     if (owner->descriptor != m || memory->pGpu != m->pGpu ||
         memory->bRpcAlloc || staticCast(memory, RmResource)->bRpcFree ||
         memory->pHwResource != NULL ||
@@ -647,6 +684,15 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
         return NV_ERR_NOT_SUPPORTED;
     if (m->pGpu != NULL)
     {
+        if (diag)
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_SYSMEM_DIAG M01 tu102=%u virtual=%u fw=%u cc=%u "
+                "constructed=%u device=%u gpulock=%u devlock=%u\n",
+                IsTU102(m->pGpu), IS_VIRTUAL(m->pGpu),
+                IS_FW_CLIENT(m->pGpu), gpuIsCCFeatureEnabled(m->pGpu),
+                memory->bConstructed, memory->pDevice != NULL,
+                rmGpuLockIsOwner(),
+                rmDeviceGpuLockIsOwner(m->pGpu->gpuInstance));
         if (!IsTU102(m->pGpu) || IS_VIRTUAL(m->pGpu) ||
             !IS_FW_CLIENT(m->pGpu) || gpuIsCCFeatureEnabled(m->pGpu) ||
             !memory->bConstructed || memory->pDevice == NULL ||
@@ -656,14 +702,38 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
          * this no-HW-resource, single-node/single-dup supported shape. */
         status = btreeSearch(memory->Node.keyStart, &node,
                              memory->pDevice->DevMemoryTable);
+        if (diag)
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_SYSMEM_DIAG M02 status=0x%x node=%u dup=%u "
+                "next=%u prev=%u\n",
+                status, status == NV_OK && node == &memory->Node,
+                m->DupCount, memory->dupListItem.pNext == memory,
+                memory->dupListItem.pPrev == memory);
         if (status != NV_OK || node != &memory->Node || m->DupCount != 1 ||
             memory->dupListItem.pNext != memory ||
             memory->dupListItem.pPrev != memory)
             return NV_ERR_NOT_SUPPORTED;
     }
-    else if (!memdescGetFlag(m, MEMDESC_FLAGS_CPU_ONLY) ||
-             memory->bRegisteredWithGsp || owner->remote != NV_SYSMEM_LOCAL)
-        return NV_ERR_NOT_SUPPORTED;
+    else
+    {
+        if (diag)
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_SYSMEM_DIAG M02N cpuonly=%u registered=%u remote=%u\n",
+                memdescGetFlag(m, MEMDESC_FLAGS_CPU_ONLY),
+                memory->bRegisteredWithGsp, owner->remote);
+        if (!memdescGetFlag(m, MEMDESC_FLAGS_CPU_ONLY) ||
+            memory->bRegisteredWithGsp || owner->remote != NV_SYSMEM_LOCAL)
+            return NV_ERR_NOT_SUPPORTED;
+    }
+    if (diag)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_DIAG M03 kvaeq=%u kpriveq=%u kva=%u kpriv=%u "
+            "registered=%u remote=%u\n",
+            memory->KernelVAddr == memdescGetKernelMapping(m),
+            memory->KernelMapPriv == memdescGetKernelMappingPriv(m),
+            memory->KernelVAddr != NvP64_NULL,
+            memory->KernelMapPriv != NvP64_NULL,
+            memory->bRegisteredWithGsp, owner->remote);
     if ((memory->KernelVAddr != memdescGetKernelMapping(m)) ||
         (memory->KernelMapPriv != memdescGetKernelMappingPriv(m)))
         return NV_ERR_NOT_SUPPORTED;
@@ -671,8 +741,15 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
         owner->remote != NV_SYSMEM_REMOTE_REGISTERED)
         return NV_ERR_INVALID_STATE;
     status = _memDetachSysmemNotifierChecked(memory, NV_FALSE);
+    if (diag)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_DIAG M04 phase=notifier status=0x%x\n", status);
     if (status != NV_OK) return status;
     status = memdescFreeSysmemChecked(m, NV_FALSE);
+    if (diag)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_DIAG M04 phase=preflight status=0x%x release=%u\n",
+            status, release);
     if (status != NV_OK || !release) return status;
     /* API/client/GPU locks exclude new maps during this transition. After
      * a failed cleanup the resource remains linked, but use/copy/map gates
