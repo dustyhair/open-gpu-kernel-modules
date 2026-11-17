@@ -1765,15 +1765,6 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         source->pMemDesc != root || source->bRegisteredWithGsp ||
         source->bRpcAlloc || !source->bConstructed || source->RefCount != 1 ||
         source->pHwResource != NULL || source->KernelVAddr != NvP64_NULL ||
-        p->pMemoryRef->pClient != RES_GET_CLIENT(vm) ||
-        listCount(&p->pMemoryRef->cpuMappings) != 1 ||
-        listCount(&p->pMemoryRef->backRefs) != 0 ||
-        mapCount(&p->pMemoryRef->interMappingContextMap) != 0 ||
-        listCount(&p->pMemoryRef->interBackRefsMappable) != 1 ||
-        listCount(&p->pMemoryRef->interBackRefsContext) != 0 ||
-        multimapCountItems(&p->pMemoryRef->childRefMap) != 0 ||
-        multimapCountItems(&p->pMemoryRef->depRefMap) != 0 ||
-        multimapCountItems(&p->pMemoryRef->depBackRefMap) != 0 ||
         p->pSrcGpu != p->pGpu || p->bSubdeviceHandleProvided ||
         p->bFlaMapping || p->gpuMask != NVBIT(gpuGetInstance(p->pGpu)) ||
         (p->flags != cacheFlags && p->flags != (cacheFlags | kernelFlags)) ||
@@ -1923,6 +1914,15 @@ _virtmemWatchdogHybridMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
         source->pMemDesc != root || source->bRegisteredWithGsp ||
         source->bRpcAlloc || !source->bConstructed || source->RefCount != 1 ||
         source->pHwResource != NULL || source->KernelVAddr != NvP64_NULL ||
+        p->pMemoryRef->pClient != RES_GET_CLIENT(vm) ||
+        listCount(&p->pMemoryRef->cpuMappings) != 1 ||
+        listCount(&p->pMemoryRef->backRefs) != 0 ||
+        mapCount(&p->pMemoryRef->interMappingContextMap) != 0 ||
+        listCount(&p->pMemoryRef->interBackRefsMappable) != 1 ||
+        listCount(&p->pMemoryRef->interBackRefsContext) != 0 ||
+        multimapCountItems(&p->pMemoryRef->childRefMap) != 0 ||
+        multimapCountItems(&p->pMemoryRef->depRefMap) != 0 ||
+        multimapCountItems(&p->pMemoryRef->depBackRefMap) != 0 ||
         p->pSrcGpu != p->pGpu || p->bSubdeviceHandleProvided ||
         p->bFlaMapping || p->gpuMask != NVBIT(gpuGetInstance(p->pGpu)) ||
         p->flags != cacheFlags || p->flags2 != 0 || p->offset != 0 ||
