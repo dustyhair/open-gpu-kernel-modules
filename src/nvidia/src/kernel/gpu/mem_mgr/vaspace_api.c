@@ -477,10 +477,18 @@ vaspaceapiCopyConstruct_IMPL
     //
     if ((IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu)) && !bFlaVA)
     {
+        NV_PRINTF(LEVEL_ERROR,
+                  "RTX615_EGL_EXPORT X00 vas-dup-call dst_client=0x%x dst_parent=0x%x dst_vas=0x%x src_client=0x%x src_vas=0x%x split=%u gsp=%u\n",
+                  hClient, hParent, hVASpace, hClientSrc, hVASpaceSrc,
+                  gpuIsSplitVasManagementServerClientRmEnabled(pGpu),
+                  IS_GSP_CLIENT(pGpu));
         NV_RM_RPC_DUP_OBJECT(pGpu, hClient, hParent, hVASpace, hClientSrc,
                              hVASpaceSrc, 0,
                              NV_FALSE, // destructor explicitly issues RPC_FREE
                              pCallContext->pResourceRef, status);
+        NV_PRINTF(LEVEL_ERROR,
+                  "RTX615_EGL_EXPORT X01 vas-dup-return dst_parent=0x%x src_vas=0x%x status=0x%x\n",
+                  hParent, hVASpaceSrc, status);
     }
 
 
