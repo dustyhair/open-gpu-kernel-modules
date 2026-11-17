@@ -1223,13 +1223,30 @@ virtmemMap40ExperimentalInterMap
     Memory *vmMemory;
     Memory *srcMemory;
     OBJGPU *gpu;
+    NvBool map40Shape;
+    NvBool map50a0Shape;
 
     if (mapper == NULL || mappable == NULL || context == NULL ||
-        mapper->externalClassId != NV01_MEMORY_VIRTUAL ||
-        mappable->externalClassId != NV01_MEMORY_LOCAL_USER ||
         context->externalClassId != NV01_DEVICE_0 ||
         mapper->pParentRef != context || mappable->pParentRef != context ||
-        offset != 0 || length != 0x10000 || flags != 0 || flags2 != 0)
+        offset != 0 || flags2 != 0)
+        return NV_FALSE;
+
+    map40Shape = mapper->externalClassId == NV01_MEMORY_VIRTUAL &&
+        mappable->externalClassId == NV01_MEMORY_LOCAL_USER &&
+        length == 0x10000 && flags == 0;
+    /* These are the complete class-50a0 requests observed between the first
+     * real GL context and its failed FBO allocation.  Keep this an exact
+     * experiment rather than accepting arbitrary sizes or map flags. */
+    map50a0Shape = mapper->externalClassId == NV50_MEMORY_VIRTUAL &&
+        ((mappable->externalClassId == NV01_MEMORY_SYSTEM &&
+          flags == 0 &&
+          (length == 0x1000 || length == 0x20000 || length == 0x80000)) ||
+         (mappable->externalClassId == NV01_MEMORY_SYSTEM &&
+          flags == 0x110 && length == 0x3000) ||
+         (mappable->externalClassId == NV01_MEMORY_LOCAL_USER &&
+          flags == 0 && (length == 0x10000 || length == 0x80000)));
+    if (!map40Shape && !map50a0Shape)
         return NV_FALSE;
 
     vm = dynamicCast(mapper->pResource, VirtualMemory);
@@ -1241,14 +1258,27 @@ virtmemMap40ExperimentalInterMap
         IS_MIG_IN_USE(gpu) || gpuIsCCFeatureEnabled(gpu) ||
         IsSLIEnabled(gpu) || gpu->pGpuArch->bGpuArchIsZeroFb ||
         !gpuIsSplitVasManagementServerClientRmEnabled(gpu) ||
-        !vmMemory->bRpcAlloc || vmMemory->pMemDesc == NULL ||
+        vmMemory->pMemDesc == NULL ||
         vmMemory->pMemDesc->_addressSpace != ADDR_VIRTUAL ||
         srcMemory->pMemDesc == NULL ||
-        srcMemory->pMemDesc->_addressSpace != ADDR_FBMEM ||
         srcMemory->pMemDesc->Size < length)
         return NV_FALSE;
 
-    return NV_TRUE;
+    if (map40Shape)
+        return vmMemory->bRpcAlloc &&
+            srcMemory->pMemDesc->_addressSpace == ADDR_FBMEM;
+
+    if (vmMemory->bRpcAlloc || vmMemory->pMemDesc->Allocated != 0 ||
+        vmMemory->pMemDesc->RefCount != 1 || srcMemory->bRpcAlloc ||
+        !srcMemory->bConstructed || srcMemory->RefCount != 1 ||
+        srcMemory->pHwResource != NULL ||
+        srcMemory->KernelVAddr != NvP64_NULL)
+        return NV_FALSE;
+
+    if (mappable->externalClassId == NV01_MEMORY_SYSTEM)
+        return srcMemory->pMemDesc->_addressSpace == ADDR_SYSMEM;
+
+    return srcMemory->pMemDesc->_addressSpace == ADDR_FBMEM;
 }
 
 static NvBool
