@@ -587,7 +587,7 @@ NV_STATUS RmRetryObjExportImportChecked(void)
     if (!objExportImportRetiring)
         return NV_OK;
     if (objExportImportRefCount != 1 || hObjExportRmClient == 0 ||
-        pMemAllocator == NULL)
+        pMemAllocator == NULL || mapCount(&objExportHandleMap) != 0)
         return NV_ERR_INVALID_STATE;
 
     status = pRmApi->Free(pRmApi, hObjExportRmClient, hObjExportRmClient);
@@ -621,6 +621,8 @@ RmFreeObjExportHandleChecked(RmObjExportHandle hObject, NvBool *pObjectFreed)
     pHandleRef = mapFind(&objExportHandleMap, hObject);
     if (pHandleRef == NULL || objExportImportRefCount == 0)
         return NV_ERR_OBJECT_NOT_FOUND;
+    if (mapCount(&objExportHandleMap) != objExportImportRefCount)
+        return NV_ERR_INVALID_STATE;
 
     status = pRmApi->Free(pRmApi, hObjExportRmClient,
                           (NvHandle)mapKey(&objExportHandleMap, pHandleRef));
@@ -633,9 +635,13 @@ RmFreeObjExportHandleChecked(RmObjExportHandle hObject, NvBool *pObjectFreed)
     if (objExportImportRefCount > 1)
     {
         objExportImportRefCount--;
+        if (mapCount(&objExportHandleMap) != objExportImportRefCount)
+            return NV_ERR_INVALID_STATE;
         return NV_OK;
     }
 
+    if (mapCount(&objExportHandleMap) != 0)
+        return NV_ERR_INVALID_STATE;
     objExportImportRetiring = NV_TRUE;
     return RmRetryObjExportImportChecked();
 }

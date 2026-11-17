@@ -2589,6 +2589,7 @@ cliresCtrlCmdOsUnixExportObjectToFd_IMPL
     nv_file_private_t *nvfp = NULL;
     void              *priv = NULL;
     NV_STATUS          status = NV_OK;
+    NvBool             bFdSetup = NV_FALSE;
 
     /*
      * This flag is intended to be implemented entirely in the rmapi library in
@@ -2606,15 +2607,6 @@ cliresCtrlCmdOsUnixExportObjectToFd_IMPL
         return NV_ERR_INVALID_PARAMETER;
     }
 
-    status = RmExportObject(hClient,
-                            pParams->object.data.rmObject.hObject,
-                            &hExportHandle, NULL);
-    if (status != NV_OK)
-    {
-        goto done;
-    }
-    NV_ASSERT(hExportHandle != 0);
-
     nvfp = nv_get_file_private(pParams->fd, NV_TRUE, &priv);
     if (nvfp == NULL)
     {
@@ -2630,14 +2622,30 @@ cliresCtrlCmdOsUnixExportObjectToFd_IMPL
     {
         goto done;
     }
+    bFdSetup = NV_TRUE;
+
+    /* Establish the file owner before constructing the exported duplicate.
+     * After RmExportObject succeeds, assignment to the preallocated slot is
+     * non-fallible, so no ownerless rollback is needed. */
+    status = RmExportObject(hClient,
+                            pParams->object.data.rmObject.hObject,
+                            &hExportHandle, NULL);
+    if (status != NV_OK)
+    {
+        goto done;
+    }
+    NV_ASSERT(hExportHandle != 0);
 
     nvfp->handles[0] = hExportHandle;
+    hExportHandle = 0;
 
 done:
 
-    if (status != NV_OK && hExportHandle != 0)
+    if (status != NV_OK && bFdSetup && nvfp->handles[0] == 0)
     {
-        RmFreeObjExportHandle(hExportHandle);
+        os_free_mem(nvfp->handles);
+        nvfp->handles = NULL;
+        nvfp->maxHandles = 0;
     }
 
     if (priv != NULL)
@@ -2751,6 +2759,20 @@ cliresCtrlCmdOsUnixExportObjectsToFd_IMPL
         goto done;
     }
 
+#if defined(NV_SUNOS)
+    /* Replacement is not transactional when an actual RM free can fail.
+     * Require empty destination slots so every new handle always has a
+     * retained file owner during rollback or close retry. */
+    for (i = 0; i < pParams->numObjects; i++)
+    {
+        if (nvfp->handles[i + pParams->index] != 0)
+        {
+            status = NV_ERR_STATE_IN_USE;
+            goto done;
+        }
+    }
+#endif
+
     status = os_alloc_mem((void **)&exportHandles,
                           sizeof(exportHandles[0]) *
                             pParams->numObjects);
@@ -2793,8 +2815,18 @@ cliresCtrlCmdOsUnixExportObjectsToFd_IMPL
         // If the handle already exists in this position, free it
         if (*pExportHandle != 0)
         {
+#if defined(NV_SUNOS)
+            NvBool objectFreed = NV_FALSE;
+            status = RmFreeObjExportHandleChecked(*pExportHandle,
+                                                   &objectFreed);
+            if (objectFreed)
+                *pExportHandle = 0;
+            if (status != NV_OK)
+                goto done;
+#else
             RmFreeObjExportHandle(*pExportHandle);
             *pExportHandle = 0;
+#endif
         }
 
         *pExportHandle = exportHandles[i];
@@ -2808,7 +2840,18 @@ done:
         {
             if (exportHandles[i] != 0)
             {
+#if defined(NV_SUNOS)
+                NvBool objectFreed = NV_FALSE;
+                NV_STATUS cleanup = RmFreeObjExportHandleChecked(
+                    exportHandles[i], &objectFreed);
+                if (!objectFreed && nvfp != NULL && nvfp->handles != NULL &&
+                    nvfp->handles[i + pParams->index] == 0)
+                    nvfp->handles[i + pParams->index] = exportHandles[i];
+                if (cleanup != NV_OK)
+                    status = cleanup;
+#else
                 RmFreeObjExportHandle(exportHandles[i]);
+#endif
             }
         }
     }
@@ -2820,9 +2863,11 @@ done:
 
     if ((status != NV_OK) && bFdSetup)
     {
+#if !defined(NV_SUNOS)
         os_free_mem(nvfp->handles);
         nvfp->handles = NULL;
         nvfp->maxHandles = 0;
+#endif
     }
 
     if (priv != NULL)

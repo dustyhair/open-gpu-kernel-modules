@@ -326,7 +326,8 @@ _memValidateSysmemDupGroupChecked(NV_SYSMEM_LIFETIME *owner)
     {
         RsResourceRef *ref;
 
-        if (memory == NULL || memory->dupListItem.pNext == NULL ||
+        if (memory == NULL || memory->pGpu == NULL ||
+            memory->dupListItem.pNext == NULL ||
             memory->dupListItem.pPrev == NULL ||
             memory->pMemDesc != descriptor || memory->pGpu != descriptor->pGpu ||
             memory->pDevice == NULL || !memory->bConstructed ||
@@ -361,6 +362,7 @@ _memValidateSysmemDupGroupChecked(NV_SYSMEM_LIFETIME *owner)
     } while (memory != first);
 
     if (count != descriptor->DupCount || descriptorOwners != 1 ||
+        !owner->memory->isMemDescOwner ||
         memdescGetKernelMapping(descriptor) != NvP64_NULL ||
         memdescGetKernelMappingPriv(descriptor) != NvP64_NULL)
         return NV_ERR_NOT_SUPPORTED;
@@ -827,14 +829,60 @@ _memPrepareSharedSysmemFreeChecked(RsResourceRef *ref,
     if (ref != RES_GET_REF(memory))
         return NV_ERR_INVALID_OBJECT;
 
-    status = _memDetachSysmemNotifierChecked(memory, NV_FALSE);
-    if (status != NV_OK || !release)
-        return status;
+    /* Keep notifier exclusion, metadata unlink, and notifier removal in one
+     * phase.  Once the btree unlink succeeds, every remaining operation is
+     * non-fallible under the validated narrow shape. */
+    portSyncSpinlockAcquire(memory->pGpu->pSubdeviceBackReferencesLock);
+    {
+        NvU32 i;
+        for (i = 0; i < memory->pGpu->numSubdeviceBackReferences; ++i)
+        {
+            Subdevice *sub = memory->pGpu->pSubdeviceBackReferences[i];
+            if (sub != NULL && sub->pNotifierMemory == memory &&
+                portAtomicOrU32(&sub->notificationRefCount, 0) != 0)
+            {
+                portSyncSpinlockRelease(
+                    memory->pGpu->pSubdeviceBackReferencesLock);
+                return NV_ERR_STATE_IN_USE;
+            }
+        }
+        if (!release)
+        {
+            portSyncSpinlockRelease(
+                memory->pGpu->pSubdeviceBackReferencesLock);
+            return NV_OK;
+        }
+
+        status = btreeUnlink(&memory->Node,
+                             &memory->pDevice->DevMemoryTable);
+        if (status != NV_OK)
+        {
+            portSyncSpinlockRelease(
+                memory->pGpu->pSubdeviceBackReferencesLock);
+            return status;
+        }
+        for (i = 0; i < memory->pGpu->numSubdeviceBackReferences; ++i)
+        {
+            Subdevice *sub = memory->pGpu->pSubdeviceBackReferences[i];
+            if (sub != NULL && sub->pNotifierMemory == memory)
+            {
+                sub->hNotifierMemory = NV01_NULL_OBJECT;
+                sub->pNotifierMemory = NULL;
+            }
+        }
+    }
+    portSyncSpinlockRelease(memory->pGpu->pSubdeviceBackReferencesLock);
 
     successor = memory->dupListItem.pNext;
-    status = _memDestructCommonWithDeviceChecked(memory);
-    if (status != NV_OK)
-        return status;
+    descriptor->DupCount--;
+    if (memory->isMemDescOwner)
+        successor->isMemDescOwner = NV_TRUE;
+    memory->dupListItem.pPrev->dupListItem.pNext =
+        memory->dupListItem.pNext;
+    memory->dupListItem.pNext->dupListItem.pPrev =
+        memory->dupListItem.pPrev;
+    memory->dupListItem.pNext = memory->dupListItem.pPrev = NULL;
+    memory->bConstructed = NV_FALSE;
 
     NV_ASSERT(successor != NULL && successor != memory);
     NV_ASSERT(descriptor->DupCount > 0);
@@ -2115,7 +2163,33 @@ memCopyConstruct_IMPL
     NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
                         memCheckCopyPermissions(pMemorySrc, pDstGpu, pDstDevice), done);
 
-    // Initialize Memory
+    /* Complete every fallible descriptor preparation before publishing the
+     * destination btree node or sharing descriptor/list ownership. */
+    {
+        OBJGPU *pGpu = pDstGpu; // Need pGpu for SLI loop
+
+        gpuSetThreadBcState(pDstGpu, NV_TRUE);
+        SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
+        if (memdescGetPageSize(memdescGetMemDescFromGpu(pMemorySrc->pMemDesc, pGpu), AT_GPU) == 0)
+        {
+            status = memmgrSetMemDescPageSize_HAL(pGpu, GPU_GET_MEMORY_MANAGER(pGpu),
+                                                  memdescGetMemDescFromGpu(pMemorySrc->pMemDesc, pGpu),
+                                                  AT_GPU, RM_ATTR_PAGE_SIZE_DEFAULT);
+            NV_ASSERT(status == NV_OK);
+        }
+        SLI_LOOP_END
+    }
+    if (status != NV_OK)
+        goto done;
+
+    pMemoryDst->Node.keyStart = RES_GET_HANDLE(pMemoryDst);
+    pMemoryDst->Node.keyEnd = RES_GET_HANDLE(pMemoryDst);
+    pMemoryDst->Node.Data = pMemoryDst;
+    status = btreeInsert(&pMemoryDst->Node, &pDstDevice->DevMemoryTable);
+    if (status != NV_OK)
+        goto done;
+
+    // Publish Memory only after the final fallible operation.
     pMemoryDst->categoryClassId = pMemorySrc->categoryClassId;
     pMemoryDst->Length          = pMemorySrc->Length;
     pMemoryDst->HeapOwner       = pMemorySrc->HeapOwner;
@@ -2132,30 +2206,6 @@ memCopyConstruct_IMPL
     pMemoryDst->pHwResource     = pMemorySrc->pHwResource;
     pMemoryDst->isMemDescOwner  = NV_FALSE;
     pMemoryDst->bRpcAlloc       = pMemorySrc->bRpcAlloc;
-
-    // Link in the new device memory mapping
-    pMemoryDst->Node.keyStart   = RES_GET_HANDLE(pMemoryDst);
-    pMemoryDst->Node.keyEnd     = RES_GET_HANDLE(pMemoryDst);
-    pMemoryDst->Node.Data       = pMemoryDst;
-
-    status = btreeInsert(&pMemoryDst->Node, &pDstDevice->DevMemoryTable);
-    if (status != NV_OK)
-        goto done;
-
-    {
-        OBJGPU *pGpu = pDstGpu; // Need pGpu for SLI loop
-
-        gpuSetThreadBcState(pDstGpu, NV_TRUE);
-        SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
-        if (memdescGetPageSize(memdescGetMemDescFromGpu(pMemoryDst->pMemDesc, pGpu), AT_GPU) == 0)
-        {
-            status = memmgrSetMemDescPageSize_HAL(pGpu, GPU_GET_MEMORY_MANAGER(pGpu),
-                                                  memdescGetMemDescFromGpu(pMemoryDst->pMemDesc, pGpu),
-                                                  AT_GPU, RM_ATTR_PAGE_SIZE_DEFAULT);
-            NV_ASSERT(status == NV_OK);
-        }
-        SLI_LOOP_END
-    }
 
     //
     // ref-count increments for shared structs after all places where we
