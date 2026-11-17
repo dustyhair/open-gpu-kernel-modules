@@ -287,6 +287,58 @@ intermapRegisterDmaMapping
     return NV_OK;
 }
 
+#if defined(NV_SUNOS)
+NV_STATUS
+intermapMoveDmaMapping
+(
+    VirtualMemory         *pVirtualMemory,
+    NvU64                  oldKey,
+    NvU64                  newKey,
+    NvU32                  gpuMask,
+    CLI_DMA_MAPPING_INFO  *pDmaMapping
+)
+{
+    PNODE pNode;
+    NvU64 oldStart, oldEnd, alignment = 1;
+    NV_STATUS status;
+
+    if (pVirtualMemory == NULL || pDmaMapping == NULL ||
+        pDmaMapping->pMemDesc == NULL || pDmaMapping->pNext != NULL ||
+        pDmaMapping->gpuMask != gpuMask ||
+        pDmaMapping->pMemDesc->Size == 0 ||
+        newKey > NV_U64_MAX - pDmaMapping->pMemDesc->Size)
+        return NV_ERR_INVALID_ARGUMENT;
+    status = btreeSearch(oldKey, &pNode, pVirtualMemory->pDmaMappingList);
+    if (status != NV_OK || pNode->Data != pDmaMapping)
+        return status != NV_OK ? status : NV_ERR_INVALID_STATE;
+    if (pDmaMapping->pMemDesc->pGpu != NULL)
+    {
+        alignment = memdescGetPageSize(
+            memdescGetMemDescFromGpu(pDmaMapping->pMemDesc,
+                                      pDmaMapping->pMemDesc->pGpu),
+            pDmaMapping->addressTranslation);
+        if (alignment == 0)
+            alignment = 1;
+    }
+    oldStart = pNode->keyStart;
+    oldEnd = pNode->keyEnd;
+    NV_ASSERT_OK_OR_RETURN(btreeUnlink(pNode,
+                                       &pVirtualMemory->pDmaMappingList));
+    pNode->keyStart = RM_ALIGN_DOWN(newKey, alignment);
+    pNode->keyEnd = RM_ALIGN_UP(newKey + pDmaMapping->pMemDesc->Size,
+                               alignment) - 1;
+    status = btreeInsert(pNode, &pVirtualMemory->pDmaMappingList);
+    if (status != NV_OK)
+    {
+        pNode->keyStart = oldStart;
+        pNode->keyEnd = oldEnd;
+        NV_ASSERT_OK(btreeInsert(pNode, &pVirtualMemory->pDmaMappingList));
+        return status;
+    }
+    return NV_OK;
+}
+#endif
+
 NV_STATUS
 intermapDelDmaMapping
 (

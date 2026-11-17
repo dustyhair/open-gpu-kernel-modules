@@ -2279,6 +2279,37 @@ _serverInitInterUnmapPrivateFromInterMapPrivate
 }
 #endif
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
+static NV_STATUS
+_serverMoveCheckedInterMapping(RsResourceRef *pMapperRef,
+                               RsInterMapping *pMapping, NvU64 newKey)
+{
+    RsInterMappingMap *pInterMappings;
+    NvU64 oldKey;
+
+    if (pMapperRef == NULL || pMapping == NULL ||
+        pMapping->pMappableRef == NULL || pMapping->pContextRef == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    oldKey = pMapping->dmaOffset;
+    if (oldKey == newKey)
+        return NV_OK;
+    pInterMappings = mapFind(&pMapperRef->interMappingContextMap,
+                             pMapping->pContextRef->hResource);
+    if (pInterMappings == NULL ||
+        mapFind(pInterMappings, oldKey) != pMapping ||
+        mapFind(pInterMappings, newKey) != NULL)
+        return NV_ERR_INVALID_STATE;
+    mapRemove(pInterMappings, pMapping);
+    if (!mapInsertExisting(pInterMappings, newKey, pMapping))
+    {
+        NV_ASSERT(mapInsertExisting(pInterMappings, oldKey, pMapping));
+        return NV_ERR_INVALID_STATE;
+    }
+    pMapping->dmaOffset = newKey;
+    return NV_OK;
+}
+#endif
+
 NV_STATUS
 serverInterMap
 (
@@ -2394,6 +2425,23 @@ serverInterMap
     }
 #endif
     status = clientInterMap(pClient, pMapperRef, pMappableRef, pParams);
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    if (bCheckedPrelinked)
+    {
+        NvU64 finalMapKey;
+        NV_STATUS finalStatus = virtmemCheckedMapFinalKey(pMapperRef,
+                                                           &finalMapKey);
+        if (finalStatus == NV_OK && finalMapKey != checkedMapKey)
+        {
+            NV_STATUS moveStatus = _serverMoveCheckedInterMapping(pMapperRef,
+                pMapping, finalMapKey);
+            if (moveStatus != NV_OK)
+                status = moveStatus;
+            else
+                checkedMapKey = finalMapKey;
+        }
+    }
+#endif
     if (status != NV_OK)
         goto done;
     bClientInterMapped = NV_TRUE;

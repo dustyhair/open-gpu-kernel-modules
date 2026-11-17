@@ -51,6 +51,7 @@ NvBool os_umem_map_allowed(void *, NvU32);
 #endif
 
 #include "class/cl0070.h" // NV01_MEMORY_VIRTUAL
+#include "class/cl003e.h" // NV01_MEMORY_SYSTEM
 #include "class/cl50a0.h" // NV50_MEMORY_VIRTUAL
 
 static void _virtmemFreeKernelMapping(OBJGPU *, CLI_DMA_MAPPING_INFO *);
@@ -1197,6 +1198,36 @@ NvBool virtmemSelectedMapperChecked(RsResourceRef *ref)
     memory = dynamicCast(ref->pResource, Memory);
     return memory != NULL && memory->pGpu != NULL && IsTU102(memory->pGpu);
 }
+enum {
+    ILLUMOS_WATCHDOG_DEVICE = 0x31415903,
+    ILLUMOS_WATCHDOG_MEMORY = 0x3141590e,
+    ILLUMOS_WATCHDOG_VIRTUAL = 0x3141590f
+};
+#define ILLUMOS_WATCHDOG_PENDING_KEY 0x7000000000000000ULL
+static NvBool
+_virtmemWatchdogHybridMapperChecked(RsResourceRef *ref, NvU64 offset,
+                                    NvU32 flags)
+{
+    Memory *memory;
+    OBJGPU *gpu;
+
+    if (ref == NULL || ref->hResource != ILLUMOS_WATCHDOG_VIRTUAL ||
+        ref->externalClassId != NV01_MEMORY_VIRTUAL || offset != 0 ||
+        flags != DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE))
+        return NV_FALSE;
+    memory = dynamicCast(ref->pResource, Memory);
+    if (memory == NULL || (gpu = memory->pGpu) == NULL ||
+        !IsTU102(gpu) || !IS_GSP_CLIENT(gpu) || IS_VIRTUAL(gpu) ||
+        IS_MIG_IN_USE(gpu) || gpuIsCCFeatureEnabled(gpu) ||
+        IsSLIEnabled(gpu) || gpu->pGpuArch->bGpuArchIsZeroFb ||
+        !gpuIsSplitVasManagementServerClientRmEnabled(gpu) ||
+        !memory->bRpcAlloc || memory->pMemDesc == NULL ||
+        memory->pMemDesc->_addressSpace != ADDR_VIRTUAL ||
+        memory->pMemDesc->Size == 0 ||
+        memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0) != 0)
+        return NV_FALSE;
+    return NV_TRUE;
+}
 NV_STATUS virtmemCheckedMapKey(RsResourceRef *ref, NvU64 offset, NvU32 flags,
                                NvU64 *key)
 {
@@ -1211,7 +1242,7 @@ NV_STATUS virtmemCheckedMapKey(RsResourceRef *ref, NvU64 offset, NvU32 flags,
     }
     vm = dynamicCast(ref->pResource, VirtualMemory);
     memory = dynamicCast(ref->pResource, Memory);
-    if (vm == NULL || memory == NULL || memory->bRpcAlloc ||
+    if (vm == NULL || memory == NULL ||
         memory->pMemDesc == NULL ||
         memory->pMemDesc->_addressSpace != ADDR_VIRTUAL ||
         !gpuIsSplitVasManagementServerClientRmEnabled(memory->pGpu))
@@ -1229,10 +1260,35 @@ NV_STATUS virtmemCheckedMapKey(RsResourceRef *ref, NvU64 offset, NvU32 flags,
                 gpuIsSplitVasManagementServerClientRmEnabled(memory->pGpu) : 0);
         return NV_ERR_NOT_SUPPORTED;
     }
+    if (memory->bRpcAlloc &&
+        !_virtmemWatchdogHybridMapperChecked(ref, offset, flags))
+        return NV_ERR_NOT_SUPPORTED;
+    if (memory->bRpcAlloc)
+    {
+        *key = ILLUMOS_WATCHDOG_PENDING_KEY;
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_WATCHDOG_HYBRID W00 mapper=0x%x pending=0x%llx owner-before-map=1\n",
+            ref->hResource, *key);
+        return NV_OK;
+    }
     base = memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0);
     if (offset > NV_U64_MAX - base)
         return NV_ERR_INVALID_OFFSET;
     *key = base + offset;
+    return NV_OK;
+}
+NV_STATUS virtmemCheckedMapFinalKey(RsResourceRef *ref, NvU64 *key)
+{
+    VirtualMemory *vm;
+    CLI_DMA_MAPPING_INFO *map;
+
+    if (ref == NULL || key == NULL ||
+        (vm = dynamicCast(ref->pResource, VirtualMemory)) == NULL ||
+        vm->pDmaMappingList == NULL ||
+        (map = vm->pDmaMappingList->Data) == NULL || map->pNext != NULL ||
+        !map->checkedHybrid)
+        return NV_ERR_OBJECT_NOT_FOUND;
+    *key = map->checkedKey;
     return NV_OK;
 }
 NV_STATUS virtmemCheckUseChecked(RsResourceRef *ref)
@@ -1709,6 +1765,15 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         source->pMemDesc != root || source->bRegisteredWithGsp ||
         source->bRpcAlloc || !source->bConstructed || source->RefCount != 1 ||
         source->pHwResource != NULL || source->KernelVAddr != NvP64_NULL ||
+        p->pMemoryRef->pClient != RES_GET_CLIENT(vm) ||
+        listCount(&p->pMemoryRef->cpuMappings) != 1 ||
+        listCount(&p->pMemoryRef->backRefs) != 0 ||
+        mapCount(&p->pMemoryRef->interMappingContextMap) != 0 ||
+        listCount(&p->pMemoryRef->interBackRefsMappable) != 1 ||
+        listCount(&p->pMemoryRef->interBackRefsContext) != 0 ||
+        multimapCountItems(&p->pMemoryRef->childRefMap) != 0 ||
+        multimapCountItems(&p->pMemoryRef->depRefMap) != 0 ||
+        multimapCountItems(&p->pMemoryRef->depBackRefMap) != 0 ||
         p->pSrcGpu != p->pGpu || p->bSubdeviceHandleProvided ||
         p->bFlaMapping || p->gpuMask != NVBIT(gpuGetInstance(p->pGpu)) ||
         (p->flags != cacheFlags && p->flags != (cacheFlags | kernelFlags)) ||
@@ -1826,6 +1891,196 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         "RTX615_SYSMEM_MAP L00 mapped dma=0x%llx len=0x%llx kernel=%u\n",
         map->DmaOffset, map->checkedLength, needKernel);
     return NV_OK;
+}
+
+/* The watchdog's class-70 object was RPC-allocated before split VAS became
+ * active.  The normal path therefore performs both a local page-table map and
+ * a GSP MAP RPC.  Own both operations before either can change state. */
+static NV_STATUS
+_virtmemWatchdogHybridMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
+{
+    Memory *memory = staticCast(vm, Memory);
+    Memory *source = dynamicCast(p->pMemoryRef->pResource, Memory);
+    MEMORY_DESCRIPTOR *root = p->pSrcMemDesc;
+    CLI_DMA_MAPPING_INFO *map = NULL;
+    OBJVASPACE *scope = NULL;
+    NVOS46_PARAMETERS rpc = {0};
+    NvU64 actual;
+    NV_STATUS status;
+    NvU32 cacheFlags = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
+
+    if (RES_GET_HANDLE(vm) != ILLUMOS_WATCHDOG_VIRTUAL ||
+        p->hBroadcastDevice != ILLUMOS_WATCHDOG_DEVICE ||
+        p->pMemoryRef == NULL ||
+        p->pMemoryRef->hResource != ILLUMOS_WATCHDOG_MEMORY ||
+        p->pMemoryRef->externalClassId != NV01_MEMORY_SYSTEM ||
+        memory->pGpu != p->pGpu || !memory->bRpcAlloc ||
+        memory->pMemDesc == NULL ||
+        memory->pMemDesc->_addressSpace != ADDR_VIRTUAL ||
+        memory->pMemDesc->Size == 0 ||
+        memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0) != 0 ||
+        source == NULL ||
+        source->pMemDesc != root || source->bRegisteredWithGsp ||
+        source->bRpcAlloc || !source->bConstructed || source->RefCount != 1 ||
+        source->pHwResource != NULL || source->KernelVAddr != NvP64_NULL ||
+        p->pSrcGpu != p->pGpu || p->bSubdeviceHandleProvided ||
+        p->bFlaMapping || p->gpuMask != NVBIT(gpuGetInstance(p->pGpu)) ||
+        p->flags != cacheFlags || p->flags2 != 0 || p->offset != 0 ||
+        *p->pDmaOffset != 0 || p->length == 0 || vm->pDmaMappingList != NULL ||
+        _vmmLocalSysRootCheck(root, p->pGpu, 1) != NV_OK ||
+        p->length > root->Size || p->length > memory->pMemDesc->Size ||
+        !IsTU102(p->pGpu) || !IS_GSP_CLIENT(p->pGpu) ||
+        IS_VIRTUAL(p->pGpu) || IS_MIG_IN_USE(p->pGpu) ||
+        gpuIsCCFeatureEnabled(p->pGpu) || IsSLIEnabled(p->pGpu) ||
+        p->pGpu->pGpuArch->bGpuArchIsZeroFb ||
+        !gpuIsSplitVasManagementServerClientRmEnabled(p->pGpu))
+        return NV_ERR_NOT_SUPPORTED;
+
+    *p->pDmaOffset = ILLUMOS_WATCHDOG_PENDING_KEY;
+    status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
+        p->hBroadcastDevice, vm->hVASpace, &scope);
+    if (status != NV_OK)
+        return status;
+    status = intermapCreateDmaMapping(RES_GET_CLIENT(vm), vm, &map,
+                                      p->flags, p->flags2);
+    if (status != NV_OK)
+        return status;
+    map->DmaOffset = 0;
+    map->checkedKey = ILLUMOS_WATCHDOG_PENDING_KEY;
+    map->checkedRemoteOffset = ILLUMOS_WATCHDOG_PENDING_KEY;
+    map->checkedLength = p->length;
+    map->checkedMemory = p->pMemoryRef->hResource;
+    map->checkedAddressSpace = ADDR_SYSMEM;
+    map->checkedPhase = VMM_PHASE_PREPARED;
+    map->checkedHybrid = NV_TRUE;
+    status = memdescCreateSubMem(&map->pMemDesc, root, p->pGpu, 0, p->length);
+    if (status != NV_OK)
+    {
+        intermapFreeDmaMapping(map);
+        return status;
+    }
+    status = _vmmLocalSysViewCheck(map->pMemDesc);
+    if (status != NV_OK)
+    {
+        memdescDestroy(map->pMemDesc);
+        map->pMemDesc = NULL;
+        intermapFreeDmaMapping(map);
+        return status;
+    }
+    status = intermapRegisterDmaMapping(RES_GET_CLIENT(vm), vm, map,
+                                        ILLUMOS_WATCHDOG_PENDING_KEY,
+                                        p->gpuMask);
+    if (status != NV_OK)
+    {
+        memdescDestroy(map->pMemDesc);
+        map->pMemDesc = NULL;
+        intermapFreeDmaMapping(map);
+        return status;
+    }
+    portAtomicIncrementU32(&vmmCheckedMappings);
+    ++((nv_priv_t *)NV_GET_NV_PRIV(NV_GET_NV_STATE(p->pGpu)))->vmm_mapping_count;
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_WATCHDOG_HYBRID W01 owner-published pending=0x%llx len=0x%llx\n",
+        (NvU64)ILLUMOS_WATCHDOG_PENDING_KEY, p->length);
+
+    map->checkedLocalMapSent = NV_TRUE;
+    status = dmaAllocMap(p->pGpu, GPU_GET_DMA(p->pGpu), scope, vm, source, map);
+    if (status != NV_OK)
+    {
+        map->checkedLastStatus = status;
+        return status == NV_ERR_GPU_IN_FULLCHIP_RESET ?
+               NV_ERR_INVALID_STATE : status;
+    }
+    map->checkedLocalMapped = NV_TRUE;
+    actual = map->DmaOffset;
+    if (actual == 0 || actual == ILLUMOS_WATCHDOG_PENDING_KEY ||
+        actual > NV_U64_MAX - p->length ||
+        p->length > memory->pMemDesc->Size ||
+        actual > memory->pMemDesc->Size - p->length)
+    {
+        map->checkedLastStatus = NV_ERR_INVALID_STATE;
+        *p->pDmaOffset = ILLUMOS_WATCHDOG_PENDING_KEY;
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_WATCHDOG_HYBRID W02 invalid-local-address actual=0x%llx retained=1\n",
+            actual);
+        return NV_ERR_INVALID_STATE;
+    }
+    status = intermapMoveDmaMapping(vm, ILLUMOS_WATCHDOG_PENDING_KEY,
+                                    actual, p->gpuMask, map);
+    if (status != NV_OK)
+    {
+        map->checkedLastStatus = status;
+        *p->pDmaOffset = ILLUMOS_WATCHDOG_PENDING_KEY;
+        return status;
+    }
+    map->checkedKey = actual;
+    *p->pDmaOffset = actual;
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_WATCHDOG_HYBRID W02 local-mapped actual=0x%llx owner-rekeyed=1\n",
+        actual);
+
+    rpc.hClient = RES_GET_CLIENT_HANDLE(vm);
+    rpc.hDevice = p->hBroadcastDevice;
+    rpc.hDma = RES_GET_HANDLE(vm);
+    rpc.hMemory = map->checkedMemory;
+    rpc.offset = p->offset;
+    rpc.length = p->length;
+    rpc.flags = p->flags;
+    rpc.dmaOffset = actual;
+    map->checkedRemoteMapSent = NV_TRUE;
+    NV_RM_RPC_MAP_MEMORY_DMA(p->pGpu, &rpc, status);
+    map->checkedRemoteOffset = rpc.dmaOffset;
+    if (status != NV_OK)
+    {
+        map->checkedLastStatus = status;
+        *p->pDmaOffset = actual;
+        return status == NV_ERR_GPU_IN_FULLCHIP_RESET ?
+               NV_ERR_INVALID_STATE : status;
+    }
+    map->checkedRemoteMapped = NV_TRUE;
+    if (rpc.dmaOffset != actual)
+    {
+        map->checkedLastStatus = NV_ERR_INVALID_STATE;
+        *p->pDmaOffset = actual;
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_WATCHDOG_HYBRID W03 remote-address-mismatch expected=0x%llx actual=0x%llx retained=1\n",
+            actual, rpc.dmaOffset);
+        return NV_ERR_INVALID_STATE;
+    }
+    map->checkedPhase = VMM_PHASE_MAPPED;
+    map->checkedLastStatus = NV_OK;
+    *p->pDmaOffset = actual;
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_WATCHDOG_HYBRID W04 mapped key=0x%llx local=1 remote=1\n",
+        actual);
+    return NV_OK;
+}
+
+static NV_STATUS
+_virtmemWatchdogHybridUnmapChecked(VirtualMemory *vm,
+                                    RS_RES_UNMAP_FROM_PARAMS *p)
+{
+    CLI_DMA_MAPPING_INFO *map = intermapGetDmaMapping(vm, p->dmaOffset,
+                                                       p->gpuMask);
+
+    if (map == NULL || !map->checkedHybrid ||
+        RES_GET_HANDLE(vm) != ILLUMOS_WATCHDOG_VIRTUAL ||
+        p->hBroadcastDevice != ILLUMOS_WATCHDOG_DEVICE ||
+        p->hMemory != ILLUMOS_WATCHDOG_MEMORY ||
+        p->bSubdeviceHandleProvided ||
+        p->gpuMask != NVBIT(gpuGetInstance(p->pGpu)) || map->pNext != NULL ||
+        map->bP2P || map->checkedAddressSpace != ADDR_SYSMEM ||
+        map->checkedMemory != p->hMemory || map->checkedKey != p->dmaOffset ||
+        map->checkedLength != p->size || p->size == 0 || p->flags != 0)
+        return NV_ERR_NOT_SUPPORTED;
+    /* dmaFreeMapping_GM107 discards the fallible vaspaceFree status.  Until a
+     * checked local PTE/TLB/VA-release companion exists, keep both the local
+     * and remote mapping owners intact and pin unload.  The bounded hardware
+     * experiment cleans this state only by reboot. */
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_WATCHDOG_HYBRID W05 destroy-refused=1 retained=1 cleanup=reboot-only key=0x%llx\n",
+        map->checkedKey);
+    return NV_ERR_GENERIC;
 }
 
 static NV_STATUS _virtmemMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
@@ -2062,6 +2317,10 @@ virtmemMapTo_IMPL
 #if defined(NV_SUNOS)
     if (pParams->pGpu != NULL && IsTU102(pParams->pGpu))
     {
+        if (RES_GET_HANDLE(pVirtualMemory) == ILLUMOS_WATCHDOG_VIRTUAL &&
+            staticCast(pVirtualMemory, Memory)->bRpcAlloc &&
+            gpuIsSplitVasManagementServerClientRmEnabled(pParams->pGpu))
+            return _virtmemWatchdogHybridMapChecked(pVirtualMemory, pParams);
         if (pParams->pSrcMemDesc != NULL && pParams->pSrcMemDesc->_addressSpace == ADDR_FBMEM)
             return _virtmemFbMapChecked(pVirtualMemory, pParams);
         return _virtmemMapChecked(pVirtualMemory, pParams);
@@ -2547,6 +2806,8 @@ virtmemUnmapFrom_IMPL
     {
         CLI_DMA_MAPPING_INFO *checked = intermapGetDmaMapping(pVirtualMemory,
             pParams->dmaOffset, pParams->gpuMask);
+        if (checked != NULL && checked->checkedHybrid)
+            return _virtmemWatchdogHybridUnmapChecked(pVirtualMemory, pParams);
         if (checked != NULL && checked->checkedAddressSpace == ADDR_FBMEM)
             return _virtmemFbUnmapChecked(pVirtualMemory, pParams);
         if (checked != NULL && checked->checkedAddressSpace == ADDR_SYSMEM &&

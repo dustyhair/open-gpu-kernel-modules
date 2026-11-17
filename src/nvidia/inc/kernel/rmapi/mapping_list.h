@@ -55,6 +55,16 @@ struct _def_client_dma_mapping_info
     NvU32 checkedAddressSpace;
     NvU64 checkedLength;
     NvHandle checkedMemory;
+    NvU64 checkedKey;
+    NvU64 checkedRemoteOffset;
+    NV_STATUS checkedLastStatus;
+    NvBool checkedHybrid;
+    NvBool checkedLocalMapSent;
+    NvBool checkedLocalMapped;
+    NvBool checkedRemoteMapSent;
+    NvBool checkedRemoteMapped;
+    NvBool checkedRemoteUnmapped;
+    NvBool checkedLocalUnmapped;
 #endif
     NvU64                 DmaOffset;
     void*                 KernelVAddr[NV_MAX_SUBDEVICES];   // Kernel's virtual address, if required
@@ -190,6 +200,9 @@ NvBool virtmemCheckedMappingsPending(void);
 NvBool virtmemSelectedMapperChecked(RsResourceRef *);
 NV_STATUS virtmemCheckUseChecked(RsResourceRef *);
 NV_STATUS virtmemCheckedMapKey(RsResourceRef *, NvU64, NvU32, NvU64 *);
+NV_STATUS virtmemCheckedMapFinalKey(RsResourceRef *, NvU64 *);
 NvBool virtmemKeepFailedInterMapChecked(RsResourceRef *, NvU64, NvU32, NvU32);
+NV_STATUS intermapMoveDmaMapping(VirtualMemory *, NvU64, NvU64, NvU32,
+                                 CLI_DMA_MAPPING_INFO *);
 #endif
 #endif /* _MAPPING_LIST_H_ */
