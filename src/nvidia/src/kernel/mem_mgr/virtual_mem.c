@@ -1215,7 +1215,20 @@ NV_STATUS virtmemCheckedMapKey(RsResourceRef *ref, NvU64 offset, NvU32 flags,
         memory->pMemDesc == NULL ||
         memory->pMemDesc->_addressSpace != ADDR_VIRTUAL ||
         !gpuIsSplitVasManagementServerClientRmEnabled(memory->pGpu))
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_INTERMAP_DIAG K00 client=0x%x mapper=0x%x class=0x%x offset=0x%llx flags=0x%x fixed=0 vm=%u memory=%u rpc=%u memdesc=%u as=%u split=%u\n",
+            ref->pClient != NULL ? ref->pClient->hClient : 0,
+            ref->hResource, ref->externalClassId, offset, flags,
+            vm != NULL, memory != NULL,
+            memory != NULL ? memory->bRpcAlloc : 0,
+            memory != NULL && memory->pMemDesc != NULL,
+            memory != NULL && memory->pMemDesc != NULL ?
+                memory->pMemDesc->_addressSpace : 0,
+            memory != NULL && memory->pGpu != NULL ?
+                gpuIsSplitVasManagementServerClientRmEnabled(memory->pGpu) : 0);
         return NV_ERR_NOT_SUPPORTED;
+    }
     base = memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0);
     if (offset > NV_U64_MAX - base)
         return NV_ERR_INVALID_OFFSET;

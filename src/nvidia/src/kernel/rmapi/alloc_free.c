@@ -1187,11 +1187,35 @@ rmapiFreeResourcePrologue
 #if defined(NV_SUNOS)
     tmpStatus = memCheckSysmemAncestorFreeChecked(pRmFreeParams->hClient,
                                                   pResourceRef->hResource);
-    if (tmpStatus != NV_OK) return tmpStatus;
+    if (tmpStatus != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FREE_DIAG P01 client=0x%x resource=0x%x class=0x%x disabled=%u status=0x%x\n",
+            pRmFreeParams->hClient, pResourceRef->hResource,
+            pResourceRef->externalClassId, pResourceRef->pClient->bDisabled,
+            tmpStatus);
+        return tmpStatus;
+    }
     tmpStatus = _rmPrepareLeafChannelGroupFreeChecked(pResourceRef);
-    if (tmpStatus != NV_OK) return tmpStatus;
+    if (tmpStatus != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FREE_DIAG P02 client=0x%x resource=0x%x class=0x%x disabled=%u status=0x%x\n",
+            pRmFreeParams->hClient, pResourceRef->hResource,
+            pResourceRef->externalClassId, pResourceRef->pClient->bDisabled,
+            tmpStatus);
+        return tmpStatus;
+    }
     tmpStatus = kchannelPrepareFreeRetireChecked(pResourceRef);
-    if (tmpStatus != NV_OK) return tmpStatus;
+    if (tmpStatus != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FREE_DIAG P03 client=0x%x resource=0x%x class=0x%x disabled=%u status=0x%x\n",
+            pRmFreeParams->hClient, pResourceRef->hResource,
+            pResourceRef->externalClassId, pResourceRef->pClient->bDisabled,
+            tmpStatus);
+        return tmpStatus;
+    }
     CALL_CONTEXT checkedContext = {0};
     checkedContext.pServer = &g_resServ;
     checkedContext.pClient = pResourceRef->pClient;
@@ -1201,11 +1225,35 @@ rmapiFreeResourcePrologue
     /* Before any destructive callback or zeroing of intermapping ownership. */
     tmpStatus = clientPrepareInterUnmapsChecked(pResourceRef->pClient,
         &checkedContext, pRmFreeParams->pLockInfo);
-    if (tmpStatus != NV_OK) return tmpStatus;
+    if (tmpStatus != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FREE_DIAG P04 client=0x%x resource=0x%x class=0x%x disabled=%u status=0x%x\n",
+            pRmFreeParams->hClient, pResourceRef->hResource,
+            pResourceRef->externalClassId, pResourceRef->pClient->bDisabled,
+            tmpStatus);
+        return tmpStatus;
+    }
     tmpStatus = vidmemPrepareFreeRetireChecked(pResourceRef, NV_FALSE);
-    if (tmpStatus != NV_OK) return tmpStatus;
+    if (tmpStatus != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FREE_DIAG P05 client=0x%x resource=0x%x class=0x%x disabled=%u status=0x%x\n",
+            pRmFreeParams->hClient, pResourceRef->hResource,
+            pResourceRef->externalClassId, pResourceRef->pClient->bDisabled,
+            tmpStatus);
+        return tmpStatus;
+    }
     tmpStatus = memPrepareSysmemFreeChecked(pResourceRef, NV_FALSE);
-    if (tmpStatus != NV_OK) return tmpStatus;
+    if (tmpStatus != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FREE_DIAG P06 client=0x%x resource=0x%x class=0x%x disabled=%u status=0x%x\n",
+            pRmFreeParams->hClient, pResourceRef->hResource,
+            pResourceRef->externalClassId, pResourceRef->pClient->bDisabled,
+            tmpStatus);
+        return tmpStatus;
+    }
 #endif
 
     //
@@ -1222,8 +1270,25 @@ rmapiFreeResourcePrologue
     CliDelObjectEvents(pResourceRef);
 #if defined(NV_SUNOS)
     tmpStatus = vidmemPrepareFreeRetireChecked(pResourceRef, NV_TRUE);
-    if (tmpStatus != NV_OK) return tmpStatus;
-    return memPrepareSysmemFreeChecked(pResourceRef, NV_TRUE);
+    if (tmpStatus != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FREE_DIAG P07 client=0x%x resource=0x%x class=0x%x disabled=%u status=0x%x\n",
+            pRmFreeParams->hClient, pResourceRef->hResource,
+            pResourceRef->externalClassId, pResourceRef->pClient->bDisabled,
+            tmpStatus);
+        return tmpStatus;
+    }
+    tmpStatus = memPrepareSysmemFreeChecked(pResourceRef, NV_TRUE);
+    if (tmpStatus != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FREE_DIAG P08 client=0x%x resource=0x%x class=0x%x disabled=%u status=0x%x\n",
+            pRmFreeParams->hClient, pResourceRef->hResource,
+            pResourceRef->externalClassId, pResourceRef->pClient->bDisabled,
+            tmpStatus);
+    }
+    return tmpStatus;
 #endif
 
     return NV_OK;
