@@ -297,6 +297,91 @@ NV_STATUS memCheckSysmemUseChecked(RsResourceRef *ref)
     return NV_OK;
 }
 
+/*
+ * Admit only the direct kernel mapping observed on the selected TU102
+ * watchdog allocation.  RsCpuMapping remains the owner of the native unmap
+ * token until the checked client helper receives NV_OK.
+ *
+ * Other resource classes keep the ordinary Resource Server path.  Once a
+ * published local SystemMemory owner reaches this gate, an unsupported shape
+ * must fail closed rather than fall back to the legacy helper which discards
+ * the mapping record after an unmap error.
+ */
+NV_STATUS
+memAdmitSysmemCpuUnmapChecked
+(
+    RsResourceRef *ref,
+    RsCpuMapping *mapping,
+    NvBool *checked
+)
+{
+    Memory *memory;
+    MEMORY_DESCRIPTOR *m;
+    NV_SYSMEM_LIFETIME *owner;
+
+    if (checked == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    *checked = NV_FALSE;
+    if (ref == NULL || mapping == NULL || ref->pResource == NULL)
+        return NV_OK;
+
+    memory = dynamicCast(ref->pResource, Memory);
+    if (memory == NULL || (m = memory->pMemDesc) == NULL ||
+        m->_addressSpace != ADDR_SYSMEM ||
+        ref->externalClassId != NV01_MEMORY_SYSTEM)
+        return NV_OK;
+
+    if (!rmapiLockIsWriteOwner())
+        return NV_ERR_INVALID_LOCK_STATE;
+    owner = _memSysmemOwner(memory);
+    if (owner == NULL)
+        return NV_OK;
+
+    if (owner->memory != memory || owner->descriptor != m ||
+        owner->device == NULL || owner->remote != NV_SYSMEM_LOCAL ||
+        !owner->published || owner->retiring || owner->released ||
+        owner->lastError != NV_OK ||
+        ref->internalClassId != classId(SystemMemory) ||
+        memory->pGpu == NULL || memory->pGpu != m->pGpu ||
+        !IsTU102(memory->pGpu) || IS_VIRTUAL(memory->pGpu) ||
+        !IS_FW_CLIENT(memory->pGpu) ||
+        gpuIsCCFeatureEnabled(memory->pGpu) ||
+        memory->pGpu->pGpuArch->bGpuArchIsZeroFb ||
+        !memory->bConstructed || memory->bRegisteredWithGsp ||
+        memory->bRpcAlloc || staticCast(memory, RmResource)->bRpcFree ||
+        memory->pHwResource != NULL ||
+        memory->vgpuNsIntr.isSemaMemValidationEnabled ||
+        m->Allocated != 1 || memdescGetMemData(m) == NULL ||
+        m->_pIommuMappings != NULL || m->RefCount != 1 || m->DupCount != 1 ||
+        m->childDescriptorCnt != 0 || m->_pParentDescriptor != NULL ||
+        listCount(&ref->cpuMappings) != 1 ||
+        listHead(&ref->cpuMappings) != mapping ||
+        listCount(&ref->backRefs) != 0 ||
+        mapCount(&ref->interMappingContextMap) != 0 ||
+        listCount(&ref->interBackRefsMappable) != 0 ||
+        listCount(&ref->interBackRefsContext) != 0 ||
+        multimapCountItems(&ref->childRefMap) != 0 ||
+        multimapCountItems(&ref->depRefMap) != 0 ||
+        multimapCountItems(&ref->depBackRefMap) != 0 ||
+        mapping->pResourceRef != ref || mapping->pContextRef == NULL ||
+        mapping->pContextRef != ref->pParentRef ||
+        mapping->pContextRef->internalClassId != classId(Device) ||
+        mapping->pPrivate == NULL || !mapping->pPrivate->bKernel ||
+        mapping->pPrivate->pGpu != memory->pGpu ||
+        mapping->offset != 0 || mapping->length == 0 ||
+        mapping->length != memory->Length ||
+        mapping->length > memdescGetSize(m) ||
+        mapping->pLinearAddress == NvP64_NULL ||
+        !FLD_TEST_DRF(OS33, _FLAGS, _MAPPING, _DIRECT, mapping->flags) ||
+        !FLD_TEST_DRF(OS33, _FLAGS, _MEM_SPACE, _CLIENT, mapping->flags) ||
+        FLD_TEST_DRF(OS33, _FLAGS, _OS_DESCRIPTOR, _ENABLE, mapping->flags) ||
+        mapping->pPrivate->memArea.numRanges != 0)
+        return NV_ERR_NOT_SUPPORTED;
+
+    *checked = NV_TRUE;
+    return NV_OK;
+}
+
 NV_STATUS memBeginSysmemLifetimeChecked(Memory *memory)
 {
     NV_SYSMEM_LIFETIME *owner;

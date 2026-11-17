@@ -29,6 +29,7 @@
 #include "gpu/fifo/kernel_channel_group.h"
 #include "mem_mgr/video_mem.h"
 NV_STATUS clientPrepareInterUnmapsChecked(RsClient *, CALL_CONTEXT *, RS_LOCK_INFO *);
+NV_STATUS clientPrepareCpuUnmapsChecked(RsClient *, CALL_CONTEXT *, RS_LOCK_INFO *);
 #endif
 #include "rmapi/rmapi_specific.h"
 #include "rmapi/client.h"
@@ -1229,6 +1230,17 @@ rmapiFreeResourcePrologue
     {
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_FREE_DIAG P04 client=0x%x resource=0x%x class=0x%x disabled=%u status=0x%x\n",
+            pRmFreeParams->hClient, pResourceRef->hResource,
+            pResourceRef->externalClassId, pResourceRef->pClient->bDisabled,
+            tmpStatus);
+        return tmpStatus;
+    }
+    tmpStatus = clientPrepareCpuUnmapsChecked(pResourceRef->pClient,
+        &checkedContext, pRmFreeParams->pLockInfo);
+    if (tmpStatus != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FREE_DIAG P04C client=0x%x resource=0x%x class=0x%x disabled=%u status=0x%x\n",
             pRmFreeParams->hClient, pResourceRef->hResource,
             pResourceRef->externalClassId, pResourceRef->pClient->bDisabled,
             tmpStatus);

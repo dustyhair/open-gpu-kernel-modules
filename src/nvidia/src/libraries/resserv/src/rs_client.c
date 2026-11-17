@@ -952,6 +952,51 @@ clientUnmapMemory_IMPL
     return status;
 }
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
+/* Preserve the mapping and its native tokens until the real unmap succeeds. */
+NV_STATUS
+clientUnmapMemoryChecked
+(
+    RsClient *pClient,
+    RsResourceRef *pResourceRef,
+    RS_LOCK_INFO *pLockInfo,
+    RsCpuMapping **ppCpuMapping,
+    API_SECURITY_INFO *pSecInfo
+)
+{
+    NV_STATUS status;
+    CALL_CONTEXT callContext;
+    CALL_CONTEXT *pOldContext = NULL;
+    RsCpuMapping *pCpuMapping;
+
+    if (ppCpuMapping == NULL || (pCpuMapping = *ppCpuMapping) == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    portMemSet(&callContext, 0, sizeof(callContext));
+    callContext.pClient = pClient;
+    callContext.pResourceRef = pResourceRef;
+    callContext.pLockInfo = pLockInfo;
+    if (pSecInfo != NULL)
+        callContext.secInfo = *pSecInfo;
+
+    NV_ASSERT_OK_OR_RETURN(resservSwapTlsCallContext(&pOldContext, &callContext));
+    status = resUnmap(pResourceRef->pResource, &callContext, pCpuMapping);
+    NV_ASSERT_OK(resservRestoreTlsCallContext(pOldContext));
+
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "checked cpu unmap retained client 0x%x resource 0x%x status 0x%x\n",
+            pClient->hClient, pResourceRef->hResource, status);
+        return status;
+    }
+
+    refRemoveMapping(pResourceRef, pCpuMapping);
+    *ppCpuMapping = NULL;
+    return NV_OK;
+}
+#endif
+
 NV_STATUS
 clientInterMap_IMPL
 (
@@ -1962,5 +2007,49 @@ NV_STATUS clientPrepareInterUnmapsChecked(RsClient *client, CALL_CONTEXT *contex
     NV_STATUS status = _clientUnmapInterMappingsChecked(client, context, lock);
     if (status != NV_OK) return status;
     return _clientUnmapInterBackRefMappingsChecked(client, context, lock);
+}
+
+NV_STATUS
+clientPrepareCpuUnmapsChecked
+(
+    RsClient *client,
+    CALL_CONTEXT *context,
+    RS_LOCK_INFO *lock
+)
+{
+    RsResourceRef *ref = context->pResourceRef;
+    RsCpuMapping *mapping = listHead(&ref->cpuMappings);
+    RS_CPU_UNMAP_PARAMS params;
+    RS_LOCK_INFO lockInfo;
+    NvBool checked = NV_FALSE;
+    NV_STATUS status;
+
+    if (mapping == NULL)
+        return NV_OK;
+
+    status = memAdmitSysmemCpuUnmapChecked(ref, mapping, &checked);
+    if (status != NV_OK || !checked)
+        return status;
+
+    portMemSet(&params, 0, sizeof(params));
+    portMemSet(&lockInfo, 0, sizeof(lockInfo));
+    params.hClient = client->hClient;
+    params.hDevice = mapping->pContextRef->hResource;
+    params.hMemory = ref->hResource;
+    params.pLinearAddress = mapping->pLinearAddress;
+    params.processId = mapping->processId;
+    params.bTeardown = NV_TRUE;
+    params.flags = mapping->flags;
+    params.pSecInfo = &context->secInfo;
+    params.pLockInfo = &lockInfo;
+    lockInfo.pClient = lock->pClient;
+    lockInfo.state = lock->state;
+    lockInfo.flags = lock->flags | RS_LOCK_FLAGS_NO_CLIENT_LOCK;
+
+    status = serverUnmap(context->pServer, params.hClient,
+                         params.hMemory, &params);
+    if (status != NV_OK)
+        return status;
+    return listCount(&ref->cpuMappings) == 0 ? NV_OK : NV_ERR_INVALID_STATE;
 }
 #endif

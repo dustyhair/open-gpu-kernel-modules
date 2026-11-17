@@ -36,6 +36,8 @@
 #if defined(NV_SUNOS)
 #include "mem_mgr/mem.h"
 #include "rmapi/mapping_list.h"
+NV_STATUS clientUnmapMemoryChecked(RsClient *, RsResourceRef *, RS_LOCK_INFO *,
+                                   RsCpuMapping **, API_SECURITY_INFO *);
 #endif
 #endif
 
@@ -2048,7 +2050,6 @@ serverMap
     RS_LOCK_INFO       *pLockInfo;
     NvU32               releaseFlags = 0;
     LOCK_ACCESS_TYPE    topLockAccess = LOCK_ACCESS_WRITE;
-
     pLockInfo = pParams->pLockInfo;
     NV_ASSERT_OR_GOTO(pLockInfo != NULL, done);
 
@@ -2174,6 +2175,9 @@ serverUnmap
     RS_LOCK_INFO       *pLockInfo;
     NvU32               releaseFlags = 0;
     LOCK_ACCESS_TYPE    topLockAccess = LOCK_ACCESS_WRITE;
+#if defined(NV_SUNOS)
+    NvBool              checkedCpuUnmap = NV_FALSE;
+#endif
 
     pLockInfo = pParams->pLockInfo;
     NV_ASSERT_OR_GOTO(pLockInfo != NULL, done);
@@ -2227,7 +2231,21 @@ serverUnmap
     if (status != NV_OK)
         goto done;
 
-    status = clientUnmapMemory(pClient, pResourceRef, pLockInfo, &pCpuMapping, pParams->pSecInfo);
+#if defined(NV_SUNOS)
+    if (pParams->bTeardown)
+    {
+        status = memAdmitSysmemCpuUnmapChecked(pResourceRef, pCpuMapping,
+                                                &checkedCpuUnmap);
+        if (status != NV_OK)
+            goto done;
+    }
+    if (checkedCpuUnmap)
+        status = clientUnmapMemoryChecked(pClient, pResourceRef, pLockInfo,
+                                         &pCpuMapping, pParams->pSecInfo);
+    else
+#endif
+        status = clientUnmapMemory(pClient, pResourceRef, pLockInfo,
+                                   &pCpuMapping, pParams->pSecInfo);
 
 done:
     serverUnmap_Epilogue(pServer, pParams);
