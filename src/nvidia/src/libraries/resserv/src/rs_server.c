@@ -2422,15 +2422,24 @@ serverInterMap
         if (status != NV_OK) goto done;
         bMappingAdded = bCheckedPrelinked = NV_TRUE;
         pMapping->flags = pParams->flags; pMapping->flags2 = pParams->flags2;
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_INTERMAP_FLOW I00 mapper=0x%x class=0x%x input=0x%llx checked=0x%llx flags=0x%x len=0x%llx\n",
+            pMapperRef->hResource, pMapperRef->externalClassId,
+            pParams->dmaOffset, checkedMapKey, pParams->flags,
+            pParams->length);
     }
 #endif
     status = clientInterMap(pClient, pMapperRef, pMappableRef, pParams);
 #if defined(NV_SUNOS) && !RS_STANDALONE
     if (bCheckedPrelinked)
     {
-        NvU64 finalMapKey;
+        NvU64 finalMapKey = checkedMapKey;
         NV_STATUS finalStatus = virtmemCheckedMapFinalKey(pMapperRef,
                                                            &finalMapKey);
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_INTERMAP_FLOW I01 mapper=0x%x status=0x%x output=0x%llx checked=0x%llx finalstatus=0x%x final=0x%llx\n",
+            pMapperRef->hResource, status, pParams->dmaOffset,
+            checkedMapKey, finalStatus, finalMapKey);
         if (finalStatus == NV_OK && finalMapKey != checkedMapKey)
         {
             NV_STATUS moveStatus = _serverMoveCheckedInterMapping(pMapperRef,
