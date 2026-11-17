@@ -1262,7 +1262,20 @@ NV_STATUS virtmemCheckedMapKey(RsResourceRef *ref, NvU64 offset, NvU32 flags,
     }
     if (memory->bRpcAlloc &&
         !_virtmemWatchdogHybridMapperChecked(ref, offset, flags))
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_MAP40_DIAG G01 client=0x%x mapper=0x%x class=0x%x parent=0x%x hvas=0x%x rpc=%u addrspace=%u size=0x%llx split=%u gsp=%u offset=0x%llx flags=0x%x fixed=%u\n",
+            ref->pClient != NULL ? ref->pClient->hClient : 0,
+            ref->hResource, ref->externalClassId,
+            ref->pParentRef != NULL ? ref->pParentRef->hResource : 0,
+            vm->hVASpace, memory->bRpcAlloc,
+            memory->pMemDesc->_addressSpace,
+            memory->pMemDesc->Size,
+            gpuIsSplitVasManagementServerClientRmEnabled(memory->pGpu),
+            IS_GSP_CLIENT(memory->pGpu), offset, flags,
+            FLD_TEST_DRF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE, flags));
         return NV_ERR_NOT_SUPPORTED;
+    }
     if (memory->bRpcAlloc)
     {
         *key = ILLUMOS_WATCHDOG_PENDING_KEY;

@@ -2464,6 +2464,20 @@ serverInterMap
 #if defined(NV_SUNOS) && !RS_STANDALONE
     if (virtmemSelectedMapperChecked(pMapperRef))
     {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_MAP40_DIAG G00 client=0x%x mapper=0x%x mclass=0x%x mparent=0x%x source=0x%x sclass=0x%x sparent=0x%x context=0x%x cclass=0x%x cparent=0x%x offset=0x%llx length=0x%llx flags=0x%x flags2=0x%x\n",
+            pClient->hClient,
+            pMapperRef->hResource, pMapperRef->externalClassId,
+            pMapperRef->pParentRef != NULL ?
+                pMapperRef->pParentRef->hResource : 0,
+            pMappableRef->hResource, pMappableRef->externalClassId,
+            pMappableRef->pParentRef != NULL ?
+                pMappableRef->pParentRef->hResource : 0,
+            pContextRef->hResource, pContextRef->externalClassId,
+            pContextRef->pParentRef != NULL ?
+                pContextRef->pParentRef->hResource : 0,
+            pParams->dmaOffset, pParams->length,
+            pParams->flags, pParams->flags2);
         NV_ASSERT_OK_OR_GOTO(status,
             virtmemCheckedMapKey(pMapperRef, pParams->dmaOffset,
                                  pParams->flags, &checkedMapKey), done);
