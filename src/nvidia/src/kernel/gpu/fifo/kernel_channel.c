@@ -1340,6 +1340,30 @@ NV_STATUS kchannelAdmitVaRetireChecked(RsClient *client, OBJGPU *gpu, OBJVASPACE
     }
     return NV_OK;
 }
+
+static void
+_kchannelGoldenDiagRef(NvU32 slot, RsResourceRef *dep)
+{
+    if (dep == NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_GOLDEN_DIAG C02 slot=%u present=0\n", slot);
+        return;
+    }
+
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_GOLDEN_DIAG C02 slot=%u present=1 handle=0x%x "
+        "external=0x%x internal=0x%x cpu=%u back=%u child=%u "
+        "dep=%u depback=%u sharepol=%u\n",
+        slot, dep->hResource, dep->externalClassId, dep->internalClassId,
+        (NvU32)listCount(&dep->cpuMappings),
+        (NvU32)listCount(&dep->backRefs),
+        (NvU32)multimapCountItems(&dep->childRefMap),
+        (NvU32)multimapCountItems(&dep->depRefMap),
+        (NvU32)multimapCountItems(&dep->depBackRefMap),
+        (NvU32)listCount(&dep->sharePolicyList));
+}
+
 NV_STATUS kchannelPrepareFreeRetireChecked(RsResourceRef *ref)
 {
     KernelChannel *channel = dynamicCast(ref->pResource, KernelChannel);
@@ -1352,8 +1376,16 @@ NV_STATUS kchannelPrepareFreeRetireChecked(RsResourceRef *ref)
     if (channel->pKernelChannelGroupApi != NULL &&
         channel->pKernelChannelGroupApi->pKernelChannelGroup != NULL)
     {
+        KernelChannelGroupApi *groupApi = channel->pKernelChannelGroupApi;
         KernelChannelGroup *group =
-            channel->pKernelChannelGroupApi->pKernelChannelGroup;
+            groupApi->pKernelChannelGroup;
+        KernelCtxShareApi *ctxApi = channel->pKernelCtxShareApi;
+        KernelGraphicsContext *kgc = NULL;
+        RsResourceRef *vasRef = NULL;
+        NV_STATUS kgcStatus = kgrctxFromKernelChannel(channel, &kgc);
+        NV_STATUS vasStatus = clientGetResourceRef(ref->pClient,
+                                                   channel->hVASpace,
+                                                   &vasRef);
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_GOLDEN_DIAG C00 client=0x%x channel=0x%x group=0x%x "
             "disabled=%u allocated=%u channel_rpcfree=%u group_rpcfree=%u "
@@ -1372,6 +1404,29 @@ NV_STATUS kchannelPrepareFreeRetireChecked(RsResourceRef *ref)
             (NvU32)multimapCountItems(&ref->childRefMap),
             (NvU32)multimapCountItems(&ref->depRefMap),
             (NvU32)multimapCountItems(&ref->depBackRefMap));
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_GOLDEN_DIAG C01 runlist=%u chid=%u subctx=%u vaspace=%u "
+            "runqueue=%u engine=%u gsp=%u hgrctx=0x%x errctx=%u eccctx=%u "
+            "group_share=%u ctxshare=%u ctxshare_data=%u vas_status=0x%x "
+            "kgc_status=0x%x kgc=%u gfid=%u legacy=%u vas_handle=0x%x\n",
+            channel->runlistId, channel->ChID, channel->subctxId,
+            channel->vaSpaceId, channel->runqueue, channel->engineType,
+            channel->bGspOwned, channel->hKernelGraphicsContext,
+            channel->pErrContextMemDesc != NULL,
+            channel->pEccErrContextMemDesc != NULL,
+            serverGetShareRefCount(&g_resServ,
+                staticCast(group, RsShared)),
+            ctxApi != NULL,
+            ctxApi != NULL && ctxApi->pShareData != NULL,
+            vasStatus, kgcStatus, kgc != NULL, group->gfid,
+            group->bLegacyMode, channel->hVASpace);
+        _kchannelGoldenDiagRef(1, RES_GET_REF(groupApi));
+        _kchannelGoldenDiagRef(2,
+            (vasStatus == NV_OK) ? vasRef : NULL);
+        _kchannelGoldenDiagRef(3,
+            ctxApi != NULL ? RES_GET_REF(ctxApi) : NULL);
+        _kchannelGoldenDiagRef(4,
+            (kgcStatus == NV_OK && kgc != NULL) ? RES_GET_REF(kgc) : NULL);
     }
     /* Existing internally allocated-group teardown discards a nested FREE
      * status. Descendant remote FREE migration is a separate required route. */

@@ -37,6 +37,7 @@
 #include "kernel/rmapi/rmapi_utils.h"
 #include "kernel/core/locks.h"
 #include "kernel/gpu/mem_sys/kern_mem_sys.h"
+#include "kernel/mem_mgr/mem.h"
 #include "kernel/mem_mgr/gpu_vaspace.h"
 #include "virtualization/hypervisor/hypervisor.h"
 #include "nvrm_registry.h"
@@ -2593,10 +2594,17 @@ cleanup:
         {
             RmResource *pUserdRm =
                 dynamicCast(pUserdRef->pResource, RmResource);
+            Memory *pUserdMemory =
+                dynamicCast(pUserdRef->pResource, Memory);
+            MEMORY_DESCRIPTOR *pUserdMemDesc =
+                pUserdMemory != NULL ? pUserdMemory->pMemDesc : NULL;
             NV_PRINTF(LEVEL_ERROR,
                 "RTX615_GOLDEN_DIAG G01 client=0x%x userd=0x%x "
                 "external=0x%x internal=0x%x rpcfree=%u cpu=%u back=%u "
-                "child=%u dep=%u depback=%u sharepol=%u\n",
+                "child=%u dep=%u depback=%u sharepol=%u memory=%u "
+                "constructed=%u registered=%u rpcalloc=%u owner=%u "
+                "memdesc=%u allocated=%u refcount=%u address=%u "
+                "parent=%u memdata=%u iommu=%u size=0x%llx\n",
                 hClientId, pUserdRef->hResource,
                 pUserdRef->externalClassId, pUserdRef->internalClassId,
                 pUserdRm != NULL ? pUserdRm->bRpcFree : 0,
@@ -2605,7 +2613,24 @@ cleanup:
                 (NvU32)multimapCountItems(&pUserdRef->childRefMap),
                 (NvU32)multimapCountItems(&pUserdRef->depRefMap),
                 (NvU32)multimapCountItems(&pUserdRef->depBackRefMap),
-                (NvU32)listCount(&pUserdRef->sharePolicyList));
+                (NvU32)listCount(&pUserdRef->sharePolicyList),
+                pUserdMemory != NULL,
+                pUserdMemory != NULL ? pUserdMemory->bConstructed : 0,
+                pUserdMemory != NULL ? pUserdMemory->bRegisteredWithGsp : 0,
+                pUserdMemory != NULL ? pUserdMemory->bRpcAlloc : 0,
+                pUserdMemory != NULL ? pUserdMemory->isMemDescOwner : 0,
+                pUserdMemDesc != NULL,
+                pUserdMemDesc != NULL ? pUserdMemDesc->Allocated : 0,
+                pUserdMemDesc != NULL ? pUserdMemDesc->RefCount : 0,
+                pUserdMemDesc != NULL ? pUserdMemDesc->_addressSpace : 0,
+                pUserdMemDesc != NULL &&
+                    pUserdMemDesc->_pParentDescriptor != NULL,
+                pUserdMemDesc != NULL &&
+                    memdescGetMemData(pUserdMemDesc) != NULL,
+                pUserdMemDesc != NULL &&
+                    pUserdMemDesc->_pIommuMappings != NULL,
+                (unsigned long long)(pUserdMemDesc != NULL ?
+                    pUserdMemDesc->Size : 0));
         }
         NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(status,
             pRmApi->Free(pRmApi, hClientId, hClientId));
