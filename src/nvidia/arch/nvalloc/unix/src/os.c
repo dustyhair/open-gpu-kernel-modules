@@ -2780,6 +2780,8 @@ cliresCtrlCmdOsUnixExportObjectsToFd_IMPL
     {
         goto done;
     }
+    os_mem_set(exportHandles, 0,
+               sizeof(exportHandles[0]) * pParams->numObjects);
 
     for (i = 0; i < pParams->numObjects; i++)
     {
