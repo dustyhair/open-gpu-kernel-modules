@@ -2285,6 +2285,9 @@ serverInterMap
     NvBool        bClientInterMapped = NV_FALSE;
     NvBool        bMappingAdded = NV_FALSE;
     NvBool        bCheckedPrelinked = NV_FALSE;
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    NvU64         checkedMapKey = 0;
+#endif
 
     NV_ASSERT_OR_RETURN(pLockInfo != NULL, NV_ERR_INVALID_ARGUMENT);
 
@@ -2360,9 +2363,13 @@ serverInterMap
 #if defined(NV_SUNOS) && !RS_STANDALONE
     if (virtmemSelectedMapperChecked(pMapperRef))
     {
+        NV_ASSERT_OK_OR_GOTO(status,
+            virtmemCheckedMapKey(pMapperRef, pParams->dmaOffset,
+                                 pParams->flags, &checkedMapKey), done);
         NV_ASSERT_OK_OR_GOTO(status, refCreateInterMapping(pMapperRef, &pMapping), done);
         pMapping->size = pParams->length;
-        status = refAddInterMapping(pMapperRef, pMappableRef, pParams->dmaOffset, pContextRef, pMapping);
+        status = refAddInterMapping(pMapperRef, pMappableRef, checkedMapKey,
+                                    pContextRef, pMapping);
         if (status != NV_OK) goto done;
         bMappingAdded = bCheckedPrelinked = NV_TRUE;
         pMapping->flags = pParams->flags; pMapping->flags2 = pParams->flags2;
@@ -2373,7 +2380,16 @@ serverInterMap
         goto done;
     bClientInterMapped = NV_TRUE;
 
-    if (bCheckedPrelinked) goto done;
+    if (bCheckedPrelinked)
+    {
+        if (pParams->dmaOffset != checkedMapKey)
+        {
+            status = NV_ERR_INVALID_STATE;
+            goto done;
+        }
+        pMapping->pMemDesc = pParams->pMemDesc;
+        goto done;
+    }
     NV_ASSERT_OK_OR_GOTO(status, refCreateInterMapping(pMapperRef, &pMapping), done);
 
     pMapping->size = pParams->length;
@@ -2391,6 +2407,7 @@ done:
 #if defined(NV_SUNOS) && !RS_STANDALONE
     if (status != NV_OK && bCheckedPrelinked &&
         virtmemKeepFailedInterMapChecked(pMapperRef, pParams->dmaOffset,
+            pParams->flags,
             ((RS_INTER_MAP_PRIVATE *)pParams->pPrivate)->gpuMask))
     {
         /* Actual CLI/subdescriptor and RS reference graph are still owners. */

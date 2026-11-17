@@ -184,10 +184,12 @@ NvBool              CliGetDmaMappingInfo            (RsClient *, NvHandle, NvHan
 #if defined(NV_SUNOS)
 enum { VMM_PHASE_PREPARED=1, VMM_PHASE_MAP_SENT, VMM_PHASE_MAPPED,
        VMM_PHASE_UNMAP_SENT, VMM_PHASE_REMOTE_UNMAPPED, VMM_PHASE_VIEW_RELEASED,
-       VMM_PHASE_INVALID_VIEW, VMM_PHASE_ADDRESS_UNKNOWN };
+       VMM_PHASE_INVALID_VIEW, VMM_PHASE_ADDRESS_UNKNOWN,
+       VMM_PHASE_LOCAL_MAPPED_NO_KERNEL };
 NvBool virtmemCheckedMappingsPending(void);
 NvBool virtmemSelectedMapperChecked(RsResourceRef *);
 NV_STATUS virtmemCheckUseChecked(RsResourceRef *);
-NvBool virtmemKeepFailedInterMapChecked(RsResourceRef *, NvU64, NvU32);
+NV_STATUS virtmemCheckedMapKey(RsResourceRef *, NvU64, NvU32, NvU64 *);
+NvBool virtmemKeepFailedInterMapChecked(RsResourceRef *, NvU64, NvU32, NvU32);
 #endif
 #endif /* _MAPPING_LIST_H_ */
