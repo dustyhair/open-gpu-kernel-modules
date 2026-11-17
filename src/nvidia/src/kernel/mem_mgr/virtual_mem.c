@@ -1355,9 +1355,22 @@ static NV_STATUS _vmmReleaseFbViewChecked(MEMORY_DESCRIPTOR **owner)
 }
 #endif
 
-/* The selected notifier backing is ordinary cached Cache57 sysmem. The
- * Memory resource owns the allocation and MemData; this path owns only one
- * full-range subdescriptor and the local GPU VA mapping. */
+/* Cache57 preserves the requested CPU policy for these two internal buffers:
+ * the push buffer is CPU-uncached and the notifier is CPU-cached.  Both are
+ * explicitly GPU-uncached and P2P-uncached.  The Memory resource owns the
+ * allocation and MemData; this path owns only one range subdescriptor and
+ * the local GPU VA mapping. */
+static NvBool _vmmLocalSysCacheCheck(MEMORY_DESCRIPTOR *desc)
+{
+    NvU32 cpu;
+
+    if (desc == NULL)
+        return NV_FALSE;
+    cpu = memdescGetCpuCacheAttrib(desc);
+    return (cpu == NV_MEMORY_CACHED || cpu == NV_MEMORY_UNCACHED) &&
+        memdescGetGpuCacheAttrib(desc) == NV_MEMORY_UNCACHED &&
+        memdescGetGpuP2PCacheAttrib(desc) == NV_MEMORY_UNCACHED;
+}
 static NV_STATUS _vmmLocalSysRootCheck(MEMORY_DESCRIPTOR *root, OBJGPU *gpu,
                                        NvU32 refs)
 {
@@ -1377,8 +1390,7 @@ static NV_STATUS _vmmLocalSysRootCheck(MEMORY_DESCRIPTOR *root, OBJGPU *gpu,
         memdescGetFlag(root, MEMDESC_FLAGS_CPU_ONLY) ||
         memdescGetFlag(root, MEMDESC_FLAGS_MAP_SYSCOH_OVER_BAR1) ||
         memdescGetFlag(root, MEMDESC_FLAGS_SKIP_IOMMU_MAPPING) ||
-        memdescGetGpuCacheAttrib(root) != NV_MEMORY_CACHED ||
-        memdescGetGpuP2PCacheAttrib(root) != NV_MEMORY_CACHED)
+        !_vmmLocalSysCacheCheck(root))
         return NV_ERR_NOT_SUPPORTED;
     return NV_OK;
 }
@@ -1396,8 +1408,7 @@ static NV_STATUS _vmmLocalSysViewCheck(MEMORY_DESCRIPTOR *view)
         memdescGetDestroyCallbackList(view) != NULL ||
         view->_pInternalMapping != NULL || view->_pStandbyBuffer != NULL ||
         view->bDeferredFree || memdescHasSubDeviceMemDescs(view) ||
-        memdescGetGpuCacheAttrib(view) != NV_MEMORY_CACHED ||
-        memdescGetGpuP2PCacheAttrib(view) != NV_MEMORY_CACHED)
+        !_vmmLocalSysCacheCheck(view))
         return NV_ERR_NOT_SUPPORTED;
     return _vmmLocalSysRootCheck(root, view->pGpu, 2);
 }
@@ -1654,7 +1665,7 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
 
     if (status != NV_OK) return status;
     NV_PRINTF(LEVEL_ERROR,
-        "RTX615_SYSMEM_MAP L01 dest_rpc=%u dest_desc=%u dest_as=%u dest_alloc=%u dest_ref=%u dest_parent=%u dest_size=0x%llx src=%u src_same=%u src_reg=%u src_rpc=%u src_ctor=%u src_ref=%u src_hw=%u src_kva=%u root_gpu_same=%u root_size=0x%llx root_status=0x%x flags=0x%x flags2=0x%x off=0x%llx len=0x%llx dma=0x%llx list=%u\n",
+        "RTX615_SYSMEM_MAP L01 dest_rpc=%u dest_desc=%u dest_as=%u dest_alloc=%u dest_ref=%u dest_parent=%u dest_size=0x%llx src=%u src_same=%u src_reg=%u src_rpc=%u src_ctor=%u src_ref=%u src_hw=%u src_kva=%u root_gpu_same=%u root_size=0x%llx root_cpu=%u root_gpu=%u root_p2p=%u root_status=0x%x flags=0x%x flags2=0x%x off=0x%llx len=0x%llx dma=0x%llx list=%u\n",
         memory->bRpcAlloc, memory->pMemDesc != NULL,
         memory->pMemDesc != NULL ? memory->pMemDesc->_addressSpace : 0,
         memory->pMemDesc != NULL ? memory->pMemDesc->Allocated : 0,
@@ -1669,7 +1680,11 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         source != NULL && source->pHwResource != NULL,
         source != NULL && source->KernelVAddr != NvP64_NULL,
         root != NULL && root->pGpu == p->pGpu,
-        root != NULL ? root->Size : 0, rootStatus, p->flags, p->flags2,
+        root != NULL ? root->Size : 0,
+        root != NULL ? memdescGetCpuCacheAttrib(root) : 0,
+        root != NULL ? memdescGetGpuCacheAttrib(root) : 0,
+        root != NULL ? memdescGetGpuP2PCacheAttrib(root) : 0,
+        rootStatus, p->flags, p->flags2,
         p->offset, p->length, *p->pDmaOffset,
         vm->pDmaMappingList != NULL);
     if (memory->bRpcAlloc || memory->pMemDesc == NULL ||
