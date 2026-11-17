@@ -146,6 +146,13 @@ dmaAllocMap_IMPL
         // Otherwise the offset is relative to the target virtual allocation.
         vaddr = baseVirtAddr + pDmaMappingInfo->DmaOffset;
     }
+#if defined(NV_SUNOS)
+    if (memdescGetAddressSpace(pDmaMappingInfo->pMemDesc) == ADDR_FBMEM)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FBMAP_DMA D00 fixed=%u base=0x%llx size=0x%llx vaddr=0x%llx\n",
+            FLD_TEST_DRF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE,
+                pDmaMappingInfo->Flags), baseVirtAddr, virtSize, vaddr);
+#endif
 
     //
     // Check the result is within the bounds of the target virtual allocation.
@@ -176,6 +183,12 @@ dmaAllocMap_IMPL
         swizzId = ref.pKernelMIGGpuInstance->swizzId;
     }
 
+#if defined(NV_SUNOS)
+    if (memdescGetAddressSpace(pDmaMappingInfo->pMemDesc) == ADDR_FBMEM)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FBMAP_DMA D01 hal-call vaddr=0x%llx flags=0x%x flags2=0x%x\n",
+            vaddr, dmaAllocMapFlag, dmaAllocMapFlag2);
+#endif
     status = dmaAllocMapping_HAL(pGpu,
                                  pDma,
                                  pVAS,
@@ -185,6 +198,12 @@ dmaAllocMap_IMPL
                                  dmaAllocMapFlag2,
                                  &mapInfo,
                                  swizzId);
+#if defined(NV_SUNOS)
+    if (memdescGetAddressSpace(pDmaMappingInfo->pMemDesc) == ADDR_FBMEM)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_FBMAP_DMA D02 hal-return status=0x%x vaddr=0x%llx\n",
+            status, vaddr);
+#endif
 
     if (status == NV_OK)
     {

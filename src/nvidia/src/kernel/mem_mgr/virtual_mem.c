@@ -1614,8 +1614,14 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
         memory->bRpcAlloc, *p->pDmaOffset, p->length);
     status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
         p->hBroadcastDevice, vm->hVASpace, &scope);
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F05A vaspace status=0x%x scope=%u\n",
+        status, scope != NULL);
     if (status != NV_OK) return status;
     status = intermapCreateDmaMapping(RES_GET_CLIENT(vm), vm, &map, p->flags, p->flags2);
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F05B owner-create status=0x%x map=%u\n",
+        status, map != NULL);
     if (status != NV_OK) return status;
     /* Build and validate the borrowed view before publishing ownership. */
     map->DmaOffset = *p->pDmaOffset; map->checkedLength = p->length;
@@ -1623,8 +1629,13 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
     map->checkedPhase = VMM_PHASE_PREPARED;
     map->checkedAddressSpace = ADDR_FBMEM;
     status = memdescCreateSubMem(&map->pMemDesc, root, p->pGpu, 0, p->length);
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F05C view-create status=0x%x view=%u\n",
+        status, map->pMemDesc != NULL);
     if (status != NV_OK) { intermapFreeDmaMapping(map); return status; }
     status = _vmmFbViewCheck(map->pMemDesc);
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F05D view-check status=0x%x\n", status);
     if (status != NV_OK) {
         memdescDestroy(map->pMemDesc); map->pMemDesc = NULL;
         intermapFreeDmaMapping(map); return status;
@@ -1633,6 +1644,8 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
      * A failed or uncertain local map therefore remains reachable and pins
      * client/device teardown rather than freeing backing behind GPU state. */
     status = intermapRegisterDmaMapping(RES_GET_CLIENT(vm), vm, map, map->DmaOffset, p->gpuMask);
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F05E owner-register status=0x%x\n", status);
     if (status != NV_OK) {
         memdescDestroy(map->pMemDesc); map->pMemDesc = NULL;
         intermapFreeDmaMapping(map); return status;
@@ -1640,7 +1653,14 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
     portAtomicIncrementU32(&vmmCheckedMappings);
     ++((nv_priv_t *)NV_GET_NV_PRIV(NV_GET_NV_STATE(p->pGpu)))->vmm_mapping_count;
     map->checkedPhase = VMM_PHASE_MAP_SENT;
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F05F dma-map-call scope=%u map=%u view=%u dma=0x%llx len=0x%llx phase=%u\n",
+        scope != NULL, map != NULL, map->pMemDesc != NULL, map->DmaOffset,
+        map->checkedLength, map->checkedPhase);
     status = dmaAllocMap(p->pGpu, GPU_GET_DMA(p->pGpu), scope, vm, source, map);
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG F05G dma-map-return status=0x%x dma=0x%llx\n",
+        status, map->DmaOffset);
     if (status != NV_OK)
         return status == NV_ERR_GPU_IN_FULLCHIP_RESET ? NV_ERR_INVALID_STATE : status;
     if (map->DmaOffset != *p->pDmaOffset) {
