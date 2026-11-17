@@ -35,6 +35,7 @@
 #include <sys/file.h>
 #include <sys/sunndi.h>
 #include <sys/gfx_private.h>
+#include <sys/pci_cfgacc.h>
 
 static NvBool os_verify_checksum(const NvU8 *pMappedAddr, NvU32 length)
 {
@@ -235,34 +236,42 @@ NV_STATUS NV_API_CALL os_read_file(void *pFile, NvU8 *pBuffer, NvU64 size,
     return os_file_rdwr(UIO_READ, pFile, pBuffer, size, offset);
 }
 
-static int
-os_nvswitch_walk(dev_info_t *dip, void *arg)
-{
-    NvBool *found = arg;
-    int vendor, class;
-
-    vendor = ddi_prop_get_int(DDI_DEV_T_ANY, dip, DDI_PROP_DONTPASS,
-        "vendor-id", -1);
-    class = ddi_prop_get_int(DDI_DEV_T_ANY, dip, DDI_PROP_DONTPASS,
-        "class-code", -1);
-
-    if (vendor == 0x10de && class != -1 &&
-        ((class >> 8) & 0xffff) == ((PCI_CLASS_BRIDGE << 8) | PCI_BRIDGE_OTHER))
-    {
-        *found = NV_TRUE;
-        return DDI_WALK_TERMINATE;
-    }
-
-    return DDI_WALK_CONTINUE;
-}
-
 NvBool NV_API_CALL os_is_nvswitch_present(void)
 {
-    NvBool found = NV_FALSE;
+    NvU32 bus, slot, func;
+    uint16_t bdf;
 
-    ndi_devi_enter(ddi_root_node());
-    ddi_walk_devs(ddi_get_child(ddi_root_node()), os_nvswitch_walk, &found);
-    ndi_devi_exit(ddi_root_node());
+    /*
+     * RM calls this while the driver is in attach(9E).  ddi_walk_devs() is
+     * expressly forbidden from autoconfiguration entry points because its
+     * recursive devinfo locking can deadlock against a concurrent attach.
+     * Linux implements the same query with pci_dev_present().  Use the
+     * illumos x86 config-space accessor here so discovery neither traverses
+     * nor configures the devinfo tree.
+     */
+    for (bus = 0; bus <= 0xff; bus++)
+    {
+        for (slot = 0; slot < 32; slot++)
+        {
+            bdf = PCI_GETBDF(bus, slot, 0);
+            if (pci_cfgacc_get16(NULL, bdf, PCI_CONF_VENID) == 0xffff)
+                continue;
 
-    return found;
+            for (func = 0; func < 8; func++)
+            {
+                bdf = PCI_GETBDF(bus, slot, func);
+                if (pci_cfgacc_get16(NULL, bdf, PCI_CONF_VENID) !=
+                    PCI_VENDOR_ID_NVIDIA)
+                    continue;
+
+                if (pci_cfgacc_get8(NULL, bdf, PCI_CONF_BASCLASS) ==
+                    PCI_CLASS_BRIDGE &&
+                    pci_cfgacc_get8(NULL, bdf, PCI_CONF_SUBCLASS) ==
+                    PCI_BRIDGE_OTHER)
+                    return NV_TRUE;
+            }
+        }
+    }
+
+    return NV_FALSE;
 }
