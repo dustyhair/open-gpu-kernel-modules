@@ -1311,7 +1311,9 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
     Memory *source = dynamicCast(p->pMemoryRef->pResource, Memory);
     NVOS46_PARAMETERS rpc = {0};
     NV_STATUS status = _vmmGpuContract(p->pGpu, memory);
-    NvU64 base, alignment;
+    NvU64 base, alignment, requestedPageSize;
+    NvU32 fixedFlags = DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE);
+    NvU32 pageSizeFlag = DRF_VAL(OS46, _FLAGS, _PAGE_SIZE, p->flags);
     if (status != NV_OK) return status;
     if (source == NULL || dynamicCast(source, VideoMemory) == NULL ||
         source->pMemDesc != root || !source->bRegisteredWithGsp ||
@@ -1319,13 +1321,35 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
         source->pHwResource != NULL || source->KernelVAddr != NvP64_NULL)
         return NV_ERR_NOT_SUPPORTED;
     if (memory->pMemDesc == NULL || memory->pMemDesc->_addressSpace != ADDR_VIRTUAL) return NV_ERR_NOT_SUPPORTED;
+    switch (pageSizeFlag) {
+        case NVOS46_FLAGS_PAGE_SIZE_4KB:
+            requestedPageSize = RM_PAGE_SIZE;
+            break;
+        case NVOS46_FLAGS_PAGE_SIZE_BIG:
+            requestedPageSize = memdescGetPageSize(root, AT_GPU);
+            if (requestedPageSize != RM_PAGE_SIZE_64K &&
+                requestedPageSize != RM_PAGE_SIZE_128K)
+                return NV_ERR_NOT_SUPPORTED;
+            break;
+        case NVOS46_FLAGS_PAGE_SIZE_HUGE:
+            requestedPageSize = RM_PAGE_SIZE_HUGE;
+            break;
+        case NVOS46_FLAGS_PAGE_SIZE_512M:
+            requestedPageSize = RM_PAGE_SIZE_512M;
+            break;
+        default:
+            return NV_ERR_NOT_SUPPORTED;
+    }
+    fixedFlags |= DRF_NUM(OS46, _FLAGS, _PAGE_SIZE, pageSizeFlag);
     base = memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0);
     if (p->pSrcGpu != p->pGpu || p->bSubdeviceHandleProvided || p->bFlaMapping ||
         p->gpuMask != NVBIT(gpuGetInstance(p->pGpu)) ||
-        p->flags != DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE) || p->flags2 != 0 ||
+        p->flags != fixedFlags || p->flags2 != 0 ||
         _vmmFbRootCheck(root, p->pGpu, 1) != NV_OK || p->offset != 0 ||
         p->length != root->Size ||
         p->length == 0 || *p->pDmaOffset > NV_U64_MAX - p->length ||
+        (*p->pDmaOffset & (requestedPageSize - 1)) != 0 ||
+        (p->length & (requestedPageSize - 1)) != 0 ||
         vm->pDmaMappingList != NULL || *p->pDmaOffset < base ||
         p->length > memory->pMemDesc->Size ||
         *p->pDmaOffset - base > memory->pMemDesc->Size - p->length)
