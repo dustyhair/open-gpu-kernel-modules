@@ -1210,6 +1210,14 @@ NV_STATUS virtmemCheckUseChecked(RsResourceRef *ref)
 }
 static NV_STATUS _vmmGpuContract(OBJGPU *gpu, Memory *memory)
 {
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_FBMAP_DIAG G00 write=%u gpu_lock=%u device_lock=%u priv=%u tu102=%u virtual=%u gsp=%u cc=%u zerofb=%u sli=%u rpcalloc=%u split=%u\n",
+        rmapiLockIsWriteOwner(), rmGpuLockIsOwner(),
+        rmDeviceGpuLockIsOwner(gpu->gpuInstance),
+        NV_GET_NV_PRIV(NV_GET_NV_STATE(gpu)) != NULL, IsTU102(gpu),
+        IS_VIRTUAL(gpu), IS_GSP_CLIENT(gpu), gpuIsCCFeatureEnabled(gpu),
+        gpu->pGpuArch->bGpuArchIsZeroFb, IsSLIEnabled(gpu), memory->bRpcAlloc,
+        gpuIsSplitVasManagementServerClientRmEnabled(gpu));
     if (!rmapiLockIsWriteOwner() || (!rmGpuLockIsOwner() &&
         !rmDeviceGpuLockIsOwner(gpu->gpuInstance))) return NV_ERR_INVALID_LOCK_STATE;
     if (NV_GET_NV_PRIV(NV_GET_NV_STATE(gpu)) == NULL) return NV_ERR_INVALID_STATE;
