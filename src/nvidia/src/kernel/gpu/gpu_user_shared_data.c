@@ -23,6 +23,7 @@
 
 #include "gpu/gpu_user_shared_data.h"
 #include "gpu/gpu.h"
+#include "gpu/device/device.h"
 #include "gpu/mem_mgr/mem_mgr.h"
 #include "gpu/subdevice/subdevice.h"
 #include "os/os.h"
