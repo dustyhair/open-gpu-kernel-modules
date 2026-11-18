@@ -1368,9 +1368,12 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
             memory->pHwResource->isVgpuHostAllocated ||
             memory->pHwResource->comprCovg != 0 ||
             memory->pHwResource->ctagOffset != 0 ||
-            FB_HWRESID_CTAGID_VAL_FERMI(hwResId) !=
-                FB_HWRESID_CTAGID_VAL_FERMI(-1) ||
+            hwResId != FB_HWRESID_CTAGID_NUM_FERMI(
+                FB_HWRESID_CTAGID_VAL_FERMI(-1)) ||
             memdescGetHwResId(m) != hwResId ||
+            memory->bRegisteredWithGsp ||
+            !memmgrIsScrubOnFreeEnabled(memoryManager) ||
+            (pma->flags & PMA_ALLOCATE_NO_ZERO) != 0 ||
             !memmgrIsKind_HAL(memoryManager, FB_IS_KIND_ZBC,
                               memdescGetPteKind(m)) ||
             FLD_TEST_DRF(OS32, _ATTR2, _ZBC_SKIP_ZBCREFCOUNT, _YES,

@@ -4,5 +4,7 @@
 #if defined(NV_SUNOS)
 NV_STATUS gpushareddataPrepareFreeChecked(GpuUserSharedData *,
                                           RsResourceRef *, NvBool);
+NV_STATUS gpushareddataCommitFreeChecked(GpuUserSharedData *,
+                                         RsResourceRef *);
 #endif
 

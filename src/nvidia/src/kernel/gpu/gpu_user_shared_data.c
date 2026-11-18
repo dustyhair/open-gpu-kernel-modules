@@ -127,14 +127,66 @@ gpushareddataPrepareFreeChecked
             NV_ERR_INVALID_STATE : status;
     }
 
-    /* Polling is now acknowledged without this wrapper. Metadata detach is
-     * checked and repeatable. Only after it succeeds do we drop the one
-     * wrapper descriptor reference; the GPU-global backing and internal map
-     * remain owned by gpuDestroyRusdMemory(). */
+    /* Polling is now acknowledged without this wrapper. Resource Server has
+     * not installed the destructor TLS context yet, so keep the btree entry,
+     * constructed state, descriptor pointer, and wrapper reference intact.
+     * gpushareddataCommitFreeChecked() consumes them after TLS succeeds. */
+    return NV_OK;
+}
+
+NV_STATUS
+gpushareddataCommitFreeChecked
+(
+    GpuUserSharedData *pData,
+    RsResourceRef *ref
+)
+{
+    Memory *memory;
+    MEMORY_DESCRIPTOR *m;
+    OBJGPU *gpu;
+    NV_STATUS status;
+
+    if (pData == NULL || ref == NULL || ref->pResource == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    memory = staticCast(pData, Memory);
+    m = memory->pMemDesc;
+    gpu = memory->pGpu;
+    if (!rmapiLockIsWriteOwner() || gpu == NULL ||
+        (!rmGpuLockIsOwner() &&
+         !rmDeviceGpuLockIsOwner(gpu->gpuInstance)))
+        return NV_ERR_INVALID_LOCK_STATE;
+    if (!IsTU102(gpu) || IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu) ||
+        ref->externalClassId != RM_USER_SHARED_DATA ||
+        ref->internalClassId != classId(GpuUserSharedData) ||
+        memory->pDevice == NULL || memory->pSubDevice == NULL ||
+        GPU_RES_GET_GPU(memory->pSubDevice) != gpu ||
+        GPU_RES_GET_DEVICE(memory->pSubDevice) != memory->pDevice ||
+        ref->pParentRef != RES_GET_REF(memory->pSubDevice) ||
+        m == NULL || m != gpu->userSharedData.pMemDesc ||
+        m->_addressSpace != ADDR_SYSMEM ||
+        m->_pInternalMapping != gpu->userSharedData.pMapBuffer ||
+        m->_internalMappingRefCount != 1 || m->RefCount != 2 ||
+        m->DupCount != 1 || m->childDescriptorCnt != 0 ||
+        listCount(&ref->cpuMappings) != 0 ||
+        listCount(&ref->backRefs) != 0 ||
+        mapCount(&ref->interMappingContextMap) != 0 ||
+        listCount(&ref->interBackRefsMappable) != 0 ||
+        listCount(&ref->interBackRefsContext) != 0 ||
+        multimapCountItems(&ref->childRefMap) != 0 ||
+        multimapCountItems(&ref->depRefMap) != 0 ||
+        multimapCountItems(&ref->depBackRefMap) != 0 ||
+        !memory->bConstructed || memory->bRegisteredWithGsp ||
+        memory->bRpcAlloc || staticCast(memory, RmResource)->bRpcFree ||
+        memory->pHwResource != NULL || memory->KernelVAddr != NvP64_NULL ||
+        memory->RefCount != 1 || pData->polledDataMask != 0 ||
+        pData->pollingIntervalMs != gpu->userSharedData.defaultPollingIntervalMs)
+        return NV_ERR_NOT_SUPPORTED;
+
     status = memDestructCommonWithDeviceChecked(memory);
     if (status != NV_OK)
         return status;
     memdescRemoveRef(m);
+    memory->pMemDesc = NULL;
     return NV_OK;
 }
 #endif

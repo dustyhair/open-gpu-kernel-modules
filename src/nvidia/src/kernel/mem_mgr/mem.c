@@ -537,7 +537,7 @@ memAdmitSysmemCpuUnmapChecked
          * Leave the Resource Server mapping linked until that reference has
          * actually drained; the later retry performs the checked unmap. */
         if (nativeStatus != NV_OK)
-            return NV_OK;
+            return nativeStatus;
         *checked = NV_TRUE;
         return NV_OK;
     }
@@ -631,6 +631,23 @@ memAdmitSysmemCpuUnmapChecked
 
     *checked = NV_TRUE;
     return NV_OK;
+}
+
+NV_STATUS
+memCommitSysmemFreeAfterTlsChecked
+(
+    RsResourceRef *ref
+)
+{
+    GpuUserSharedData *rusd;
+
+    if (ref == NULL || ref->pResource == NULL ||
+        ref->externalClassId != RM_USER_SHARED_DATA)
+        return NV_OK;
+    rusd = dynamicCast(ref->pResource, GpuUserSharedData);
+    if (rusd == NULL)
+        return NV_ERR_NOT_SUPPORTED;
+    return gpushareddataCommitFreeChecked(rusd, ref);
 }
 
 NV_STATUS memBeginSysmemLifetimeChecked(Memory *memory)

@@ -843,11 +843,17 @@ clientFreeResource_IMPL
     RsResourceRef  *pParentRef = NULL;
     RsResourceRef  *pResourceRef;
     RsResource     *pResource;
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    NvBool          wasPending;
+#endif
 
     pResourceRef = mapFind(&pClient->resourceMap, pParams->hResource);
     if (pResourceRef == NULL)
         return NV_ERR_OBJECT_NOT_FOUND;
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    wasPending = refPendingFree(pResourceRef, pClient);
+#endif
     if (refPendingFree(pResourceRef, pClient))
         listRemove(&pClient->pendingFreeList, pResourceRef);
 
@@ -867,8 +873,30 @@ clientFreeResource_IMPL
     if (pParams->pSecInfo != NULL)
         callContext.secInfo = *pParams->pSecInfo;
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    status = resservSwapTlsCallContext(&pOldContext, &callContext);
+    if (status != NV_OK)
+    {
+        if (wasPending && !refPendingFree(pResourceRef, pClient))
+            listPrependExisting(&pClient->pendingFreeList, pResourceRef);
+        return status;
+    }
+#else
     NV_ASSERT_OK_OR_GOTO(status,
         resservSwapTlsCallContext(&pOldContext, &callContext), done);
+#endif
+
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    status = memCommitSysmemFreeAfterTlsChecked(pResourceRef);
+    if (status != NV_OK)
+    {
+        NV_ASSERT_OK(resservRestoreTlsCallContext(pOldContext));
+        pOldContext = NULL;
+        if (wasPending && !refPendingFree(pResourceRef, pClient))
+            listPrependExisting(&pClient->pendingFreeList, pResourceRef);
+        return status;
+    }
+#endif
 
     resSetFreeParams(pResource, &callContext, pParams);
 

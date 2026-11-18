@@ -19,6 +19,7 @@ NV_STATUS memCheckSysmemClientFreeChecked(NvHandle);
 NV_STATUS memCheckSysmemAncestorFreeChecked(NvHandle, NvHandle);
 NV_STATUS memCheckSysmemUseChecked(RsResourceRef *);
 NV_STATUS memAdmitSysmemCpuUnmapChecked(RsResourceRef *, RsCpuMapping *, NvBool *);
+NV_STATUS memCommitSysmemFreeAfterTlsChecked(RsResourceRef *);
 void memCommitSysmemResourceChecked(RsResourceRef *);
 NV_STATUS memAbortSysmemResourceChecked(RsResourceRef *, NvBool *);
 NV_STATUS memDestructCommonWithDeviceChecked(Memory *);
