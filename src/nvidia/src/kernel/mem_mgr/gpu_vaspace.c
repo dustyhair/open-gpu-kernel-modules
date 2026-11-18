@@ -2141,23 +2141,57 @@ gvaspaceUnmapLeafChecked
     if (gpumgrGetBcEnabledStatus(pGpu) ||
         pVAS->gpuMask != NVBIT(pGpu->gpuInstance) ||
         (pGVAS->flags & (VASPACE_FLAGS_SPARSIFIED | VASPACE_FLAGS_FLA)) != 0)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE47 G00 stage=vas bc=%u mask=0x%x expected=0x%x "
+            "flags=0x%x\n", gpumgrGetBcEnabledStatus(pGpu),
+            pVAS->gpuMask, NVBIT(pGpu->gpuInstance), pGVAS->flags);
         return NV_ERR_NOT_SUPPORTED;
+    }
 
     pMemBlock = pGVAS->pHeap->eheapGetBlock(pGVAS->pHeap, vaLo, 0);
     if (pMemBlock == NULL || vaHi > pMemBlock->end || pMemBlock->pData == NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE47 G00 stage=block present=%u data=%u lo=0x%llx "
+            "hi=0x%llx end=0x%llx\n", pMemBlock != NULL,
+            pMemBlock != NULL && pMemBlock->pData != NULL, vaLo, vaHi,
+            pMemBlock != NULL ? pMemBlock->end : 0);
         return NV_ERR_INVALID_ARGUMENT;
+    }
     pVASBlock = (GVAS_BLOCK *)pMemBlock->pData;
     if (pVASBlock->flags.bSparse || pVASBlock->pMapTree == NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE47 G00 stage=maptree sparse=%u tree=%u\n",
+            pVASBlock->flags.bSparse, pVASBlock->pMapTree != NULL);
         return NV_ERR_NOT_SUPPORTED;
+    }
 
     gpuMask = NVBIT(pGpu->gpuInstance);
     status = btreeSearch(vaLo, (NODE **)&pMapNode,
                          &pVASBlock->pMapTree->node);
     if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE47 G00 stage=search status=0x%x lo=0x%llx\n",
+            status, vaLo);
         return status;
+    }
     if (pMapNode == NULL || pMapNode->node.keyStart != vaLo ||
         pMapNode->node.keyEnd != vaHi || pMapNode->gpuMask != gpuMask)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE47 G00 stage=node present=%u start=0x%llx "
+            "end=0x%llx mask=0x%x expected_start=0x%llx "
+            "expected_end=0x%llx expected_mask=0x%x\n",
+            pMapNode != NULL,
+            pMapNode != NULL ? pMapNode->node.keyStart : 0,
+            pMapNode != NULL ? pMapNode->node.keyEnd : 0,
+            pMapNode != NULL ? pMapNode->gpuMask : 0,
+            vaLo, vaHi, gpuMask);
         return NV_ERR_NOT_SUPPORTED;
+    }
 
     if (!*pPteComplete)
     {
@@ -2168,7 +2202,14 @@ gvaspaceUnmapLeafChecked
         pLevelFmt = mmuFmtFindLevelWithPageShift(pGpuState->pFmt->pRoot,
                                                  BIT_IDX_64(pageSize));
         if (pLevelFmt == NULL || pLevelFmt->numSubLevels != 0)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE47 G00 stage=level present=%u sublevels=%u "
+                "page=0x%llx\n", pLevelFmt != NULL,
+                pLevelFmt != NULL ? pLevelFmt->numSubLevels : 0,
+                pageSize);
             return NV_ERR_NOT_SUPPORTED;
+        }
         status = gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock,
                                             &userCtx);
         if (status != NV_OK)

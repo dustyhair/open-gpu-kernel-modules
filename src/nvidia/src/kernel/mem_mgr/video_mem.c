@@ -1314,6 +1314,13 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
     VIDMEM_REJECT(6, m == NULL);
     VIDMEM_REJECT(7, m->_addressSpace != ADDR_FBMEM);
     VIDMEM_REJECT(8, m->Allocated != 0);
+    if (m->RefCount != 1)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE47 V13 client=0x%x resource=0x%x memref=%u "
+            "dup=%u childdesc=%u parent=%u\n",
+            ref->pClient->hClient, ref->hResource, m->RefCount,
+            m->DupCount, m->childDescriptorCnt,
+            m->_pParentDescriptor != NULL);
     VIDMEM_REJECT(9, m->RefCount != 1);
     VIDMEM_REJECT(10, m->childDescriptorCnt != 0);
     VIDMEM_REJECT(11, m->_pParentDescriptor != NULL);

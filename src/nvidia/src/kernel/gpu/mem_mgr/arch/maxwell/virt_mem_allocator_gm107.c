@@ -1638,6 +1638,19 @@ dmaFreeMapping_GM107
                     memdescGetCpuCacheAttrib(pTempMemDesc) ==
                         NV_MEMORY_CACHED;
 
+                NV_PRINTF(LEVEL_ERROR,
+                    "RTX615_CACHE47 C00 flags=0x%x flags2=0x%x wc=%u "
+                    "p4k=%u len=0x%llx desc=0x%llx page=0x%llx "
+                    "off=0x%llx map=0x%llx va=0x%llx lo=0x%llx "
+                    "hi=0x%llx complete=%u ledger=%u uncertain=%u tlb=%u\n",
+                    pMapping->Flags, pMapping->Flags2, wcMapping,
+                    page4kMapping, pMapping->checkedLength,
+                    pTempMemDesc->Size, pageSize, pageOffset, mapLength,
+                    vAddr, vaLo, vaHi, pMapping->checkedPteWriteComplete,
+                    pMapping->checkedVasLedgerRemoved,
+                    pMapping->checkedPteWriteUncertain,
+                    pMapping->checkedTlbInvalidated);
+
                 if (pGVAS == NULL || p2p != NVOS46_FLAGS_P2P_ENABLE_NONE ||
                     (!wcMapping && !page4kMapping) ||
                     pageOffset != 0 || mapLength != pMapping->checkedLength ||
@@ -1655,7 +1668,15 @@ dmaFreeMapping_GM107
                         &pMapping->checkedVasLedgerRemoved,
                         &pMapping->checkedPteWriteUncertain);
                     if (status != NV_OK)
+                    {
+                        NV_PRINTF(LEVEL_ERROR,
+                            "RTX615_CACHE47 C01 stage=leaf status=0x%x "
+                            "complete=%u ledger=%u uncertain=%u\n",
+                            status, pMapping->checkedPteWriteComplete,
+                            pMapping->checkedVasLedgerRemoved,
+                            pMapping->checkedPteWriteUncertain);
                         return status;
+                    }
                 }
 
                 if (!pMapping->checkedTlbInvalidated)
@@ -1666,7 +1687,12 @@ dmaFreeMapping_GM107
                     status = gvaspaceInvalidateTlb(pGVAS, pGpu,
                                                    PTE_DOWNGRADE);
                     if (status != NV_OK)
+                    {
+                        NV_PRINTF(LEVEL_ERROR,
+                            "RTX615_CACHE47 C01 stage=tlb status=0x%x\n",
+                            status);
                         return status;
+                    }
                     pMapping->checkedTlbInvalidated = NV_TRUE;
                 }
             }
