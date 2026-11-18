@@ -160,8 +160,8 @@ mmuWalkFillInvalidChecked
 {
     const MMU_WALK_LEVEL *level;
     MMU_WALK_LEVEL_INST *instance = NULL;
-    NvU32 first, last, progress = 0, i;
-    NvU64 pageSize;
+    NvU32 first, last, progress = 0, i, instanceCount = 0;
+    NvU64 pageSize, cursor, chunkHi;
     NV_STATUS status;
 
     if (walk == NULL || format == NULL || write == NULL || lo > hi ||
@@ -189,58 +189,102 @@ mmuWalkFillInvalidChecked
     level = mmuWalkFindLevel(walk, format);
     if (level == NULL)
         return NV_ERR_INVALID_ARGUMENT;
-    status = btreeSearch(lo, (NODE **)&instance,
-                         (NODE *)level->pInstances);
-    if (status != NV_OK)
+    /*
+     * A mapping may cross adjacent page-table instances. Preflight the full
+     * range before changing the first PTE so that a missing instance, gap or
+     * unsupported entry state cannot leave a preventable partial teardown.
+     */
+    cursor = lo;
+    for (;;)
     {
-        NV_PRINTF(LEVEL_ERROR,
-            "RTX615_CACHE54 W01 search status=0x%x lo=0x%llx hi=0x%llx\n",
-            status, lo, hi);
-        return status;
-    }
-    if (instance == NULL || instance->pMemDesc == NULL ||
-        instance->pStateTracker == NULL || hi > instance->node.keyEnd)
-    {
-        NV_PRINTF(LEVEL_ERROR,
-            "RTX615_CACHE54 W02 instance=%u memdesc=%u tracker=%u "
-            "lo=0x%llx hi=0x%llx end=0x%llx\n",
-            instance != NULL,
-            instance != NULL && instance->pMemDesc != NULL,
-            instance != NULL && instance->pStateTracker != NULL,
-            lo, hi, instance != NULL ? instance->node.keyEnd : 0);
-        return NV_ERR_NOT_SUPPORTED;
-    }
-    first = mmuFmtVirtAddrToEntryIndex(format, lo);
-    last = mmuFmtVirtAddrToEntryIndex(format, hi);
-    if (first > last || last == NV_U32_MAX ||
-        (NvU64)last + 1 > instance->memSize / format->entrySize)
-        return NV_ERR_INVALID_ARGUMENT;
-    for (i = first; i <= last; ++i) {
-        MMU_ENTRY_STATE state = mmuWalkGetEntryState(instance, i);
-        if (state != MMU_ENTRY_STATE_IS_PTE &&
-            state != MMU_ENTRY_STATE_INVALID)
+        instance = NULL;
+        status = btreeSearch(cursor, (NODE **)&instance,
+                             (NODE *)level->pInstances);
+        if (status != NV_OK)
         {
             NV_PRINTF(LEVEL_ERROR,
-                "RTX615_CACHE54 W03 state index=%u first=%u last=%u "
-                "state=%u lo=0x%llx hi=0x%llx\n",
-                i, first, last, state, lo, hi);
+                "RTX615_CACHE55 W01 search status=0x%x cursor=0x%llx "
+                "lo=0x%llx hi=0x%llx\n", status, cursor, lo, hi);
+            return status;
+        }
+        if (instance == NULL || instance->pMemDesc == NULL ||
+            instance->pStateTracker == NULL ||
+            cursor < instance->node.keyStart || cursor > instance->node.keyEnd)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE55 W02 instance=%u memdesc=%u tracker=%u "
+                "cursor=0x%llx start=0x%llx end=0x%llx hi=0x%llx\n",
+                instance != NULL,
+                instance != NULL && instance->pMemDesc != NULL,
+                instance != NULL && instance->pStateTracker != NULL,
+                cursor, instance != NULL ? instance->node.keyStart : 0,
+                instance != NULL ? instance->node.keyEnd : 0, hi);
             return NV_ERR_NOT_SUPPORTED;
         }
+        chunkHi = NV_MIN(hi, instance->node.keyEnd);
+        first = mmuFmtVirtAddrToEntryIndex(format, cursor);
+        last = mmuFmtVirtAddrToEntryIndex(format, chunkHi);
+        if (first > last || last == NV_U32_MAX ||
+            (NvU64)last + 1 > instance->memSize / format->entrySize)
+            return NV_ERR_INVALID_ARGUMENT;
+        for (i = first; i <= last; ++i)
+        {
+            MMU_ENTRY_STATE state = mmuWalkGetEntryState(instance, i);
+            if (state != MMU_ENTRY_STATE_IS_PTE &&
+                state != MMU_ENTRY_STATE_INVALID)
+            {
+                NV_PRINTF(LEVEL_ERROR,
+                    "RTX615_CACHE55 W03 state index=%u first=%u last=%u "
+                    "state=%u cursor=0x%llx chunk=0x%llx hi=0x%llx\n",
+                    i, first, last, state, cursor, chunkHi, hi);
+                return NV_ERR_NOT_SUPPORTED;
+            }
+        }
+        ++instanceCount;
+        if (chunkHi == hi)
+            break;
+        if (chunkHi == NV_U64_MAX)
+            return NV_ERR_INVALID_ARGUMENT;
+        cursor = chunkHi + 1;
     }
-    status = write(walk->pUserCtx, format, instance->pMemDesc,
-                   first, last, &progress);
-    if (status != NV_OK)
+
+    cursor = lo;
+    for (;;)
     {
-        NV_PRINTF(LEVEL_ERROR,
-            "RTX615_CACHE54 W04 writer status=0x%x first=%u last=%u "
-            "progress=%u expected=%u lo=0x%llx hi=0x%llx\n",
-            status, first, last, progress, last - first + 1, lo, hi);
-        return status;
+        instance = NULL;
+        status = btreeSearch(cursor, (NODE **)&instance,
+                             (NODE *)level->pInstances);
+        if (status != NV_OK || instance == NULL)
+            return status != NV_OK ? status : NV_ERR_INVALID_STATE;
+        chunkHi = NV_MIN(hi, instance->node.keyEnd);
+        first = mmuFmtVirtAddrToEntryIndex(format, cursor);
+        last = mmuFmtVirtAddrToEntryIndex(format, chunkHi);
+        progress = 0;
+        status = write(walk->pUserCtx, format, instance->pMemDesc,
+                       first, last, &progress);
+        if (status != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE55 W04 writer status=0x%x first=%u last=%u "
+                "progress=%u expected=%u cursor=0x%llx chunk=0x%llx "
+                "hi=0x%llx\n", status, first, last, progress,
+                last - first + 1, cursor, chunkHi, hi);
+            return status;
+        }
+        if (progress != last - first + 1)
+            return NV_ERR_INVALID_STATE;
+        for (i = first; i <= last; ++i)
+            mmuWalkSetEntryState(instance, i, MMU_ENTRY_STATE_INVALID);
+        if (chunkHi == hi)
+            break;
+        cursor = chunkHi + 1;
     }
-    if (progress != last - first + 1)
-        return NV_ERR_INVALID_STATE;
-    for (i = first; i <= last; ++i)
-        mmuWalkSetEntryState(instance, i, MMU_ENTRY_STATE_INVALID);
+    if (instanceCount > 1)
+    {
+        NV_PRINTF(LEVEL_NOTICE,
+            "RTX615_CACHE55 W05 multi-instance count=%u lo=0x%llx hi=0x%llx\n",
+            instanceCount, lo, hi);
+    }
     return NV_OK;
 }
 #endif
