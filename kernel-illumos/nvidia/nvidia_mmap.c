@@ -285,8 +285,9 @@ nv_devmap_sysmem(nv_illumos_file_private_t *nvifp, devmap_cookie_t dhp,
         at->num_pages == 0x40000 / MMU_PAGESIZE) {
         nvidia_pte_t *first = &at->page_table[0];
         nvidia_pte_t *last = &at->page_table[at->num_pages - 1];
-        NV_PRINTF(LEVEL_ERROR,
-            "RTX615_CACHE56 U00 size=0x%llx pages=%u index=%llu len=0x%lx "
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: RTX615_CACHE56 U00 size=0x%llx pages=%u "
+            "index=%llu len=0x%lx "
             "cache=%u iomem=0x%x ready=%u quarantine=%u wc=%u "
             "first_pfn=0x%llx last_pfn=0x%llx "
             "first_primary=%u first_kpm=%u first_known=%u/%u "
