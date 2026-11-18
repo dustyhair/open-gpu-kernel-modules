@@ -896,6 +896,21 @@ clientFreeResource_IMPL
             listPrependExisting(&pClient->pendingFreeList, pResourceRef);
         return status;
     }
+    if (listHead(&pResourceRef->cpuMappings) != NULL)
+    {
+        NvBool checkedMapping = NV_FALSE;
+        status = memAdmitSysmemCpuUnmapChecked(
+            pResourceRef, listHead(&pResourceRef->cpuMappings),
+            &checkedMapping);
+        if (status != NV_OK || checkedMapping)
+        {
+            NV_ASSERT_OK(resservRestoreTlsCallContext(pOldContext));
+            pOldContext = NULL;
+            if (wasPending && !refPendingFree(pResourceRef, pClient))
+                listPrependExisting(&pClient->pendingFreeList, pResourceRef);
+            return status != NV_OK ? status : NV_ERR_STATE_IN_USE;
+        }
+    }
 #endif
 
     resSetFreeParams(pResource, &callContext, pParams);
@@ -1307,6 +1322,12 @@ clientUnmapResourceRefMappings
             NV_PRINTF(LEVEL_ERROR, "hContext: %x at addr " NvP64_fmt "\n",
                     params.hDevice, params.pLinearAddress);
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
+            /* A failed teardown never proves that the native mapping is
+             * gone. Keep the Resource Server record and its tokens for the
+             * checked retry instead of applying the legacy forced remove. */
+            return status;
+#else
             if (pCpuMapping == listHead(&pResourceRef->cpuMappings))
             {
 #if !(RS_STANDALONE_TEST)
@@ -1314,6 +1335,7 @@ clientUnmapResourceRefMappings
 #endif
                 refRemoveMapping(pResourceRef, pCpuMapping);
             }
+#endif
         }
         pCpuMapping = listHead(&pResourceRef->cpuMappings);
     }

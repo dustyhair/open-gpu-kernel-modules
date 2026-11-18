@@ -1575,6 +1575,16 @@ memmgrAllocResources_IMPL
         // flag NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE is set, bad_argument
         // will be passed back from the HAL
         //
+#if defined(NV_SUNOS)
+        /* A retained last-reference ZBC request may already have changed
+         * firmware state. Refuse before entering the HAL call whose caller
+         * marks hardware resources acquired and runs rollback on failure. */
+        if (memmgrZbcReleasePending_GM107(pGpu, pMemoryManager))
+        {
+            status = NV_ERR_STATE_IN_USE;
+            goto failed;
+        }
+#endif
         status = memmgrAllocHwResources(pGpu, pMemoryManager, pFbAllocInfo);
         bAllocedHwRes = NV_TRUE;
 

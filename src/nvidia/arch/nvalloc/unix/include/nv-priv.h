@@ -312,6 +312,7 @@ typedef struct
     NvU32 vmm_mapping_count;
     struct nv_channel_retire *channel_retire;
     struct nv_fb_retire *fb_retire;
+    NvBool zbc_release_pending[8];
     NvBool shutdown_checked;
     NvBool shutdown_terminal;
     NvBool shutdown_bootstrap_attempted;

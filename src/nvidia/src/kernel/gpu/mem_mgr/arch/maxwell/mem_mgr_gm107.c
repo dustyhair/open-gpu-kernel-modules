@@ -38,6 +38,9 @@
 #include "kernel/gpu/mig_mgr/kernel_mig_manager.h"
 #include "platform/sli/sli.h"
 #include "nvrm_registry.h"
+#if defined(NV_SUNOS)
+#include "nv-priv.h"
+#endif
 
 #include "gpu/device/device.h"
 #include "gpu/subdevice/subdevice.h"
@@ -56,12 +59,6 @@
 // statics
 //
 static NV_STATUS memmgrComputeAndSetVgaDisplayMemoryBase_GM107(OBJGPU *, NvU64);
-#if defined(NV_SUNOS)
-/* A lost last-reference acknowledgement can leave firmware false while the
- * host count remains one. Block all new ZBC allocation on that GPU until the
- * same retained owner obtains an unambiguous acknowledgement. */
-static NvBool nvSunosZbcReleasePending[NV_MAX_DEVICES][8];
-#endif
 
 NvU32
 memmgrChooseKindCompressC_GM107
@@ -415,19 +412,6 @@ memmgrAllocHal_GM107
     NvBool              bComprWar            = NV_FALSE;
     const MEMORY_SYSTEM_STATIC_CONFIG *pMemorySystemConfig =
         kmemsysGetStaticConfig(pGpu, pKernelMemorySystem);
-#if defined(NV_SUNOS)
-    NvU32 pendingIndex;
-
-    if (pGpu->gpuInstance >= NV_MAX_DEVICES)
-        return NV_ERR_INVALID_STATE;
-    for (pendingIndex = 0;
-         pendingIndex < NV_ARRAY_ELEMENTS(pMemoryManager->zbcSurfaces);
-         ++pendingIndex)
-    {
-        if (nvSunosZbcReleasePending[pGpu->gpuInstance][pendingIndex])
-            return NV_ERR_STATE_IN_USE;
-    }
-#endif
 
     // get the specified attribute values
     zcullAttr     = DRF_VAL(OS32, _ATTR, _ZCULL, pFbAllocInfo->pageFormat->attr);
@@ -669,6 +653,29 @@ memmgrFreeHal_GM107
 }
 
 #if defined(NV_SUNOS)
+NvBool
+memmgrZbcReleasePending_GM107
+(
+    OBJGPU *pGpu,
+    MemoryManager *pMemoryManager
+)
+{
+    nv_priv_t *device;
+    NvU32 index;
+
+    if (pGpu == NULL || pMemoryManager == NULL ||
+        (device = NV_GET_NV_PRIV(NV_GET_NV_STATE(pGpu))) == NULL)
+        return NV_TRUE;
+    for (index = 0;
+         index < NV_ARRAY_ELEMENTS(pMemoryManager->zbcSurfaces);
+         ++index)
+    {
+        if (device->zbc_release_pending[index])
+            return NV_TRUE;
+    }
+    return NV_FALSE;
+}
+
 NV_STATUS
 memmgrReleaseZbcSurfaceChecked_GM107
 (
@@ -678,12 +685,13 @@ memmgrReleaseZbcSurfaceChecked_GM107
     NvBool release
 )
 {
+    nv_priv_t *device;
     NvU32 zbcTableIndex;
     NV_STATUS status;
 
     if (pGpu == NULL || pMemoryManager == NULL || pFbAllocInfo == NULL ||
         pFbAllocInfo->pageFormat == NULL || IS_VIRTUAL(pGpu) ||
-        pGpu->gpuInstance >= NV_MAX_DEVICES ||
+        (device = NV_GET_NV_PRIV(NV_GET_NV_STATE(pGpu))) == NULL ||
         FLD_TEST_DRF(OS32, _ATTR2, _ZBC_SKIP_ZBCREFCOUNT, _YES,
                      pFbAllocInfo->pageFormat->attr2) ||
         !memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_ZBC,
@@ -712,7 +720,7 @@ memmgrReleaseZbcSurfaceChecked_GM107
      * or ambiguous reply leaves the local count and owner intact for retry. */
     if (pMemoryManager->zbcSurfaces[zbcTableIndex] == 1)
     {
-        nvSunosZbcReleasePending[pGpu->gpuInstance][zbcTableIndex] = NV_TRUE;
+        device->zbc_release_pending[zbcTableIndex] = NV_TRUE;
         status = _memmgrSetZbcReferencedChecked(
             pGpu, pFbAllocInfo->hClient, pFbAllocInfo->hDevice, NV_FALSE);
         if (status != NV_OK)
@@ -720,7 +728,7 @@ memmgrReleaseZbcSurfaceChecked_GM107
                 NV_ERR_INVALID_STATE : status;
     }
     pMemoryManager->zbcSurfaces[zbcTableIndex]--;
-    nvSunosZbcReleasePending[pGpu->gpuInstance][zbcTableIndex] = NV_FALSE;
+    device->zbc_release_pending[zbcTableIndex] = NV_FALSE;
     return NV_OK;
 }
 #endif

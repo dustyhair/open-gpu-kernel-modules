@@ -1333,7 +1333,12 @@ serverFreeResourceTree
             while (clientRefIterNext(pClient, &it))
             {
                 callContext.pResourceRef = it.pResourceRef;
-                clientUnmapResourceRefMappings(pClient, &callContext, pLockInfo);
+                status = clientUnmapResourceRefMappings(
+                    pClient, &callContext, pLockInfo);
+#if defined(NV_SUNOS)
+                if (status != NV_OK)
+                    goto done;
+#endif
             }
         }
 
