@@ -1206,6 +1206,7 @@ typedef struct nv_channel_retire {
     struct nv_channel_retire *next;
     RsResourceRef *ref;
     NvU32 phase;
+    NvBool deferAllocatedGroupFree;
 } NV_CHANNEL_RETIRE;
 enum { NV_CH_DISABLED = 1, NV_CH_IDLED, NV_CH_REMOTE_FREED };
 static volatile NvU32 nvChannelRetireCount;
@@ -1489,8 +1490,12 @@ _kchannelGoldenDiagRef(NvU32 slot, RsResourceRef *dep)
 NV_STATUS kchannelPrepareFreeRetireChecked(RsResourceRef *ref)
 {
     KernelChannel *channel = dynamicCast(ref->pResource, KernelChannel);
+    KernelChannelGroupApi *groupApi;
+    KernelChannelGroup *group;
+    RsResourceRef *groupRef;
     OBJGPU *gpu;
     NV_CHANNEL_RETIRE *record;
+    NvBool deferAllocatedGroupFree;
     NV_STATUS status;
     if (channel == NULL) return NV_OK;
     gpu = GPU_RES_GET_GPU(channel);
@@ -1552,14 +1557,29 @@ NV_STATUS kchannelPrepareFreeRetireChecked(RsResourceRef *ref)
     }
     /* Existing internally allocated-group teardown discards a nested FREE
      * status. Descendant remote FREE migration is a separate required route. */
-    if (channel->pKernelChannelGroupApi == NULL ||
-        channel->pKernelChannelGroupApi->pKernelChannelGroup == NULL ||
-        channel->pKernelChannelGroupApi->pKernelChannelGroup->bAllocatedByRm ||
+    groupApi = channel->pKernelChannelGroupApi;
+    if (groupApi == NULL || groupApi->pKernelChannelGroup == NULL ||
         listCount(&ref->cpuMappings) != 0 || listCount(&ref->backRefs) != 0 ||
         multimapCountItems(&ref->childRefMap) != 0) return NV_ERR_NOT_SUPPORTED;
+    group = groupApi->pKernelChannelGroup;
+    groupRef = RES_GET_REF(groupApi);
+    deferAllocatedGroupFree = group->bAllocatedByRm;
+    /* A legacy channel's RM-allocated one-channel group must be an owned
+     * resource in this same pending-free transaction.  Do not invoke its
+     * fallible Free from the channel's void destructor.  The outer resource
+     * server will process the retained group after the high-priority channel
+     * and propagate the real result. */
+    if (deferAllocatedGroupFree &&
+        (groupRef == NULL || groupRef->pClient != ref->pClient ||
+         !refPendingFree(groupRef, ref->pClient) ||
+         serverGetShareRefCount(&g_resServ,
+             staticCast(group, RsShared)) != 1))
+        return NV_ERR_NOT_SUPPORTED;
     status = _kchannelRetireIdleChecked(ref);
     if (status != NV_OK) return status;
     record = _kchannelRetireRecord(gpu, ref);
+    if (record == NULL) return NV_ERR_INVALID_STATE;
+    record->deferAllocatedGroupFree = deferAllocatedGroupFree;
     if (record->phase < NV_CH_REMOTE_FREED) {
         NV_RM_RPC_FREE(gpu, ref->pClient->hClient, ref->pParentRef->hResource,
                        ref->hResource, status);
@@ -1574,6 +1594,13 @@ static NvBool _kchannelRemoteFreeRetiredChecked(KernelChannel *channel)
 {
     NV_CHANNEL_RETIRE *record = _kchannelRetireRecord(GPU_RES_GET_GPU(channel), RES_GET_REF(channel));
     return record != NULL && record->phase == NV_CH_REMOTE_FREED;
+}
+static NvBool _kchannelDeferAllocatedGroupFreeChecked(KernelChannel *channel)
+{
+    NV_CHANNEL_RETIRE *record =
+        _kchannelRetireRecord(GPU_RES_GET_GPU(channel), RES_GET_REF(channel));
+    return record != NULL && record->phase == NV_CH_REMOTE_FREED &&
+           record->deferAllocatedGroupFree;
 }
 static void _kchannelFinishRetireChecked(KernelChannel *channel)
 {
@@ -1721,10 +1748,23 @@ skipChannelCounterDecrement:;
     // Free the channel group, if we alloced it
     if (pKernelChannelGroup->bAllocatedByRm)
     {
+#if defined(NV_SUNOS)
+        if (_kchannelDeferAllocatedGroupFreeChecked(pKernelChannel))
+        {
+            /* The group remains in the client's pending-free list.  Clearing
+             * this dying channel's borrowed pointer prevents a stale access;
+             * the outer checked free loop owns and frees the group next. */
+            pKernelChannelGroup = NULL;
+            pKernelChannel->pKernelChannelGroupApi = NULL;
+        }
+        else
+#endif
+        {
         pRmApi->Free(pRmApi, hClient,
                      RES_GET_HANDLE(pKernelChannel->pKernelChannelGroupApi));
         pKernelChannelGroup = NULL;
         pKernelChannel->pKernelChannelGroupApi = NULL;
+        }
     }
 
     kchannelFreeHwID_HAL(pGpu, pKernelChannel);
