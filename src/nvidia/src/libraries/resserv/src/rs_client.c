@@ -26,6 +26,7 @@
 #include "resserv/resserv.h"
 #include "resserv/rs_client.h"
 #if defined(NV_SUNOS) && !RS_STANDALONE
+#include "class/cl00de.h"
 #include "mem_mgr/mem.h"
 #include "rmapi/mapping_list.h"
 #endif
@@ -845,6 +846,9 @@ clientFreeResource_IMPL
     RsResource     *pResource;
 #if defined(NV_SUNOS) && !RS_STANDALONE
     NvBool          wasPending;
+    NvBool          diagRusd;
+    NvHandle        diagClient;
+    NvHandle        diagResource;
 #endif
 
     pResourceRef = mapFind(&pClient->resourceMap, pParams->hResource);
@@ -853,6 +857,9 @@ clientFreeResource_IMPL
 
 #if defined(NV_SUNOS) && !RS_STANDALONE
     wasPending = refPendingFree(pResourceRef, pClient);
+    diagRusd = pResourceRef->externalClassId == RM_USER_SHARED_DATA;
+    diagClient = pClient->hClient;
+    diagResource = pResourceRef->hResource;
 #endif
     if (refPendingFree(pResourceRef, pClient))
         listRemove(&pClient->pendingFreeList, pResourceRef);
@@ -939,6 +946,17 @@ clientFreeResource_IMPL
 
     pResourceRef->pResource = NULL;
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    if (diagRusd)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CLEANUP39 R16 client=0x%x resource=0x%x "
+            "object_deleted=1 resource_null=%u tls_match=%u\n",
+            diagClient, diagResource, pResourceRef->pResource == NULL,
+            resservGetTlsCallContext() == &callContext &&
+                callContext.pClient == pClient &&
+                callContext.pResourceRef == pResourceRef);
+#endif
+
     NV_ASSERT_OK(resservRestoreTlsCallContext(pOldContext));
 
 done:
@@ -957,6 +975,14 @@ done:
 
         tmpStatus = clientDestructResourceRef(pClient, pServer, pResourceRef, pParams->pLockInfo, pParams->pSecInfo);
         NV_ASSERT(tmpStatus == NV_OK);
+#if defined(NV_SUNOS) && !RS_STANDALONE
+        if (diagRusd)
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CLEANUP39 R17 client=0x%x resource=0x%x "
+                "destruct_status=0x%x map_present=%u\n",
+                diagClient, diagResource, tmpStatus,
+                mapFind(&pClient->resourceMap, diagResource) != NULL);
+#endif
     }
 
     return status;

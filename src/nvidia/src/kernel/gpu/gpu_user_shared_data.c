@@ -144,7 +144,9 @@ gpushareddataCommitFreeChecked
     Memory *memory;
     MEMORY_DESCRIPTOR *m;
     OBJGPU *gpu;
+    CALL_CONTEXT *tls;
     NV_STATUS status;
+    NvU32 refBefore;
 
     if (pData == NULL || ref == NULL || ref->pResource == NULL)
         return NV_ERR_INVALID_ARGUMENT;
@@ -185,8 +187,18 @@ gpushareddataCommitFreeChecked
     status = memDestructCommonWithDeviceChecked(memory);
     if (status != NV_OK)
         return status;
+    refBefore = m->RefCount;
     memdescRemoveRef(m);
     memory->pMemDesc = NULL;
+    tls = resservGetTlsCallContext();
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_CLEANUP39 R15 client=0x%x resource=0x%x "
+        "btree_unlink_ok=1 ref_before=%u ref_after=%u dup_after=%u "
+        "constructed=%u memdesc_null=%u tls_match=%u\n",
+        ref->pClient->hClient, ref->hResource, refBefore, m->RefCount,
+        m->DupCount, memory->bConstructed, memory->pMemDesc == NULL,
+        tls != NULL && tls->pClient == ref->pClient &&
+            tls->pResourceRef == ref);
     return NV_OK;
 }
 #endif
