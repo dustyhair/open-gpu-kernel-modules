@@ -1332,6 +1332,31 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
     VIDMEM_REJECT(26, memory->pHeap != m->pHeap);
     VIDMEM_REJECT(27, memory->HeapOwner == NVOS32_BLOCK_TYPE_FREE);
     VIDMEM_REJECT(28, memdescGetCustomHeap(m) != MEMDESC_CUSTOM_HEAP_NONE);
+    if (memory->pHwResource != NULL)
+    {
+        MemoryManager *memoryManager = GPU_GET_MEMORY_MANAGER(gpu);
+        NvU32 kind = memdescGetPteKind(m);
+        NvU32 hwResId = memory->pHwResource->hwResId;
+        NvU32 ctagId = FB_HWRESID_CTAGID_VAL_FERMI(hwResId);
+
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CLEANUP33 V12 hwref=%u host=%u attr=0x%x attr2=0x%x "
+            "compr=0x%x ctag=0x%x hwres=0x%x deschw=0x%x ctagid=0x%x "
+            "canonical=%u kind=0x%x zbc=%u zbcskip=%u scrub=%u "
+            "client=0x%x resource=0x%x release=%u\n",
+            memory->pHwResource->refCount,
+            memory->pHwResource->isVgpuHostAllocated,
+            memory->pHwResource->attr, memory->pHwResource->attr2,
+            memory->pHwResource->comprCovg,
+            memory->pHwResource->ctagOffset, hwResId,
+            memdescGetHwResId(m), ctagId,
+            ctagId == FB_HWRESID_CTAGID_VAL_FERMI(-1), kind,
+            memmgrIsKind_HAL(memoryManager, FB_IS_KIND_ZBC, kind),
+            FLD_TEST_DRF(OS32, _ATTR2, _ZBC_SKIP_ZBCREFCOUNT, _YES,
+                         memory->pHwResource->attr2),
+            memmgrIsScrubOnFreeEnabled(memoryManager),
+            ref->pClient->hClient, ref->hResource, release);
+    }
     VIDMEM_REJECT(29, memory->pHwResource != NULL);
     VIDMEM_REJECT(30, memory->KernelVAddr != NvP64_NULL);
     VIDMEM_REJECT(31, memory->RefCount != 1);

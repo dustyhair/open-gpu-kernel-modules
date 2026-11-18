@@ -28,6 +28,7 @@
 #include "rmapi/mapping_list.h"
 #include "gpu/fifo/kernel_channel.h"
 #include "gpu/gr/kernel_graphics.h"
+#include "gpu/gpu_user_shared_data.h"
 #include "mem_mgr/video_mem.h"
 #include "nv.h"
 #include "nv-priv.h"
@@ -978,6 +979,15 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
                 ref->pClient->hClient, ref->hResource, m->Allocated,
                 memdescGetMemData(m) != NULL, m->_pIommuMappings != NULL);
         if (diagRusd)
+        {
+            GpuUserSharedData *rusd = dynamicCast(ref->pResource,
+                                                   GpuUserSharedData);
+            NODE *diagNode = NULL;
+            NV_STATUS diagBtree = memory->pDevice != NULL ?
+                btreeSearch(memory->Node.keyStart, &diagNode,
+                            memory->pDevice->DevMemoryTable) :
+                NV_ERR_INVALID_STATE;
+
             NV_PRINTF(LEVEL_ERROR,
                 "RTX615_CLEANUP32 S10 owner=0 apiwrite=%u gpu=%u "
                 "rusd=%u alloc=%u memdata=%u iommu=%u ref=%u dup=%u "
@@ -1003,6 +1013,35 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
                 staticCast(memory, RmResource)->bRpcFree,
                 memory->pHwResource != NULL, ref->pClient->hClient,
                 ref->hResource, release);
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CLEANUP33 S13 rusdobj=%u memref=%u device=%u "
+                "subdev=%u parentdev=%u nodeok=%u startok=%u endok=%u "
+                "dataok=%u btree=0x%x selfnext=%u selfprev=%u "
+                "polled=0x%llx interval=%u globalmask=0x%llx "
+                "globalinterval=%u defaultinterval=%u mapbuffer=%u "
+                "client=0x%x resource=0x%x release=%u\n",
+                rusd != NULL, memory->RefCount, memory->pDevice != NULL,
+                memory->pSubDevice != NULL,
+                memory->pDevice != NULL &&
+                    ref->pParentRef == RES_GET_REF(memory->pDevice),
+                diagNode == &memory->Node,
+                memory->Node.keyStart == ref->hResource,
+                memory->Node.keyEnd == ref->hResource,
+                memory->Node.Data == memory, diagBtree,
+                memory->dupListItem.pNext == memory,
+                memory->dupListItem.pPrev == memory,
+                rusd != NULL ? rusd->polledDataMask : 0,
+                rusd != NULL ? rusd->pollingIntervalMs : 0,
+                m->pGpu != NULL ?
+                    m->pGpu->userSharedData.lastPolledDataMask : 0,
+                m->pGpu != NULL ?
+                    m->pGpu->userSharedData.pollingIntervalMs : 0,
+                m->pGpu != NULL ?
+                    m->pGpu->userSharedData.defaultPollingIntervalMs : 0,
+                m->pGpu != NULL &&
+                    m->pGpu->userSharedData.pMapBuffer != NULL,
+                ref->pClient->hClient, ref->hResource, release);
+        }
         /* Keep all other legacy shapes blocked, including allocated-zero
          * descriptors that still own MemData after an allocator abort. */
         return (m->Allocated == 0 && memdescGetMemData(m) == NULL &&
