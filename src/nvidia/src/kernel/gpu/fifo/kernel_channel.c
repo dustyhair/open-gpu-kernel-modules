@@ -1349,9 +1349,20 @@ kchannelAdmitActiveVaUnmapChecked
     if (gvas == NULL)
         return NV_ERR_NOT_SUPPORTED;
     state = gvaspaceGetGpuState(gvas, gpu);
-    if (state == NULL || state->pWalk == NULL || state->pFmt == NULL ||
-        mmuWalkGetUserCtx(state->pWalk) == NULL)
+    if (state == NULL || state->pWalk == NULL || state->pFmt == NULL)
         return NV_ERR_INVALID_STATE;
+
+    /*
+     * A split-VAS walk does not keep a user context attached between MMU
+     * operations.  Requiring mmuWalkGetUserCtx() here therefore rejects the
+     * normal idle state before gvaspaceUnmapLeafChecked() can acquire its own
+     * checked walk context.  The later acquire is the authoritative lifetime
+     * gate and returns an error without changing PTE or ledger state.
+     */
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_ACTIVE_UNMAP A01 vas-ready client=0x%x vas=%p userctx=%u\n",
+        client->hClient, scope,
+        mmuWalkGetUserCtx(state->pWalk) != NULL);
 
     status = _kchannelNoForeignVaChecked(client, gpu, scope);
     if (status != NV_OK)
