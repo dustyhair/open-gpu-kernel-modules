@@ -66,6 +66,7 @@ void os_umem_import_cancel_completed(void *);
 #include "class/cl003e.h" // NV01_MEMORY_SYSTEM
 #include "class/cl0071.h" // NV01_MEMORY_SYSTEM_OS_DESCRIPTOR
 #include "class/cl00b1.h" // NV01_MEMORY_HW_RESOURCES
+#include "class/cl00de.h" // RM_USER_SHARED_DATA
 
 NV_STATUS
 memConstruct_IMPL
@@ -445,8 +446,54 @@ memAdmitSysmemCpuUnmapChecked
 
     memory = dynamicCast(ref->pResource, Memory);
     if (memory == NULL || (m = memory->pMemDesc) == NULL ||
-        m->_addressSpace != ADDR_SYSMEM ||
-        ref->externalClassId != NV01_MEMORY_SYSTEM)
+        m->_addressSpace != ADDR_SYSMEM)
+        return NV_OK;
+
+    if (ref->externalClassId == RM_USER_SHARED_DATA)
+    {
+        GpuUserSharedData *rusd = dynamicCast(ref->pResource,
+                                               GpuUserSharedData);
+        NV_STATUS nativeStatus = osFreePagesCheck(m, 1);
+
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CLEANUP34 U10 rusd=%u internal=0x%x context=%u "
+            "context_ext=0x%x context_int=0x%x resourceok=%u private=%u "
+            "kernel=%u privgpu=%u privtoken=%u protect=0x%x "
+            "offset=0x%llx length=0x%llx size=0x%llx linear=%u "
+            "flags=0x%x direct=%u clientspace=%u osdesc=%u ranges=%u "
+            "pid=%u current=%u pidmatch=%u internalmap=%u imaprefs=%u "
+            "registered=%u kva=%u native=0x%x client=0x%x resource=0x%x\n",
+            rusd != NULL, ref->internalClassId,
+            mapping->pContextRef != NULL,
+            mapping->pContextRef != NULL ?
+                mapping->pContextRef->externalClassId : 0,
+            mapping->pContextRef != NULL ?
+                mapping->pContextRef->internalClassId : 0,
+            mapping->pResourceRef == ref, mapping->pPrivate != NULL,
+            mapping->pPrivate != NULL && mapping->pPrivate->bKernel,
+            mapping->pPrivate != NULL &&
+                mapping->pPrivate->pGpu == memory->pGpu,
+            mapping->pPrivate != NULL &&
+                mapping->pPrivate->pPriv != NvP64_NULL,
+            mapping->pPrivate != NULL ? mapping->pPrivate->protect : 0,
+            mapping->offset, mapping->length, memdescGetSize(m),
+            mapping->pLinearAddress != NvP64_NULL, mapping->flags,
+            FLD_TEST_DRF(OS33, _FLAGS, _MAPPING, _DIRECT, mapping->flags),
+            FLD_TEST_DRF(OS33, _FLAGS, _MEM_SPACE, _CLIENT, mapping->flags),
+            FLD_TEST_DRF(OS33, _FLAGS, _OS_DESCRIPTOR, _ENABLE,
+                         mapping->flags),
+            mapping->pPrivate != NULL ?
+                mapping->pPrivate->memArea.numRanges : 0,
+            mapping->processId, osGetCurrentProcess(),
+            mapping->processId == osGetCurrentProcess(),
+            m->_pInternalMapping != NULL, m->_internalMappingRefCount,
+            memory->bRegisteredWithGsp,
+            memory->KernelVAddr != NvP64_NULL, nativeStatus,
+            ref->pClient->hClient, ref->hResource);
+        return NV_OK;
+    }
+
+    if (ref->externalClassId != NV01_MEMORY_SYSTEM)
         return NV_OK;
 
     if (!rmapiLockIsWriteOwner())
