@@ -1590,6 +1590,7 @@ static NV_STATUS _vmmLocalSysViewCheckPolicy(MEMORY_DESCRIPTOR *view,
                                               NvBool writeCombined)
 {
     MEMORY_DESCRIPTOR *root;
+    NvU32 rootRefs = 2;
     if (view == NULL || (root = view->_pParentDescriptor) == NULL ||
         view->pGpu == NULL || view->_addressSpace != ADDR_SYSMEM ||
         view->Allocated != 0 || view->RefCount != 1 ||
@@ -1603,7 +1604,19 @@ static NV_STATUS _vmmLocalSysViewCheckPolicy(MEMORY_DESCRIPTOR *view,
         view->bDeferredFree || memdescHasSubDeviceMemDescs(view) ||
         !_vmmLocalSysCacheCheckPolicy(view, writeCombined))
         return NV_ERR_NOT_SUPPORTED;
-    return _vmmLocalSysRootCheckPolicy(root, view->pGpu, 2,
+
+    /* The observed cached 4 KiB kernel mapping has a second live child of
+     * the same root.  Releasing this fully retired view changes the parent
+     * from refs/children 3/2 to 2/1; it cannot release the root or the other
+     * child.  Keep this admission exact.  Other cache modes, sizes, and
+     * larger child sets remain unsupported. */
+    if (!writeCombined && view->Size == RM_PAGE_SIZE &&
+        view->Size == root->Size &&
+        memdescGetCpuCacheAttrib(view) == NV_MEMORY_CACHED &&
+        root->RefCount == 3 && root->childDescriptorCnt == 2)
+        rootRefs = 3;
+
+    return _vmmLocalSysRootCheckPolicy(root, view->pGpu, rootRefs,
                                        writeCombined);
 }
 static NV_STATUS _vmmLocalSysViewCheck(MEMORY_DESCRIPTOR *view)
