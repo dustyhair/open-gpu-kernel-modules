@@ -45,6 +45,48 @@
 
 #include "class/cl0040.h" // NV01_MEMORY_LOCAL_USER
 
+#if defined(NV_SUNOS)
+static void
+_vidmemMarkLocalPmaProvenance
+(
+    VideoMemory *video,
+    NvBool        isPmaAllocation
+)
+{
+    Memory *memory = staticCast(video, Memory);
+    MEMORY_DESCRIPTOR *m = memory->pMemDesc;
+    PMA_ALLOC_INFO *pma;
+    RsResourceRef *ref = RES_GET_REF(memory);
+    OBJGPU *gpu = memory->pGpu;
+
+    if (!isPmaAllocation || !rmapiLockIsWriteOwner() || gpu == NULL ||
+        (!rmGpuLockIsOwner() && !rmDeviceGpuLockIsOwner(gpu->gpuInstance)) ||
+        ref == NULL || ref->externalClassId != NV01_MEMORY_LOCAL_USER ||
+        ref->internalClassId != classId(VideoMemory) ||
+        memory->categoryClassId != NV01_MEMORY_LOCAL_USER ||
+        memory->pDevice == NULL || memory->pSubDevice != NULL ||
+        ref->pParentRef != RES_GET_REF(memory->pDevice) ||
+        GPU_RES_GET_GPU(memory->pDevice) != gpu || !memory->bConstructed ||
+        memory->bRegisteredWithGsp || memory->bRpcAlloc ||
+        staticCast(memory, RmResource)->bRpcFree || m == NULL ||
+        m->pGpu != gpu || m->_addressSpace != ADDR_FBMEM ||
+        m->Allocated != 0 || m->pPmaAllocInfo == NULL ||
+        m->pPmaAllocInfo->refCount != 1 || m->pHeap == NULL ||
+        memory->pHeap != m->pHeap || m->pHeap->pPmaObject == NULL ||
+        m->DupCount != 1 || memory->dupListItem.pNext != memory ||
+        memory->dupListItem.pPrev != memory)
+        return;
+
+    pma = m->pPmaAllocInfo;
+    if (pma->sunosFbRemoteState != NV_PMA_SUNOS_FB_REMOTE_UNKNOWN)
+        return;
+    pma->sunosFbOwnerClient = ref->pClient->hClient;
+    pma->sunosFbOwnerParent = ref->pParentRef->hResource;
+    pma->sunosFbOwnerMemory = ref->hResource;
+    pma->sunosFbRemoteState = NV_PMA_SUNOS_FB_REMOTE_LOCAL;
+}
+#endif
+
 /*!
  * _vidmemQueryAlignment
  *
@@ -1125,6 +1167,13 @@ done:
     portMemFree(pFbAllocPageFormat);
     portMemFree(pFbAllocInfo);
 
+#if defined(NV_SUNOS)
+    /* A registration attempt made inside memConstructCommon taints the
+     * zeroed PMA state before this final constructor commit. */
+    if (rmStatus == NV_OK && !RS_IS_COPY_CTOR(pParams))
+        _vidmemMarkLocalPmaProvenance(pVideoMemory, bIsPmaAlloc);
+#endif
+
     if (bLockAcquired)
     {
         // UNLOCK: release GPUs lock
@@ -1149,7 +1198,8 @@ done:
 typedef struct nv_fb_retire {
     struct nv_fb_retire *next;
     RsResourceRef *ref;
-    NvBool remoteDone, localDetached;
+    NvBool localOnly, remoteDone, localDetached;
+    NvU32 provenance;
 } NV_FB_RETIRE;
 static volatile NvU32 nvFbRetireCount;
 static NV_FB_RETIRE *_vidmemRetireRecord(Memory *memory)
@@ -1161,6 +1211,53 @@ static NV_FB_RETIRE *_vidmemRetireRecord(Memory *memory)
         if (record->ref == RES_GET_REF(memory)) return record;
     return NULL;
 }
+
+NV_STATUS vidmemRegistrationBeginChecked(Memory *memory)
+{
+    VideoMemory *video = dynamicCast(memory, VideoMemory);
+    MEMORY_DESCRIPTOR *m;
+    PMA_ALLOC_INFO *pma;
+    RsResourceRef *ref;
+    OBJGPU *gpu;
+
+    if (video == NULL || (m = memory->pMemDesc) == NULL ||
+        (pma = m->pPmaAllocInfo) == NULL)
+        return NV_OK;
+    gpu = memory->pGpu;
+    ref = RES_GET_REF(memory);
+    if (!rmapiLockIsWriteOwner() || gpu == NULL ||
+        (!rmGpuLockIsOwner() && !rmDeviceGpuLockIsOwner(gpu->gpuInstance)))
+        return NV_ERR_INVALID_LOCK_STATE;
+    if (_vidmemRetireRecord(memory) != NULL)
+        return NV_ERR_STATE_IN_USE;
+    if (ref == NULL || ref->pParentRef == NULL ||
+        (pma->sunosFbRemoteState != NV_PMA_SUNOS_FB_REMOTE_UNKNOWN &&
+         pma->sunosFbRemoteState != NV_PMA_SUNOS_FB_REMOTE_LOCAL))
+        return NV_ERR_STATE_IN_USE;
+    pma->sunosFbOwnerClient = ref->pClient->hClient;
+    pma->sunosFbOwnerParent = ref->pParentRef->hResource;
+    pma->sunosFbOwnerMemory = ref->hResource;
+    /* This is deliberately set before the RPC and never rolled back. */
+    pma->sunosFbRemoteState = NV_PMA_SUNOS_FB_REMOTE_UNCERTAIN;
+    return NV_OK;
+}
+
+void vidmemRegistrationCompleteChecked(Memory *memory, NV_STATUS status)
+{
+    MEMORY_DESCRIPTOR *m = memory->pMemDesc;
+    PMA_ALLOC_INFO *pma;
+    RsResourceRef *ref = RES_GET_REF(memory);
+
+    if (status != NV_OK || m == NULL || (pma = m->pPmaAllocInfo) == NULL ||
+        ref == NULL || ref->pParentRef == NULL)
+        return;
+    if (pma->sunosFbRemoteState == NV_PMA_SUNOS_FB_REMOTE_UNCERTAIN &&
+        pma->sunosFbOwnerClient == ref->pClient->hClient &&
+        pma->sunosFbOwnerParent == ref->pParentRef->hResource &&
+        pma->sunosFbOwnerMemory == ref->hResource)
+        pma->sunosFbRemoteState = NV_PMA_SUNOS_FB_REMOTE_REGISTERED;
+}
+
 NvBool vidmemRetirePendingChecked(void)
 {
     return portAtomicOrU32(&nvFbRetireCount, 0) != 0;
@@ -1180,9 +1277,11 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
     VideoMemory *video = dynamicCast(ref->pResource, VideoMemory);
     Memory *memory;
     MEMORY_DESCRIPTOR *m;
+    PMA_ALLOC_INFO *pma;
     OBJGPU *gpu;
     nv_priv_t *device;
     NV_FB_RETIRE *record;
+    NODE *node = NULL;
     NV_STATUS status;
     if (video == NULL) return NV_OK;
     memory = staticCast(video, Memory); gpu = memory->pGpu;
@@ -1190,6 +1289,7 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
     if (!rmapiLockIsWriteOwner() || (!rmGpuLockIsOwner() &&
         !rmDeviceGpuLockIsOwner(gpu->gpuInstance))) return NV_ERR_INVALID_LOCK_STATE;
     device = NV_GET_NV_PRIV(NV_GET_NV_STATE(gpu)); m = memory->pMemDesc;
+    pma = m != NULL ? m->pPmaAllocInfo : NULL;
     if (device == NULL || gpuIsCCFeatureEnabled(gpu) ||
         IsSLIEnabled(gpu) || gpumgrGetBcEnabledStatus(gpu) ||
         gpu->pGpuArch->bGpuArchIsZeroFb || m == NULL ||
@@ -1199,8 +1299,11 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
         memdescHasSubDeviceMemDescs(m) || memdescGetMemData(m) != NULL ||
         m->_pMemDataReleaseCallback != NULL || memdescGetDestroyCallbackList(m) != NULL ||
         m->_pInternalMapping != NULL || m->_pStandbyBuffer != NULL || m->bDeferredFree ||
-        m->pPmaAllocInfo == NULL || m->pPmaAllocInfo->refCount != 1 ||
-        m->pHeap == NULL || memdescGetCustomHeap(m) != MEMDESC_CUSTOM_HEAP_NONE ||
+        pma == NULL || pma->refCount != 1 ||
+        memory->pDevice == NULL ||
+        m->pHeap == NULL || m->pHeap->pPmaObject == NULL ||
+        memory->pHeap != m->pHeap || memory->HeapOwner == NVOS32_BLOCK_TYPE_FREE ||
+        memdescGetCustomHeap(m) != MEMDESC_CUSTOM_HEAP_NONE ||
         memory->pHwResource != NULL || memory->KernelVAddr != NvP64_NULL ||
         memory->RefCount != 1 ||
         kbusShouldRefcountConstruct_HAL(gpu, GPU_GET_KERNEL_BUS(gpu), m) ||
@@ -1211,6 +1314,13 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
         listCount(&ref->interBackRefsMappable) != 0 ||
         listCount(&ref->interBackRefsContext) != 0 ||
         mapCount(&ref->interMappingContextMap) != 0)
+        return NV_ERR_NOT_SUPPORTED;
+    status = btreeSearch(memory->Node.keyStart, &node,
+                         memory->pDevice->DevMemoryTable);
+    if (status != NV_OK || node != &memory->Node ||
+        memory->Node.keyStart != ref->hResource ||
+        memory->Node.keyEnd != ref->hResource ||
+        memory->Node.Data != memory)
         return NV_ERR_NOT_SUPPORTED;
     if (!ref->pClient->bDisabled)
         NV_PRINTF(LEVEL_ERROR,
@@ -1226,16 +1336,43 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
             memory->bRegisteredWithGsp, memory->bRpcAlloc, m->DupCount,
             memory->dupListItem.pNext == memory,
             memory->dupListItem.pPrev == memory);
-        if (!memory->bConstructed || !memory->bRegisteredWithGsp || memory->bRpcAlloc ||
+        if (!memory->bConstructed || memory->bRpcAlloc ||
+            staticCast(memory, RmResource)->bRpcFree ||
             m->DupCount != 1 || memory->dupListItem.pNext != memory ||
             memory->dupListItem.pPrev != memory) return NV_ERR_NOT_SUPPORTED;
+        if (memory->bRegisteredWithGsp) {
+            if (pma->sunosFbRemoteState != NV_PMA_SUNOS_FB_REMOTE_REGISTERED ||
+                pma->sunosFbOwnerClient != ref->pClient->hClient ||
+                pma->sunosFbOwnerParent != ref->pParentRef->hResource ||
+                pma->sunosFbOwnerMemory != ref->hResource)
+                return NV_ERR_NOT_SUPPORTED;
+        } else {
+            if (pma->sunosFbRemoteState != NV_PMA_SUNOS_FB_REMOTE_LOCAL ||
+                pma->sunosFbOwnerClient != ref->pClient->hClient ||
+                pma->sunosFbOwnerParent != ref->pParentRef->hResource ||
+                pma->sunosFbOwnerMemory != ref->hResource ||
+                ref->externalClassId != NV01_MEMORY_LOCAL_USER ||
+                ref->internalClassId != classId(VideoMemory) ||
+                memory->categoryClassId != NV01_MEMORY_LOCAL_USER ||
+                memory->pDevice == NULL || memory->pSubDevice != NULL ||
+                ref->pParentRef != RES_GET_REF(memory->pDevice) ||
+                GPU_RES_GET_GPU(memory->pDevice) != gpu)
+                return NV_ERR_NOT_SUPPORTED;
+        }
         record = portMemAllocNonPaged(sizeof(*record));
         if (record == NULL) return NV_ERR_NO_MEMORY;
         portMemSet(record, 0, sizeof(*record)); record->ref = ref;
+        record->localOnly = !memory->bRegisteredWithGsp;
+        record->provenance = pma->sunosFbRemoteState;
         record->next = device->fb_retire; device->fb_retire = record;
         portAtomicIncrementU32(&nvFbRetireCount);
     }
-    if (!record->remoteDone) {
+    if (record->localOnly && !record->localDetached) {
+        /* Recheck exclusion on each retry until metadata detach commits. */
+        status = kchannelAdmitVaRetireChecked(ref->pClient, gpu, NULL);
+        if (status != NV_OK) return status;
+    }
+    if (!record->localOnly && !record->remoteDone) {
         status = kchannelAdmitVaRetireChecked(ref->pClient, gpu, NULL);
         if (status != NV_OK) return status;
         NV_RM_RPC_FREE(gpu, ref->pClient->hClient, ref->pParentRef->hResource,
@@ -1243,6 +1380,8 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
         if (status != NV_OK)
             return status == NV_ERR_GPU_IN_FULLCHIP_RESET ? NV_ERR_INVALID_STATE : status;
         record->remoteDone = NV_TRUE;
+        pma->sunosFbRemoteState = NV_PMA_SUNOS_FB_REMOTE_RELEASED;
+        record->provenance = NV_PMA_SUNOS_FB_REMOTE_RELEASED;
         memory->bRegisteredWithGsp = NV_FALSE;
         staticCast(memory, RmResource)->bRpcFree = NV_FALSE;
     }
@@ -1265,7 +1404,12 @@ static void _vidmemFinishRetireChecked(VideoMemory *video)
         if ((*link)->ref == RES_GET_REF(video)) break;
     record = *link;
     if (record != NULL) {
-        NV_ASSERT(record->remoteDone && record->localDetached);
+        NV_ASSERT((record->localOnly || record->remoteDone) &&
+                  record->localDetached &&
+                  ((record->localOnly &&
+                    record->provenance == NV_PMA_SUNOS_FB_REMOTE_LOCAL) ||
+                   (record->remoteDone &&
+                    record->provenance == NV_PMA_SUNOS_FB_REMOTE_RELEASED)));
         *link = record->next; portMemFree(record);
         portAtomicDecrementU32(&nvFbRetireCount);
     }
@@ -1283,6 +1427,9 @@ vidmemDestruct_IMPL
     MEMORY_DESCRIPTOR  *pMemDesc       = pMemory->pMemDesc;
     MEMDESC_CUSTOM_HEAP customHeap;
     KernelBus          *pKernelBus      = GPU_GET_KERNEL_BUS(pGpu);
+#if defined(NV_SUNOS)
+    NV_STATUS           fbRetireStatus  = NV_ERR_NOT_SUPPORTED;
+#endif
 
     // Free any association of the memory with existing third-party p2p object
     CliUnregisterMemoryFromThirdPartyP2P(pMemory);
@@ -1370,6 +1517,9 @@ vidmemDestruct_IMPL
                                 heapOwner,
                                 pMemDesc);
             NV_ASSERT(status == NV_OK);
+#if defined(NV_SUNOS)
+            fbRetireStatus = status;
+#endif
 
         }
     }
@@ -1379,7 +1529,8 @@ vidmemDestruct_IMPL
         memmgrFreeFromScanoutCarveoutRegion(pGpu, pMemoryManager, pMemDesc);
     }
 #if defined(NV_SUNOS)
-    _vidmemFinishRetireChecked(pVideoMemory);
+    if (fbRetireStatus == NV_OK)
+        _vidmemFinishRetireChecked(pVideoMemory);
 #endif
 }
 

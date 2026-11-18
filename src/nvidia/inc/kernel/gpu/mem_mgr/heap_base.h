@@ -125,6 +125,17 @@ typedef struct PMA_ALLOC_INFO
     NvU32  refCount;
     NvU64  allocSize;
     NvU32  flags;
+#if defined(NV_SUNOS)
+    /*
+     * Backing-wide registration provenance for the checked illumos FB
+     * retirement path.  This lives with PMA_ALLOC_INFO so a duplicate
+     * wrapper cannot erase an earlier GSP registration attempt.
+     */
+    NvU32  sunosFbRemoteState;
+    NvHandle sunosFbOwnerClient;
+    NvHandle sunosFbOwnerParent;
+    NvHandle sunosFbOwnerMemory;
+#endif
     //
     // If bContig is TRUE, this array consists of one element.
     // If bContig is FALSE, this array is actually larger and
@@ -134,6 +145,14 @@ typedef struct PMA_ALLOC_INFO
     NvU64  pageArray[1];
     //!!! Place nothing behind pageArray!!!
 } PMA_ALLOC_INFO;
+
+#if defined(NV_SUNOS)
+#define NV_PMA_SUNOS_FB_REMOTE_UNKNOWN     0U
+#define NV_PMA_SUNOS_FB_REMOTE_LOCAL       1U
+#define NV_PMA_SUNOS_FB_REMOTE_UNCERTAIN   2U
+#define NV_PMA_SUNOS_FB_REMOTE_REGISTERED  3U
+#define NV_PMA_SUNOS_FB_REMOTE_RELEASED    4U
+#endif
 
 typedef struct MEMORY_ALLOCATION_REQUEST
 {

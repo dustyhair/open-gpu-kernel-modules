@@ -410,9 +410,13 @@ NV_STATUS memCheckSysmemUseChecked(RsResourceRef *ref)
 }
 
 /*
- * Admit only the direct kernel mapping observed on the selected TU102
- * watchdog allocation.  RsCpuMapping remains the owner of the native unmap
- * token until the checked client helper receives NV_OK.
+ * Admit the direct mapping observed on the selected TU102 allocation only
+ * after its native allocation has no mmap-context or devmap references.
+ * The kernel watchdog mapping has no such native user references; a direct
+ * client mapping must additionally pass osFreePagesCheck(m, 1).  That check
+ * proves RM is the sole remaining native allocation owner without consuming
+ * the owner.  RsCpuMapping remains linked until the checked client helper
+ * receives NV_OK.
  *
  * Other resource classes keep the ordinary Resource Server path.  Once a
  * published local SystemMemory owner reaches this gate, an unsupported shape
@@ -430,6 +434,7 @@ memAdmitSysmemCpuUnmapChecked
     Memory *memory;
     MEMORY_DESCRIPTOR *m;
     NV_SYSMEM_LIFETIME *owner;
+    NvBool kernelMapping;
 
     if (checked == NULL)
         return NV_ERR_INVALID_ARGUMENT;
@@ -475,6 +480,8 @@ memAdmitSysmemCpuUnmapChecked
         mapping->offset, mapping->length, memdescGetSize(m), mapping->flags,
         mapping->pPrivate != NULL ? mapping->pPrivate->memArea.numRanges : 0);
 
+    kernelMapping = mapping->pPrivate != NULL && mapping->pPrivate->bKernel;
+
     if (owner->memory != memory || owner->descriptor != m ||
         owner->device == NULL || owner->remote != NV_SYSMEM_LOCAL ||
         !owner->published || owner->retiring || owner->released ||
@@ -504,7 +511,7 @@ memAdmitSysmemCpuUnmapChecked
         mapping->pResourceRef != ref || mapping->pContextRef == NULL ||
         mapping->pContextRef != ref->pParentRef ||
         mapping->pContextRef->internalClassId != classId(Device) ||
-        mapping->pPrivate == NULL || !mapping->pPrivate->bKernel ||
+        mapping->pPrivate == NULL ||
         mapping->pPrivate->pGpu != memory->pGpu ||
         mapping->offset != 0 || mapping->length == 0 ||
         mapping->length != memory->Length ||
@@ -515,6 +522,15 @@ memAdmitSysmemCpuUnmapChecked
         FLD_TEST_DRF(OS33, _FLAGS, _OS_DESCRIPTOR, _ENABLE, mapping->flags) ||
         mapping->pPrivate->memArea.numRanges != 0)
         return NV_ERR_NOT_SUPPORTED;
+
+    /*
+     * nv_free_user_mapping() is intentionally a no-op on illumos.  Removing
+     * the Resource Server record is therefore safe only when the native
+     * allocation itself reports that RM owns the sole remaining reference.
+     * The existing kernel mapping is not represented by a native user hold.
+     */
+    if (!kernelMapping && osFreePagesCheck(m, 1) != NV_OK)
+        return NV_ERR_STATE_IN_USE;
 
     *checked = NV_TRUE;
     return NV_OK;
@@ -1602,6 +1618,12 @@ memRegisterWithGsp_IMPL
         if (owner->remote != NV_SYSMEM_LOCAL) return NV_ERR_STATE_IN_USE;
         owner->remote = NV_SYSMEM_REMOTE_UNCERTAIN;
     }
+    else
+    {
+        status = vidmemRegistrationBeginChecked(pMemory);
+        if (status != NV_OK)
+            return status;
+    }
 #endif
     NV_RM_RPC_ALLOC_MEMORY(pGpu,
                            pClient->hClient,
@@ -1620,6 +1642,10 @@ memRegisterWithGsp_IMPL
         if (owner != NULL) owner->remote = NV_SYSMEM_REMOTE_REGISTERED;
 #endif
     }
+#if defined(NV_SUNOS)
+    if (memdescGetAddressSpace(pMemDesc) == ADDR_FBMEM)
+        vidmemRegistrationCompleteChecked(pMemory, status);
+#endif
 
     return status;
 }
