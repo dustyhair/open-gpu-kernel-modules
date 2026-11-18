@@ -1482,7 +1482,23 @@ _unmapInterMapping
     if (status != NV_OK)
         return status;
 
-    return serverInterUnmap(pServer, &params);
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_CACHE51 Q02 auto-unmap-call client=0x%x mapper=0x%x mappable=0x%x context=0x%x dma=0x%llx size=0x%llx mapdesc=%u flags=0x%x\n",
+        pClient->hClient, pMapperRef->hResource,
+        pMapping->pMappableRef != NULL ? pMapping->pMappableRef->hResource : 0,
+        pMapping->pContextRef != NULL ? pMapping->pContextRef->hResource : 0,
+        pMapping->dmaOffset, pMapping->size,
+        pMapping->pMemDesc != NULL, params.flags);
+#endif
+    status = serverInterUnmap(pServer, &params);
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_CACHE51 Q03 auto-unmap-return client=0x%x mapper=0x%x dma=0x%llx status=0x%x\n",
+        pClient->hClient, pMapperRef->hResource,
+        params.dmaOffset, status);
+#endif
+    return status;
 }
 
 void
@@ -1496,6 +1512,14 @@ _clientUnmapInterMappings
     NV_STATUS status;
     RsResourceRef *pMapperRef = pCallContext->pResourceRef;
     RsInterMappingMap *pInterMappings = mapFindGEQ(&pMapperRef->interMappingContextMap, 0);
+
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_CACHE51 Q00 owned client=0x%x resource=0x%x class=0x%x contexts=%u mappable_back=%u context_back=%u\n",
+        pClient->hClient, pMapperRef->hResource,
+        pMapperRef->externalClassId,
+        mapCount(&pMapperRef->interMappingContextMap),
+        listCount(&pMapperRef->interBackRefsMappable),
+        listCount(&pMapperRef->interBackRefsContext));
 
     while (pInterMappings != NULL)
     {
@@ -1536,6 +1560,14 @@ _clientUnmapInterBackRefMappings
 
     RsResourceRef *pResourceRef = pCallContext->pResourceRef;
     NvBool         bSwitched = NV_FALSE;
+
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_CACHE51 Q01 backrefs client=0x%x resource=0x%x class=0x%x contexts=%u mappable_back=%u context_back=%u\n",
+        pClient->hClient, pResourceRef->hResource,
+        pResourceRef->externalClassId,
+        mapCount(&pResourceRef->interMappingContextMap),
+        listCount(&pResourceRef->interBackRefsMappable),
+        listCount(&pResourceRef->interBackRefsContext));
 
     pBackRefItem = listHead(&(pResourceRef->interBackRefsMappable));
     if (pBackRefItem == NULL)
