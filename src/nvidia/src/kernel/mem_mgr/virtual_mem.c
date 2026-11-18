@@ -2477,8 +2477,69 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
     if (map->checkedPhase != VMM_PHASE_VIEW_RELEASED) {
         status = _vmmLocalSysViewCheckPolicy(map->pMemDesc, wcMapping);
         if (status != NV_OK) {
+            MEMORY_DESCRIPTOR *view = map->pMemDesc;
+            MEMORY_DESCRIPTOR *root = view == NULL ? NULL :
+                view->_pParentDescriptor;
             NV_PRINTF(LEVEL_ERROR,
                 "RTX615_CACHE48 H01 stage=view status=0x%x\n", status);
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE49 J00 view=%u root=%u "
+                "vas=%u alloc=%u ref=%u child=%u iommu=%u pma=%u heap=%u "
+                "off=0x%llx size=0x%llx memdata=%u releasecb=%u destroycb=%u "
+                "internal=%u standby=%u deferred=%u subdev=%u cpu=%u gpu=%u p2p=%u\n",
+                view != NULL, root != NULL,
+                view != NULL && view->_addressSpace == ADDR_SYSMEM,
+                view != NULL ? view->Allocated : 0,
+                view != NULL ? view->RefCount : 0,
+                view != NULL ? view->childDescriptorCnt : 0,
+                view != NULL && view->_pIommuMappings != NULL,
+                view != NULL && view->pPmaAllocInfo != NULL,
+                view != NULL && view->pHeap != NULL,
+                view != NULL ? view->subMemOffset : 0,
+                view != NULL ? view->Size : 0,
+                view != NULL && memdescGetMemData(view) != NULL,
+                view != NULL && view->_pMemDataReleaseCallback != NULL,
+                view != NULL && memdescGetDestroyCallbackList(view) != NULL,
+                view != NULL && view->_pInternalMapping != NULL,
+                view != NULL && view->_pStandbyBuffer != NULL,
+                view != NULL && view->bDeferredFree,
+                view != NULL && memdescHasSubDeviceMemDescs(view),
+                view != NULL ? memdescGetCpuCacheAttrib(view) : 0,
+                view != NULL ? memdescGetGpuCacheAttrib(view) : 0,
+                view != NULL ? memdescGetGpuP2PCacheAttrib(view) : 0);
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE49 J01 gpueq=%u vas=%u alloc=%u ref=%u dup=%u "
+                "parent=%u child=%u iommu=%u pma=%u heap=%u size=0x%llx "
+                "memdata=%u releasecb=%u destroycb=%u internal=%u standby=%u "
+                "deferred=%u subdev=%u egm=%u cpuonly=%u bar1=%u skipiommu=%u "
+                "cpu=%u gpu=%u p2p=%u\n",
+                root != NULL && root->pGpu == view->pGpu,
+                root != NULL && root->_addressSpace == ADDR_SYSMEM,
+                root != NULL ? root->Allocated : 0,
+                root != NULL ? root->RefCount : 0,
+                root != NULL ? root->DupCount : 0,
+                root != NULL && root->_pParentDescriptor != NULL,
+                root != NULL ? root->childDescriptorCnt : 0,
+                root != NULL && root->_pIommuMappings != NULL,
+                root != NULL && root->pPmaAllocInfo != NULL,
+                root != NULL && root->pHeap != NULL,
+                root != NULL ? root->Size : 0,
+                root != NULL && memdescGetMemData(root) != NULL,
+                root != NULL && root->_pMemDataReleaseCallback != NULL,
+                root != NULL && memdescGetDestroyCallbackList(root) != NULL,
+                root != NULL && root->_pInternalMapping != NULL,
+                root != NULL && root->_pStandbyBuffer != NULL,
+                root != NULL && root->bDeferredFree,
+                root != NULL && memdescHasSubDeviceMemDescs(root),
+                root != NULL && memdescIsEgm(root),
+                root != NULL && memdescGetFlag(root, MEMDESC_FLAGS_CPU_ONLY),
+                root != NULL && memdescGetFlag(root,
+                    MEMDESC_FLAGS_MAP_SYSCOH_OVER_BAR1),
+                root != NULL && memdescGetFlag(root,
+                    MEMDESC_FLAGS_SKIP_IOMMU_MAPPING),
+                root != NULL ? memdescGetCpuCacheAttrib(root) : 0,
+                root != NULL ? memdescGetGpuCacheAttrib(root) : 0,
+                root != NULL ? memdescGetGpuP2PCacheAttrib(root) : 0);
             return status;
         }
     }
