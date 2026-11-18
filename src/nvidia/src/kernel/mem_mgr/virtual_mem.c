@@ -2400,9 +2400,11 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
     NV_STATUS status = _vmmFbShapeObserveContract(p->pGpu, memory);
     NvU32 cacheFlags = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
     NvU32 kernelFlags = DRF_DEF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE);
+    NvU32 page4kFlags = DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
     NvU32 subdevInst;
     NvBool needKernel;
     NvBool wcMapping;
+    NvBool page4kMapping;
 
     if (status != NV_OK || memory->bRpcAlloc)
         return status != NV_OK ? status : NV_ERR_NOT_SUPPORTED;
@@ -2414,6 +2416,14 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
         (map->pMemDesc == NULL ||
          memdescGetCpuCacheAttrib(map->pMemDesc) ==
             NV_MEMORY_WRITECOMBINED);
+    page4kMapping =
+        map->Flags == (cacheFlags | kernelFlags | page4kFlags) &&
+        map->Flags2 == 0 && vm->bReserveVaOnAlloc &&
+        map->checkedLength == RM_PAGE_SIZE && map->pMemDesc != NULL &&
+        map->pMemDesc->Size == RM_PAGE_SIZE &&
+        map->pMemDesc->_pParentDescriptor != NULL &&
+        map->pMemDesc->_pParentDescriptor->Size == RM_PAGE_SIZE &&
+        memdescGetCpuCacheAttrib(map->pMemDesc) == NV_MEMORY_CACHED;
     needKernel = FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING,
                               _ENABLE, map->Flags);
     if (p->bSubdeviceHandleProvided ||
@@ -2432,7 +2442,7 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
             map->pMemDesc->_pParentDescriptor == NULL ||
             map->pMemDesc->_pParentDescriptor->Size !=
                 map->checkedLength))) :
-         (map->Flags != cacheFlags &&
+         (!page4kMapping && map->Flags != cacheFlags &&
           map->Flags != (cacheFlags | kernelFlags))) ||
         (map->checkedPhase != VMM_PHASE_MAPPED &&
          map->checkedPhase != VMM_PHASE_LOCAL_MAPPED_NO_KERNEL &&
@@ -2441,7 +2451,7 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
          map->checkedPhase != VMM_PHASE_VIEW_RELEASED))
         return NV_ERR_NOT_SUPPORTED;
     if (map->checkedPhase == VMM_PHASE_UNMAP_SENT &&
-        (!wcMapping || !map->checkedPteTeardown))
+        (!(wcMapping || page4kMapping) || !map->checkedPteTeardown))
         return NV_ERR_STATE_IN_USE;
     if (map->checkedPhase != VMM_PHASE_VIEW_RELEASED) {
         status = _vmmLocalSysViewCheckPolicy(map->pMemDesc, wcMapping);
@@ -2458,14 +2468,15 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
         status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
             p->hBroadcastDevice, vm->hVASpace, &scope);
         if (status != NV_OK) return status;
-        if (wcMapping && !RES_GET_CLIENT(vm)->bDisabled)
+        if ((wcMapping || page4kMapping) &&
+            !RES_GET_CLIENT(vm)->bDisabled)
             status = kchannelAdmitActiveVaUnmapChecked(RES_GET_CLIENT(vm),
                                                        p->pGpu, scope);
         else
             status = kchannelAdmitVaRetireChecked(RES_GET_CLIENT(vm),
                                                   p->pGpu, scope);
         if (status != NV_OK) return status;
-        if (wcMapping)
+        if (wcMapping || page4kMapping)
             map->checkedPteTeardown = NV_TRUE;
     } else if (map->checkedPhase == VMM_PHASE_LOCAL_MAPPED_NO_KERNEL) {
         if (!needKernel || map->KernelPriv != NULL ||

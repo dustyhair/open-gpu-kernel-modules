@@ -1232,6 +1232,21 @@ NV_STATUS kchannelCheckUseRetireChecked(RsResourceRef *ref)
     return _kchannelRetireRecord(GPU_RES_GET_GPU(channel), ref) != NULL ?
            NV_ERR_STATE_IN_USE : NV_OK;
 }
+static NvBool _kchannelHasOnlyGroupListRef(KernelChannel *channel)
+{
+    KernelChannelGroupApi *groupApi = channel->pKernelChannelGroupApi;
+    KernelChannelGroup *group;
+    CHANNEL_LIST *list;
+
+    if (groupApi == NULL || groupApi->pKernelChannelGroup == NULL)
+        return NV_FALSE;
+    group = groupApi->pKernelChannelGroup;
+    list = group->pChanList;
+    return channel->refCount == 2 && group->chanCount == 1 &&
+           list != NULL && list->pHead != NULL &&
+           list->pHead == list->pTail && list->pHead->pNext == NULL &&
+           list->pHead->pKernelChannel == channel;
+}
 static NV_STATUS _kchannelRetireIdleChecked(RsResourceRef *ref)
 {
     KernelChannel *channel = dynamicCast(ref->pResource, KernelChannel);
@@ -1252,7 +1267,7 @@ static NV_STATUS _kchannelRetireIdleChecked(RsResourceRef *ref)
     if (device == NULL || !IsTU102(gpu) ||
         IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu) || gpuIsCCFeatureEnabled(gpu) ||
         IsSLIEnabled(gpu) || gpu->pGpuArch->bGpuArchIsZeroFb ||
-        channel->refCount != 1) return NV_ERR_NOT_SUPPORTED;
+        !_kchannelHasOnlyGroupListRef(channel)) return NV_ERR_NOT_SUPPORTED;
     status = refFindAncestorOfType(ref, classId(Device), &deviceRef);
     if (status != NV_OK)
             return status == NV_ERR_GPU_IN_FULLCHIP_RESET ? NV_ERR_INVALID_STATE : status;
@@ -1332,6 +1347,7 @@ kchannelAdmitActiveVaUnmapChecked
     GVAS_GPU_STATE *state;
     RS_ITERATOR it;
     NV_STATUS status;
+    NvU32 matchingChannels = 0;
 
     if (client == NULL || gpu == NULL || scope == NULL)
         return NV_ERR_INVALID_ARGUMENT;
@@ -1377,15 +1393,27 @@ kchannelAdmitActiveVaUnmapChecked
             channel->pVAS == scope) {
             NV_PRINTF(LEVEL_ERROR,
                 "RTX615_ACTIVE_UNMAP A05 channel-present client=0x%x "
-                "resource=0x%x\n",
-                client->hClient, it.pResourceRef->hResource);
-            return NV_ERR_STATE_IN_USE;
+                "resource=0x%x pending=%u\n",
+                client->hClient, it.pResourceRef->hResource,
+                refPendingFree(it.pResourceRef, client));
+            /* A direct runtime unmap may not disable a live channel.  During
+             * a checked resource-tree free, however, the channel is already
+             * an owned pending resource.  Disable it and wait for the real
+             * GSP idle acknowledgement before changing any PTE or ledger.
+             * The retire record preserves partial progress for a retry. */
+            if (!refPendingFree(it.pResourceRef, client))
+                return NV_ERR_STATE_IN_USE;
+            status = _kchannelRetireIdleChecked(it.pResourceRef);
+            if (status != NV_OK)
+                return status;
+            ++matchingChannels;
         }
     }
 
     NV_PRINTF(LEVEL_ERROR,
-        "RTX615_ACTIVE_UNMAP A06 channel-empty client=0x%x vas=%p\n",
-        client->hClient, scope);
+        "RTX615_ACTIVE_UNMAP A06 channels-idled client=0x%x vas=%p "
+        "count=%u\n",
+        client->hClient, scope, matchingChannels);
     return NV_OK;
 }
 
