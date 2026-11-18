@@ -1878,6 +1878,7 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     NvU64 base, expected;
     NvU32 cacheFlags = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
     NvU32 kernelFlags = DRF_DEF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE);
+    NvU32 page4kFlags = DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
     NvU32 subdevInst;
     NvBool needKernel = FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING,
                                     _ENABLE, p->flags);
@@ -1891,12 +1892,29 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         root != NULL && root->Size == p->length &&
         memory->pMemDesc != NULL && memory->pMemDesc->Size == p->length &&
         memdescGetCpuCacheAttrib(root) == NV_MEMORY_WRITECOMBINED;
+    /*
+     * The native GL client requests one full 4K cached system page with GPU
+     * snooping and a kernel mapping.  The selected local path already owns
+     * the real PTE and kernel-map rollback, but its flag admission omitted
+     * the explicit 4K selector.  Admit only the exact observed one-page
+     * allocation; do not weaken the general flags check or change caching.
+     */
+    NvBool page4kKernelRequest = vmRef != NULL && p->pMemoryRef != NULL &&
+        vm->bReserveVaOnAlloc &&
+        vmRef->externalClassId == NV50_MEMORY_VIRTUAL &&
+        p->pMemoryRef->externalClassId == NV01_MEMORY_SYSTEM &&
+        p->flags == (cacheFlags | kernelFlags | page4kFlags) &&
+        p->flags2 == 0 && p->offset == 0 && *p->pDmaOffset == 0 &&
+        p->length == RM_PAGE_SIZE && root != NULL &&
+        root->Size == RM_PAGE_SIZE && memory->pMemDesc != NULL &&
+        memory->pMemDesc->Size == RM_PAGE_SIZE &&
+        memdescGetCpuCacheAttrib(root) == NV_MEMORY_CACHED;
     NV_STATUS rootStatus = _vmmLocalSysRootCheckPolicy(root, p->pGpu, 1,
                                                        wcRequest);
 
     if (status != NV_OK) return status;
     NV_PRINTF(LEVEL_ERROR,
-        "RTX615_SYSMEM_MAP L01 dest_rpc=%u dest_desc=%u dest_as=%u dest_alloc=%u dest_ref=%u dest_parent=%u dest_size=0x%llx src=%u src_same=%u src_reg=%u src_rpc=%u src_ctor=%u src_ref=%u src_hw=%u src_kva=%u root_gpu_same=%u root_size=0x%llx root_cpu=%u root_gpu=%u root_p2p=%u root_status=0x%x flags=0x%x flags2=0x%x off=0x%llx len=0x%llx dma=0x%llx list=%u wc=%u\n",
+        "RTX615_SYSMEM_MAP L01 dest_rpc=%u dest_desc=%u dest_as=%u dest_alloc=%u dest_ref=%u dest_parent=%u dest_size=0x%llx src=%u src_same=%u src_reg=%u src_rpc=%u src_ctor=%u src_ref=%u src_hw=%u src_kva=%u root_gpu_same=%u root_size=0x%llx root_cpu=%u root_gpu=%u root_p2p=%u root_status=0x%x flags=0x%x flags2=0x%x off=0x%llx len=0x%llx dma=0x%llx list=%u wc=%u p4k=%u\n",
         memory->bRpcAlloc, memory->pMemDesc != NULL,
         memory->pMemDesc != NULL ? memory->pMemDesc->_addressSpace : 0,
         memory->pMemDesc != NULL ? memory->pMemDesc->Allocated : 0,
@@ -1917,7 +1935,7 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         root != NULL ? memdescGetGpuP2PCacheAttrib(root) : 0,
         rootStatus, p->flags, p->flags2,
         p->offset, p->length, *p->pDmaOffset,
-        vm->pDmaMappingList != NULL, wcRequest);
+        vm->pDmaMappingList != NULL, wcRequest, page4kKernelRequest);
     if (memory->bRpcAlloc || memory->pMemDesc == NULL ||
         memory->pMemDesc->_addressSpace != ADDR_VIRTUAL ||
         memory->pMemDesc->Allocated != 0 ||
@@ -1929,7 +1947,7 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         source->pHwResource != NULL || source->KernelVAddr != NvP64_NULL ||
         p->pSrcGpu != p->pGpu || p->bSubdeviceHandleProvided ||
         p->bFlaMapping || p->gpuMask != NVBIT(gpuGetInstance(p->pGpu)) ||
-        (!wcRequest && p->flags != cacheFlags &&
+        (!wcRequest && !page4kKernelRequest && p->flags != cacheFlags &&
          p->flags != (cacheFlags | kernelFlags)) ||
         p->flags2 != 0 || p->offset != 0 || *p->pDmaOffset != 0 ||
         p->length == 0 || vm->pDmaMappingList != NULL ||
