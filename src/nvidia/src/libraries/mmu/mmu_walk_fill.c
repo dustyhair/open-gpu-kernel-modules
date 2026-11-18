@@ -169,7 +169,19 @@ mmuWalkFillInvalidChecked
         format->numSubLevels != 0 || walk->pUserCtx == NULL ||
         walk->flags.bAtsEnabled ||
         (walk->pStagingBuffer != NULL && walk->bUseStagingBuffer))
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE54 W00 input walk=%u format=%u write=%u order=%u "
+            "himax=%u entry=%u sublevels=%u user=%u ats=%u staging=%u\n",
+            walk != NULL, format != NULL, write != NULL, lo <= hi,
+            hi == NV_U64_MAX, format != NULL ? format->entrySize : 0,
+            format != NULL ? format->numSubLevels : 0,
+            walk != NULL && walk->pUserCtx != NULL,
+            walk != NULL ? walk->flags.bAtsEnabled : 0,
+            walk != NULL && walk->pStagingBuffer != NULL &&
+                walk->bUseStagingBuffer);
         return NV_ERR_NOT_SUPPORTED;
+    }
     pageSize = mmuFmtLevelPageSize(format);
     if (pageSize == 0 || !NV_IS_ALIGNED(lo, pageSize) ||
         !NV_IS_ALIGNED(hi + 1, pageSize))
@@ -180,10 +192,24 @@ mmuWalkFillInvalidChecked
     status = btreeSearch(lo, (NODE **)&instance,
                          (NODE *)level->pInstances);
     if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE54 W01 search status=0x%x lo=0x%llx hi=0x%llx\n",
+            status, lo, hi);
         return status;
+    }
     if (instance == NULL || instance->pMemDesc == NULL ||
         instance->pStateTracker == NULL || hi > instance->node.keyEnd)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE54 W02 instance=%u memdesc=%u tracker=%u "
+            "lo=0x%llx hi=0x%llx end=0x%llx\n",
+            instance != NULL,
+            instance != NULL && instance->pMemDesc != NULL,
+            instance != NULL && instance->pStateTracker != NULL,
+            lo, hi, instance != NULL ? instance->node.keyEnd : 0);
         return NV_ERR_NOT_SUPPORTED;
+    }
     first = mmuFmtVirtAddrToEntryIndex(format, lo);
     last = mmuFmtVirtAddrToEntryIndex(format, hi);
     if (first > last || last == NV_U32_MAX ||
@@ -193,12 +219,24 @@ mmuWalkFillInvalidChecked
         MMU_ENTRY_STATE state = mmuWalkGetEntryState(instance, i);
         if (state != MMU_ENTRY_STATE_IS_PTE &&
             state != MMU_ENTRY_STATE_INVALID)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE54 W03 state index=%u first=%u last=%u "
+                "state=%u lo=0x%llx hi=0x%llx\n",
+                i, first, last, state, lo, hi);
             return NV_ERR_NOT_SUPPORTED;
+        }
     }
     status = write(walk->pUserCtx, format, instance->pMemDesc,
                    first, last, &progress);
     if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE54 W04 writer status=0x%x first=%u last=%u "
+            "progress=%u expected=%u lo=0x%llx hi=0x%llx\n",
+            status, first, last, progress, last - first + 1, lo, hi);
         return status;
+    }
     if (progress != last - first + 1)
         return NV_ERR_INVALID_STATE;
     for (i = first; i <= last; ++i)
