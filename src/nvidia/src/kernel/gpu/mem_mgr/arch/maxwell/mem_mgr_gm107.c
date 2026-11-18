@@ -263,7 +263,7 @@ memmgrAllocDetermineAlignment_GM107
 }
 
 static NV_STATUS
-memmgrSetZbcReferenced
+_memmgrSetZbcReferencedChecked
 (
     OBJGPU *pGpu,
     NvHandle hClient,
@@ -308,14 +308,27 @@ memmgrSetZbcReferenced
                              &params,
                              sizeof(params));
 
-    NV_ASSERT_OK(status);
-
     if (bLockAcquired)
     {
         // UNLOCK: release GPUs lock
         rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
     }
 
+    return status;
+}
+
+static NV_STATUS
+memmgrSetZbcReferenced
+(
+    OBJGPU *pGpu,
+    NvHandle hClient,
+    NvHandle hDevice,
+    NvBool bZbcSurfacesExist
+)
+{
+    NV_STATUS status = _memmgrSetZbcReferencedChecked(
+        pGpu, hClient, hDevice, bZbcSurfacesExist);
+    NV_ASSERT_OK(status);
     return status;
 }
 
@@ -635,6 +648,60 @@ memmgrFreeHal_GM107
 
     return NV_OK;
 }
+
+#if defined(NV_SUNOS)
+NV_STATUS
+memmgrReleaseZbcSurfaceChecked_GM107
+(
+    OBJGPU *pGpu,
+    MemoryManager *pMemoryManager,
+    FB_ALLOC_INFO *pFbAllocInfo,
+    NvBool release
+)
+{
+    NvU32 zbcTableIndex;
+    NV_STATUS status;
+
+    if (pGpu == NULL || pMemoryManager == NULL || pFbAllocInfo == NULL ||
+        pFbAllocInfo->pageFormat == NULL || IS_VIRTUAL(pGpu) ||
+        FLD_TEST_DRF(OS32, _ATTR2, _ZBC_SKIP_ZBCREFCOUNT, _YES,
+                     pFbAllocInfo->pageFormat->attr2) ||
+        !memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_ZBC,
+                          pFbAllocInfo->format))
+        return NV_ERR_NOT_SUPPORTED;
+
+    status = _memmgrGetZbcSurfacesIndex(pGpu, pFbAllocInfo->hClient,
+                                        pFbAllocInfo->hDevice,
+                                        &zbcTableIndex);
+    if (status != NV_OK)
+        return status;
+    if (zbcTableIndex >= NV_ARRAY_ELEMENTS(pMemoryManager->zbcSurfaces) ||
+        pMemoryManager->zbcSurfaces[zbcTableIndex] == 0)
+        return NV_ERR_INVALID_STATE;
+
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_CLEANUP35 V13 zbcindex=%u count=%u release=%u "
+        "client=0x%x device=0x%x\n",
+        zbcTableIndex, pMemoryManager->zbcSurfaces[zbcTableIndex],
+        release, pFbAllocInfo->hClient, pFbAllocInfo->hDevice);
+    if (!release)
+        return NV_OK;
+
+    /* The Physical RM control is an absolute boolean. For the last local
+     * reference, obtain its acknowledgement before decrementing. A failed
+     * or ambiguous reply leaves the local count and owner intact for retry. */
+    if (pMemoryManager->zbcSurfaces[zbcTableIndex] == 1)
+    {
+        status = _memmgrSetZbcReferencedChecked(
+            pGpu, pFbAllocInfo->hClient, pFbAllocInfo->hDevice, NV_FALSE);
+        if (status != NV_OK)
+            return status == NV_ERR_GPU_IN_FULLCHIP_RESET ?
+                NV_ERR_INVALID_STATE : status;
+    }
+    pMemoryManager->zbcSurfaces[zbcTableIndex]--;
+    return NV_OK;
+}
+#endif
 
 NV_STATUS
 memmgrGetBAR1InfoForDevice_GM107

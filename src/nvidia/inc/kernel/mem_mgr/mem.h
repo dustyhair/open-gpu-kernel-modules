@@ -21,6 +21,7 @@ NV_STATUS memCheckSysmemUseChecked(RsResourceRef *);
 NV_STATUS memAdmitSysmemCpuUnmapChecked(RsResourceRef *, RsCpuMapping *, NvBool *);
 void memCommitSysmemResourceChecked(RsResourceRef *);
 NV_STATUS memAbortSysmemResourceChecked(RsResourceRef *, NvBool *);
+NV_STATUS memDestructCommonWithDeviceChecked(Memory *);
 #endif
 
 #if defined(NV_SUNOS)

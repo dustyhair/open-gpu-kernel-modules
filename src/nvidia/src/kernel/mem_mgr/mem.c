@@ -490,6 +490,55 @@ memAdmitSysmemCpuUnmapChecked
             memory->bRegisteredWithGsp,
             memory->KernelVAddr != NvP64_NULL, nativeStatus,
             ref->pClient->hClient, ref->hResource);
+
+        if (rusd == NULL || !rmapiLockIsWriteOwner() ||
+            memory->pGpu == NULL || !IsTU102(memory->pGpu) ||
+            IS_VIRTUAL(memory->pGpu) || !IS_GSP_CLIENT(memory->pGpu) ||
+            memory->pDevice == NULL || memory->pSubDevice == NULL ||
+            GPU_RES_GET_GPU(memory->pSubDevice) != memory->pGpu ||
+            GPU_RES_GET_DEVICE(memory->pSubDevice) != memory->pDevice ||
+            ref->internalClassId != classId(GpuUserSharedData) ||
+            ref->pParentRef != RES_GET_REF(memory->pSubDevice) ||
+            m != memory->pGpu->userSharedData.pMemDesc ||
+            m->_pInternalMapping != memory->pGpu->userSharedData.pMapBuffer ||
+            m->_internalMappingRefCount != 1 || m->RefCount != 2 ||
+            m->DupCount != 1 || m->childDescriptorCnt != 0 ||
+            m->_pParentDescriptor != NULL || m->_pIommuMappings != NULL ||
+            !memory->bConstructed || memory->bRegisteredWithGsp ||
+            memory->bRpcAlloc || staticCast(memory, RmResource)->bRpcFree ||
+            memory->pHwResource != NULL || memory->KernelVAddr != NvP64_NULL ||
+            listCount(&ref->cpuMappings) != 1 ||
+            listHead(&ref->cpuMappings) != mapping ||
+            listCount(&ref->backRefs) != 0 ||
+            mapCount(&ref->interMappingContextMap) != 0 ||
+            listCount(&ref->interBackRefsMappable) != 0 ||
+            listCount(&ref->interBackRefsContext) != 0 ||
+            multimapCountItems(&ref->childRefMap) != 0 ||
+            multimapCountItems(&ref->depRefMap) != 0 ||
+            multimapCountItems(&ref->depBackRefMap) != 0 ||
+            mapping->pResourceRef != ref || mapping->pContextRef == NULL ||
+            mapping->pContextRef != ref->pParentRef ||
+            mapping->pContextRef->internalClassId != classId(Subdevice) ||
+            mapping->pPrivate == NULL || mapping->pPrivate->bKernel ||
+            mapping->pPrivate->pGpu != memory->pGpu ||
+            mapping->pPrivate->pPriv != NvP64_NULL ||
+            mapping->pPrivate->protect != NV_PROTECT_READABLE ||
+            mapping->pPrivate->memArea.numRanges != 0 ||
+            mapping->offset != 0 || mapping->length != memdescGetSize(m) ||
+            mapping->pLinearAddress == NvP64_NULL ||
+            mapping->processId != osGetCurrentProcess() ||
+            !FLD_TEST_DRF(OS33, _FLAGS, _MAPPING, _DIRECT, mapping->flags) ||
+            !FLD_TEST_DRF(OS33, _FLAGS, _MEM_SPACE, _CLIENT, mapping->flags) ||
+            FLD_TEST_DRF(OS33, _FLAGS, _OS_DESCRIPTOR, _ENABLE,
+                         mapping->flags))
+            return NV_ERR_NOT_SUPPORTED;
+
+        /* The native devmap reference outlives the first close callback.
+         * Leave the Resource Server mapping linked until that reference has
+         * actually drained; the later retry performs the checked unmap. */
+        if (nativeStatus != NV_OK)
+            return NV_OK;
+        *checked = NV_TRUE;
         return NV_OK;
     }
 
@@ -828,7 +877,7 @@ void memCommitSysmemResourceChecked(RsResourceRef *ref)
 }
 
 /* Declaration of the checked metadata-only companion defined below. */
-static NV_STATUS _memDestructCommonWithDeviceChecked(Memory *);
+NV_STATUS memDestructCommonWithDeviceChecked(Memory *);
 
 NV_STATUS memAbortSysmemResourceChecked(RsResourceRef *ref, NvBool *transferred)
 {
@@ -850,7 +899,7 @@ NV_STATUS memAbortSysmemResourceChecked(RsResourceRef *ref, NvBool *transferred)
     if (status != NV_OK) return status;
     if (memory->bConstructed && memory->pDevice != NULL)
     {
-        status = _memDestructCommonWithDeviceChecked(memory);
+        status = memDestructCommonWithDeviceChecked(memory);
         if (status != NV_OK) return status;
     }
     memory->bConstructed = NV_FALSE;
@@ -1016,6 +1065,9 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
         return NV_OK;
     diag = ref->externalClassId == NV01_MEMORY_SYSTEM;
     diagRusd = ref->externalClassId == RM_USER_SHARED_DATA;
+    if (diagRusd)
+        return gpushareddataPrepareFreeChecked(
+            dynamicCast(ref->pResource, GpuUserSharedData), ref, release);
     owner = _memSysmemBackingOwner(memory);
     if (owner == NULL)
     {
@@ -1824,8 +1876,8 @@ _memUnregisterFromGsp
 }
 
 #if defined(NV_SUNOS)
-static NV_STATUS
-_memDestructCommonWithDeviceChecked
+NV_STATUS
+memDestructCommonWithDeviceChecked
 (
     Memory *pMemory
 )
@@ -1955,7 +2007,7 @@ done:
 
 static void _memDestructCommonWithDevice(Memory *memory)
 {
-    NV_STATUS status = _memDestructCommonWithDeviceChecked(memory);
+    NV_STATUS status = memDestructCommonWithDeviceChecked(memory);
     NV_ASSERT(status == NV_OK);
 }
 #else
@@ -2672,6 +2724,6 @@ NV_STATUS memDetachFbMetadataChecked(Memory *memory)
         memory->KernelVAddr != NvP64_NULL || memory->pMemDesc == NULL ||
         memory->pMemDesc->_addressSpace != ADDR_FBMEM)
         return NV_ERR_NOT_SUPPORTED;
-    return _memDestructCommonWithDeviceChecked(memory);
+    return memDestructCommonWithDeviceChecked(memory);
 }
 #endif

@@ -38,6 +38,7 @@
 #include "core/locks.h"
 #include "nvctassert.h"
 #include "gpu/conf_compute/conf_compute.h"
+#include "kernel/mem_mgr/mem.h"
 
 
 #include "gpu/mig_mgr/kernel_mig_manager.h"
@@ -47,6 +48,95 @@ static NV_STATUS _gpushareddataSendDataPollRpc(OBJGPU *pGpu, NvU64 polledDataMas
 static inline void _gpushareddataUpdateSeqOpen(PORT_ATOMIC NvU64 *pSeq);
 static inline void _gpushareddataUpdateSeqClose(PORT_ATOMIC NvU64 *pSeq);
 static NV_STATUS _handlePollMaskHelper(OBJGPU *, NvBool, NvBool);
+
+#if defined(NV_SUNOS)
+NV_STATUS
+gpushareddataPrepareFreeChecked
+(
+    GpuUserSharedData *pData,
+    RsResourceRef *ref,
+    NvBool release
+)
+{
+    Memory *memory;
+    MEMORY_DESCRIPTOR *m;
+    OBJGPU *gpu;
+    NODE *node = NULL;
+    NV_STATUS status;
+    NvU64 oldMask;
+    NvU32 oldInterval;
+
+    if (pData == NULL || ref == NULL || ref->pResource == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    memory = staticCast(pData, Memory);
+    m = memory->pMemDesc;
+    gpu = memory->pGpu;
+    if (!rmapiLockIsWriteOwner() || gpu == NULL ||
+        (!rmGpuLockIsOwner() &&
+         !rmDeviceGpuLockIsOwner(gpu->gpuInstance)))
+        return NV_ERR_INVALID_LOCK_STATE;
+    if (!IsTU102(gpu) || IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu) ||
+        ref->externalClassId != RM_USER_SHARED_DATA ||
+        ref->internalClassId != classId(GpuUserSharedData) ||
+        memory->pDevice == NULL || memory->pSubDevice == NULL ||
+        GPU_RES_GET_GPU(memory->pSubDevice) != gpu ||
+        GPU_RES_GET_DEVICE(memory->pSubDevice) != memory->pDevice ||
+        ref->pParentRef != RES_GET_REF(memory->pSubDevice) ||
+        m == NULL || m != gpu->userSharedData.pMemDesc ||
+        m->_addressSpace != ADDR_SYSMEM ||
+        m->_pInternalMapping != gpu->userSharedData.pMapBuffer ||
+        m->_internalMappingRefCount != 1 || m->RefCount != 2 ||
+        m->DupCount != 1 || m->childDescriptorCnt != 0 ||
+        m->_pParentDescriptor != NULL || m->_pIommuMappings != NULL ||
+        listCount(&ref->cpuMappings) != 0 ||
+        listCount(&ref->backRefs) != 0 ||
+        mapCount(&ref->interMappingContextMap) != 0 ||
+        listCount(&ref->interBackRefsMappable) != 0 ||
+        listCount(&ref->interBackRefsContext) != 0 ||
+        multimapCountItems(&ref->childRefMap) != 0 ||
+        multimapCountItems(&ref->depRefMap) != 0 ||
+        multimapCountItems(&ref->depBackRefMap) != 0 ||
+        !memory->bConstructed || memory->bRegisteredWithGsp ||
+        memory->bRpcAlloc || staticCast(memory, RmResource)->bRpcFree ||
+        memory->pHwResource != NULL || memory->KernelVAddr != NvP64_NULL ||
+        memory->RefCount != 1 || memory->dupListItem.pNext != memory ||
+        memory->dupListItem.pPrev != memory)
+        return NV_ERR_NOT_SUPPORTED;
+
+    status = btreeSearch(memory->Node.keyStart, &node,
+                         memory->pDevice->DevMemoryTable);
+    if (status != NV_OK || node != &memory->Node ||
+        memory->Node.keyStart != ref->hResource ||
+        memory->Node.keyEnd != ref->hResource ||
+        memory->Node.Data != memory)
+        return NV_ERR_NOT_SUPPORTED;
+    if (!release)
+        return NV_OK;
+
+    oldMask = pData->polledDataMask;
+    oldInterval = pData->pollingIntervalMs;
+    pData->polledDataMask = 0;
+    pData->pollingIntervalMs = gpu->userSharedData.defaultPollingIntervalMs;
+    status = _handlePollMaskHelper(gpu, NV_FALSE, NV_TRUE);
+    if (status != NV_OK)
+    {
+        pData->polledDataMask = oldMask;
+        pData->pollingIntervalMs = oldInterval;
+        return status == NV_ERR_GPU_IN_FULLCHIP_RESET ?
+            NV_ERR_INVALID_STATE : status;
+    }
+
+    /* Polling is now acknowledged without this wrapper. Metadata detach is
+     * checked and repeatable. Only after it succeeds do we drop the one
+     * wrapper descriptor reference; the GPU-global backing and internal map
+     * remain owned by gpuDestroyRusdMemory(). */
+    status = memDestructCommonWithDeviceChecked(memory);
+    if (status != NV_OK)
+        return status;
+    memdescRemoveRef(m);
+    return NV_OK;
+}
+#endif
 
 //
 // A subtle difference between vGPU and MODS/CC is that we create RUSD memory for vGPU

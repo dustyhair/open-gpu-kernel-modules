@@ -1198,7 +1198,7 @@ done:
 typedef struct nv_fb_retire {
     struct nv_fb_retire *next;
     RsResourceRef *ref;
-    NvBool localOnly, remoteDone, localDetached;
+    NvBool localOnly, remoteDone, localDetached, hadHw, hwDone;
     NvU32 provenance;
 } NV_FB_RETIRE;
 static volatile NvU32 nvFbRetireCount;
@@ -1283,6 +1283,8 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
     NV_FB_RETIRE *record;
     NODE *node = NULL;
     NV_STATUS status;
+    FB_ALLOC_INFO zbcInfo;
+    FB_ALLOC_PAGE_FORMAT zbcFormat;
 #define VIDMEM_REJECT(_id, _condition)                                      \
     do {                                                                   \
         if (_condition)                                                    \
@@ -1357,7 +1359,23 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
             memmgrIsScrubOnFreeEnabled(memoryManager),
             ref->pClient->hClient, ref->hResource, release);
     }
-    VIDMEM_REJECT(29, memory->pHwResource != NULL);
+    if (memory->pHwResource != NULL)
+    {
+        MemoryManager *memoryManager = GPU_GET_MEMORY_MANAGER(gpu);
+        NvU32 hwResId = memory->pHwResource->hwResId;
+
+        VIDMEM_REJECT(29, memory->pHwResource->refCount != 1 ||
+            memory->pHwResource->isVgpuHostAllocated ||
+            memory->pHwResource->comprCovg != 0 ||
+            memory->pHwResource->ctagOffset != 0 ||
+            FB_HWRESID_CTAGID_VAL_FERMI(hwResId) !=
+                FB_HWRESID_CTAGID_VAL_FERMI(-1) ||
+            memdescGetHwResId(m) != hwResId ||
+            !memmgrIsKind_HAL(memoryManager, FB_IS_KIND_ZBC,
+                              memdescGetPteKind(m)) ||
+            FLD_TEST_DRF(OS32, _ATTR2, _ZBC_SKIP_ZBCREFCOUNT, _YES,
+                         memory->pHwResource->attr2));
+    }
     VIDMEM_REJECT(30, memory->KernelVAddr != NvP64_NULL);
     VIDMEM_REJECT(31, memory->RefCount != 1);
     VIDMEM_REJECT(32,
@@ -1429,6 +1447,7 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
         if (record == NULL) return NV_ERR_NO_MEMORY;
         portMemSet(record, 0, sizeof(*record)); record->ref = ref;
         record->localOnly = !memory->bRegisteredWithGsp;
+        record->hadHw = memory->pHwResource != NULL;
         record->provenance = pma->sunosFbRemoteState;
         record->next = device->fb_retire; device->fb_retire = record;
         portAtomicIncrementU32(&nvFbRetireCount);
@@ -1451,6 +1470,32 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
         memory->bRegisteredWithGsp = NV_FALSE;
         staticCast(memory, RmResource)->bRpcFree = NV_FALSE;
     }
+    if (record->hadHw && !record->hwDone)
+    {
+        if (memory->pHwResource == NULL)
+            return NV_ERR_INVALID_STATE;
+        portMemSet(&zbcInfo, 0, sizeof(zbcInfo));
+        portMemSet(&zbcFormat, 0, sizeof(zbcFormat));
+        zbcInfo.pageFormat = &zbcFormat;
+        zbcFormat.type = memory->Type;
+        zbcFormat.attr = memory->pHwResource->attr;
+        zbcFormat.attr2 = memory->pHwResource->attr2;
+        zbcInfo.hwResId = memory->pHwResource->hwResId;
+        zbcInfo.size = memory->Length;
+        zbcInfo.format = memdescGetPteKind(m);
+        zbcInfo.hClient = ref->pClient->hClient;
+        zbcInfo.hDevice = RES_GET_HANDLE(memory->pDevice);
+        status = memmgrReleaseZbcSurfaceChecked_GM107(
+            gpu, GPU_GET_MEMORY_MANAGER(gpu), &zbcInfo, release);
+        if (status != NV_OK)
+            return status;
+        if (release)
+        {
+            portMemFree(memory->pHwResource);
+            memory->pHwResource = NULL;
+            record->hwDone = NV_TRUE;
+        }
+    }
     if (release && !record->localDetached) {
         /* Checked metadata detach returns actual btree failure. It cannot
          * free PMA pages or drop the descriptor needed for retry here. */
@@ -1471,6 +1516,7 @@ static void _vidmemFinishRetireChecked(VideoMemory *video)
     record = *link;
     if (record != NULL) {
         NV_ASSERT((record->localOnly || record->remoteDone) &&
+                  (!record->hadHw || record->hwDone) &&
                   record->localDetached &&
                   ((record->localOnly &&
                     record->provenance == NV_PMA_SUNOS_FB_REMOTE_LOCAL) ||
