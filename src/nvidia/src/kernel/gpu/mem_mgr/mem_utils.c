@@ -24,6 +24,9 @@
 #include "gpu/mem_mgr/mem_mgr.h"
 #include "gpu/mem_mgr/heap_base.h"
 #include "gpu/mem_mgr/mem_utils.h"
+#if defined(NV_SUNOS)
+#include "platform/sli/sli.h"
+#endif
 #include "gpu/mem_mgr/virt_mem_allocator_common.h"
 #include "os/nv_memory_type.h"
 #include "core/locks.h"
@@ -125,6 +128,52 @@ memmgrGetMemTransferType
 
     return transferType;
 }
+
+static NV_STATUS _memmgrMemsetWithGsp(OBJGPU *, TRANSFER_SURFACE *, NvU32,
+                                      NvU64);
+
+#if defined(NV_SUNOS)
+/* Zero only the selected PTE bytes through the existing synchronous GSP
+ * MEMSET control. The caller owns the page-table descriptor and every higher
+ * level resource until a later checked TLB acknowledgement. A failed control
+ * is treated as uncertain by that caller and is never silently retried. */
+NV_STATUS
+memmgrZeroPteEntriesChecked
+(
+    OBJGPU            *gpu,
+    MEMORY_DESCRIPTOR *memory,
+    NvU64              offset,
+    NvU64              bytes
+)
+{
+    TRANSFER_SURFACE destination = {0};
+    NV_STATUS status;
+
+    if (gpu == NULL || memory == NULL || bytes == 0 ||
+        memory->pGpu != gpu || !IsTU102(gpu) || !IS_GSP_CLIENT(gpu) ||
+        IS_VIRTUAL(gpu) || gpuIsCCFeatureEnabled(gpu) ||
+        IsSLIEnabled(gpu) ||
+        memdescGetAddressSpace(memory) != ADDR_FBMEM ||
+        offset > memdescGetSize(memory) ||
+        bytes > memdescGetSize(memory) - offset)
+        return NV_ERR_NOT_SUPPORTED;
+    if (!rmapiLockIsWriteOwner() || !rmGpuLockIsOwner())
+        return NV_ERR_INVALID_LOCK_STATE;
+    if (API_GPU_IN_RESET_SANITY_CHECK(gpu) ||
+        !API_GPU_ATTACHED_SANITY_CHECK(gpu))
+        return NV_ERR_INVALID_STATE;
+
+    destination.pMemDesc = memory;
+    destination.offset = offset;
+    status = _memmgrMemsetWithGsp(gpu, &destination, 0, bytes);
+    if (status != NV_OK)
+        return status;
+    if (API_GPU_IN_RESET_SANITY_CHECK(gpu) ||
+        !API_GPU_ATTACHED_SANITY_CHECK(gpu))
+        return NV_ERR_INVALID_STATE;
+    return NV_OK;
+}
+#endif
 
 static NV_STATUS
 memmgrCheckSurfaceBounds

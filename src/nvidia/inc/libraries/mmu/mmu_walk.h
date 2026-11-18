@@ -916,6 +916,15 @@ mmuWalkSetCallbacks
     const MMU_WALK_CALLBACKS *pCb
 );
 
+#if defined(NV_SUNOS)
+typedef NV_STATUS MmuWalkCheckedFill(MMU_WALK_USER_CTX *,
+    const MMU_FMT_LEVEL *, const MMU_WALK_MEMDESC *, NvU32, NvU32, NvU32 *);
+NV_STATUS mmuWalkFillInvalidChecked(MMU_WALK *, const MMU_FMT_LEVEL *,
+                                    NvU64, NvU64, MmuWalkCheckedFill *);
+NV_STATUS gmmuRetirePteEntriesChecked(MMU_WALK_USER_CTX *,
+                                      const MMU_FMT_LEVEL *, NvU64, NvU64);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

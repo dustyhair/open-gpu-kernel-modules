@@ -144,6 +144,69 @@ NV_STATUS mmuWalkFill
     return NV_OK;
 }
 
+#if defined(NV_SUNOS)
+/* Write invalid leaf PTEs without publishing tracker progress until the
+ * checked writer reports the complete range. This does not remove the VAS
+ * mapping ledger, free a page table, or issue the TLB invalidation. */
+NV_STATUS
+mmuWalkFillInvalidChecked
+(
+    MMU_WALK             *walk,
+    const MMU_FMT_LEVEL  *format,
+    NvU64                 lo,
+    NvU64                 hi,
+    MmuWalkCheckedFill   *write
+)
+{
+    const MMU_WALK_LEVEL *level;
+    MMU_WALK_LEVEL_INST *instance = NULL;
+    NvU32 first, last, progress = 0, i;
+    NvU64 pageSize;
+    NV_STATUS status;
+
+    if (walk == NULL || format == NULL || write == NULL || lo > hi ||
+        hi == NV_U64_MAX || format->entrySize == 0 ||
+        format->numSubLevels != 0 || walk->pUserCtx == NULL ||
+        walk->flags.bAtsEnabled ||
+        (walk->pStagingBuffer != NULL && walk->bUseStagingBuffer))
+        return NV_ERR_NOT_SUPPORTED;
+    pageSize = mmuFmtLevelPageSize(format);
+    if (pageSize == 0 || !NV_IS_ALIGNED(lo, pageSize) ||
+        !NV_IS_ALIGNED(hi + 1, pageSize))
+        return NV_ERR_INVALID_ARGUMENT;
+    level = mmuWalkFindLevel(walk, format);
+    if (level == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    status = btreeSearch(lo, (NODE **)&instance,
+                         (NODE *)level->pInstances);
+    if (status != NV_OK)
+        return status;
+    if (instance == NULL || instance->pMemDesc == NULL ||
+        instance->pStateTracker == NULL || hi > instance->node.keyEnd)
+        return NV_ERR_NOT_SUPPORTED;
+    first = mmuFmtVirtAddrToEntryIndex(format, lo);
+    last = mmuFmtVirtAddrToEntryIndex(format, hi);
+    if (first > last || last == NV_U32_MAX ||
+        (NvU64)last + 1 > instance->memSize / format->entrySize)
+        return NV_ERR_INVALID_ARGUMENT;
+    for (i = first; i <= last; ++i) {
+        MMU_ENTRY_STATE state = mmuWalkGetEntryState(instance, i);
+        if (state != MMU_ENTRY_STATE_IS_PTE &&
+            state != MMU_ENTRY_STATE_INVALID)
+            return NV_ERR_NOT_SUPPORTED;
+    }
+    status = write(walk->pUserCtx, format, instance->pMemDesc,
+                   first, last, &progress);
+    if (status != NV_OK)
+        return status;
+    if (progress != last - first + 1)
+        return NV_ERR_INVALID_STATE;
+    for (i = first; i <= last; ++i)
+        mmuWalkSetEntryState(instance, i, MMU_ENTRY_STATE_INVALID);
+    return NV_OK;
+}
+#endif
+
 /*!
  * TODO
  */

@@ -1319,6 +1319,65 @@ static NV_STATUS _kchannelNoForeignVaChecked(RsClient *client, OBJGPU *gpu, OBJV
     }
     return NV_OK;
 }
+
+NV_STATUS
+kchannelAdmitActiveVaUnmapChecked
+(
+    RsClient  *client,
+    OBJGPU    *gpu,
+    OBJVASPACE *scope
+)
+{
+    OBJGVASPACE *gvas;
+    GVAS_GPU_STATE *state;
+    RS_ITERATOR it;
+    NV_STATUS status;
+
+    if (client == NULL || gpu == NULL || scope == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    if (!rmapiLockIsWriteOwner() || !rmGpuLockIsOwner())
+        return NV_ERR_INVALID_LOCK_STATE;
+    if (client->bDisabled || !IsTU102(gpu) || IS_VIRTUAL(gpu) ||
+        !IS_GSP_CLIENT(gpu) || gpuIsCCFeatureEnabled(gpu) ||
+        IsSLIEnabled(gpu) || gpu->pGpuArch->bGpuArchIsZeroFb ||
+        scope->gpuMask != NVBIT32(gpu->gpuInstance) ||
+        (vaspaceGetFlags(scope) &
+            (VASPACE_FLAGS_SPARSIFIED | VASPACE_FLAGS_FLA)) != 0)
+        return NV_ERR_NOT_SUPPORTED;
+
+    gvas = dynamicCast(scope, OBJGVASPACE);
+    if (gvas == NULL)
+        return NV_ERR_NOT_SUPPORTED;
+    state = gvaspaceGetGpuState(gvas, gpu);
+    if (state == NULL || state->pWalk == NULL || state->pFmt == NULL ||
+        mmuWalkGetUserCtx(state->pWalk) == NULL)
+        return NV_ERR_INVALID_STATE;
+
+    status = _kchannelNoForeignVaChecked(client, gpu, scope);
+    if (status != NV_OK)
+        return status;
+
+    it = clientRefIter(client, NULL, classId(KernelChannel),
+                       RS_ITERATE_DESCENDANTS, NV_TRUE);
+    while (clientRefIterNext(client, &it)) {
+        KernelChannel *channel =
+            dynamicCast(it.pResourceRef->pResource, KernelChannel);
+        if (channel != NULL && GPU_RES_GET_GPU(channel) == gpu &&
+            channel->pVAS == scope) {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_ACTIVE_UNMAP A05 channel-present client=0x%x "
+                "resource=0x%x\n",
+                client->hClient, it.pResourceRef->hResource);
+            return NV_ERR_STATE_IN_USE;
+        }
+    }
+
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_ACTIVE_UNMAP A06 channel-empty client=0x%x vas=%p\n",
+        client->hClient, scope);
+    return NV_OK;
+}
+
 NV_STATUS kchannelAdmitVaRetireChecked(RsClient *client, OBJGPU *gpu, OBJVASPACE *scope)
 {
     RS_ITERATOR it;

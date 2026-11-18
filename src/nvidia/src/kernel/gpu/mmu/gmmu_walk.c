@@ -23,6 +23,9 @@
 
 #include "gpu/gpu.h"
 #include "gpu/mem_mgr/mem_mgr.h"
+#if defined(NV_SUNOS)
+#include "gpu/mem_mgr/mem_utils.h"
+#endif
 #include "mem_mgr/gpu_vaspace.h"
 #include "mem_mgr/fabric_vaspace.h"
 #include "gpu/mmu/kern_gmmu.h"
@@ -56,6 +59,63 @@ _gmmuMemDescCacheCreate(MMU_WALK_USER_CTX *pUserCtx,
 
 static PMEMORY_DESCRIPTOR
 _gmmuMemDescCacheAlloc(MMU_WALK_USER_CTX *pUserCtx);
+
+#if defined(NV_SUNOS)
+/* The checked leaf teardown uses the existing synchronous GSP MEMSET
+ * control. It reports progress only after the complete byte range succeeds;
+ * the caller retains every page-table and VAS owner on any other result. */
+static NV_STATUS
+_gmmuZeroEntriesChecked
+(
+    MMU_WALK_USER_CTX       *pUserCtx,
+    const MMU_FMT_LEVEL     *pLevelFmt,
+    const MMU_WALK_MEMDESC  *pMemDesc,
+    NvU32                    first,
+    NvU32                    last,
+    NvU32                   *pProgress
+)
+{
+    NvU64 count;
+    NvU64 offset;
+    NvU64 bytes;
+    NV_STATUS status;
+
+    if (pProgress == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    *pProgress = 0;
+    if (pUserCtx == NULL || pLevelFmt == NULL || pMemDesc == NULL ||
+        first > last || pLevelFmt->entrySize == 0)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    count = (NvU64)last - first + 1;
+    if (count > NV_U32_MAX)
+        return NV_ERR_INVALID_ARGUMENT;
+    offset = (NvU64)first * pLevelFmt->entrySize;
+    bytes = count * pLevelFmt->entrySize;
+    status = memmgrZeroPteEntriesChecked(pUserCtx->pGpu,
+        (MEMORY_DESCRIPTOR *)pMemDesc, offset, bytes);
+    if (status == NV_OK)
+        *pProgress = (NvU32)count;
+    return status;
+}
+
+NV_STATUS
+gmmuRetirePteEntriesChecked
+(
+    MMU_WALK_USER_CTX      *pUserCtx,
+    const MMU_FMT_LEVEL    *pLevelFmt,
+    NvU64                   vaLo,
+    NvU64                   vaHi
+)
+{
+    if (pUserCtx == NULL || pUserCtx->pGpuState == NULL ||
+        pUserCtx->pGpuState->pWalk == NULL || pLevelFmt == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    return mmuWalkFillInvalidChecked(pUserCtx->pGpuState->pWalk,
+                                     pLevelFmt, vaLo, vaHi,
+                                     _gmmuZeroEntriesChecked);
+}
+#endif
 
 /*!
  * Utility function to get the number of Page Dirs to loop over.

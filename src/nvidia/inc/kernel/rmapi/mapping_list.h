@@ -68,6 +68,11 @@ struct _def_client_dma_mapping_info
     NvBool map40Experimental;
     NvBool map40PendingFinalize;
     NvBool map40Counted;
+    NvBool checkedPteTeardown;
+    NvBool checkedPteWriteComplete;
+    NvBool checkedPteWriteUncertain;
+    NvBool checkedVasLedgerRemoved;
+    NvBool checkedTlbInvalidated;
 #endif
     NvU64                 DmaOffset;
     void*                 KernelVAddr[NV_MAX_SUBDEVICES];   // Kernel's virtual address, if required

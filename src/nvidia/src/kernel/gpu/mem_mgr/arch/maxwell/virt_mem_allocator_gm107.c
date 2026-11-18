@@ -1610,6 +1610,53 @@ dmaFreeMapping_GM107
                 return status;
             }
 
+#if defined(NV_SUNOS)
+            if (pCliMapInfo->pDmaMappingInfo->checkedPteTeardown)
+            {
+                CLI_DMA_MAPPING_INFO *pMapping =
+                    pCliMapInfo->pDmaMappingInfo;
+                OBJGVASPACE *pGVAS = dynamicCast(pVAS, OBJGVASPACE);
+                KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
+
+                if (pGVAS == NULL || p2p != NVOS46_FLAGS_P2P_ENABLE_NONE ||
+                    pMapping->Flags != 0 || pMapping->Flags2 != 0 ||
+                    pMapping->checkedLength != 0x40000 ||
+                    pTempMemDesc->Size != pMapping->checkedLength ||
+                    memdescGetCpuCacheAttrib(pTempMemDesc) !=
+                        NV_MEMORY_WRITECOMBINED ||
+                    pageOffset != 0 || mapLength != pMapping->checkedLength ||
+                    vaLo != vAddr || vaHi < vaLo ||
+                    pMapping->checkedPteWriteUncertain)
+                    return pMapping->checkedPteWriteUncertain ?
+                           NV_ERR_STATE_IN_USE : NV_ERR_NOT_SUPPORTED;
+
+                if (!pMapping->checkedPteWriteComplete ||
+                    !pMapping->checkedVasLedgerRemoved)
+                {
+                    status = gvaspaceUnmapLeafChecked(pGVAS, pGpu,
+                        vaLo, vaHi, pageSize,
+                        &pMapping->checkedPteWriteComplete,
+                        &pMapping->checkedVasLedgerRemoved,
+                        &pMapping->checkedPteWriteUncertain);
+                    if (status != NV_OK)
+                        return status;
+                }
+
+                if (!pMapping->checkedTlbInvalidated)
+                {
+                    kbusFlush_HAL(pGpu, pKernelBus,
+                                  BUS_FLUSH_VIDEO_MEMORY |
+                                  BUS_FLUSH_SYSTEM_MEMORY);
+                    status = gvaspaceInvalidateTlb(pGVAS, pGpu,
+                                                   PTE_DOWNGRADE);
+                    if (status != NV_OK)
+                        return status;
+                    pMapping->checkedTlbInvalidated = NV_TRUE;
+                }
+            }
+            else
+#endif
+            {
             status = dmaUpdateVASpace_HAL(pGpu, pDma,
                                           pVAS,
                                           pTempMemDesc,
@@ -1631,6 +1678,7 @@ dmaFreeMapping_GM107
                 NV_PRINTF(LEVEL_ERROR, "error updating VA space.\n");
                 vaspaceFree(pVAS, vaLo);
                 return status;
+            }
             }
         }
         SLI_LOOP_END

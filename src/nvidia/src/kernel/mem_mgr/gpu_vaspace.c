@@ -2099,6 +2099,113 @@ gvaspaceUnmap_IMPL
     gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
 }
 
+#if defined(NV_SUNOS)
+/* Retire one exact, fully mapped leaf range without freeing page-table
+ * backing. PTE completion and ledger removal are separate durable phases so
+ * a later caller can resume after a ledger failure without rewriting PTEs.
+ * A failed PTE control is treated as uncertain and must not be resent. */
+NV_STATUS
+gvaspaceUnmapLeafChecked
+(
+    OBJGVASPACE *pGVAS,
+    OBJGPU      *pGpu,
+    NvU64        vaLo,
+    NvU64        vaHi,
+    NvU64        pageSize,
+    NvBool      *pPteComplete,
+    NvBool      *pLedgerRemoved,
+    NvBool      *pUncertain
+)
+{
+    OBJVASPACE *pVAS = staticCast(pGVAS, OBJVASPACE);
+    GVAS_GPU_STATE *pGpuState;
+    const MMU_FMT_LEVEL *pLevelFmt;
+    EMEMBLOCK *pMemBlock;
+    GVAS_BLOCK *pVASBlock;
+    GVAS_MAPPING *pMapNode = NULL;
+    MMU_WALK_USER_CTX userCtx = {0};
+    NvU32 gpuMask;
+    NV_STATUS status;
+
+    if (pGVAS == NULL || pGpu == NULL || pPteComplete == NULL ||
+        pLedgerRemoved == NULL || pUncertain == NULL || vaLo > vaHi ||
+        vaHi == NV_U64_MAX || pageSize == 0 ||
+        (pageSize & (pageSize - 1)) != 0 ||
+        !NV_IS_ALIGNED(vaLo, pageSize) ||
+        !NV_IS_ALIGNED(vaHi + 1, pageSize))
+        return NV_ERR_INVALID_ARGUMENT;
+    if (*pUncertain)
+        return NV_ERR_STATE_IN_USE;
+    if (!rmapiLockIsWriteOwner() || !rmGpuLockIsOwner())
+        return NV_ERR_INVALID_LOCK_STATE;
+    if (gpumgrGetBcEnabledStatus(pGpu) ||
+        pVAS->gpuMask != NVBIT(pGpu->gpuInstance) ||
+        (pGVAS->flags & (VASPACE_FLAGS_SPARSIFIED | VASPACE_FLAGS_FLA)) != 0)
+        return NV_ERR_NOT_SUPPORTED;
+
+    pMemBlock = pGVAS->pHeap->eheapGetBlock(pGVAS->pHeap, vaLo, 0);
+    if (pMemBlock == NULL || vaHi > pMemBlock->end || pMemBlock->pData == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    pVASBlock = (GVAS_BLOCK *)pMemBlock->pData;
+    if (pVASBlock->flags.bSparse || pVASBlock->pMapTree == NULL)
+        return NV_ERR_NOT_SUPPORTED;
+
+    gpuMask = NVBIT(pGpu->gpuInstance);
+    status = btreeSearch(vaLo, (NODE **)&pMapNode,
+                         &pVASBlock->pMapTree->node);
+    if (status != NV_OK)
+        return status;
+    if (pMapNode == NULL || pMapNode->node.keyStart != vaLo ||
+        pMapNode->node.keyEnd != vaHi || pMapNode->gpuMask != gpuMask)
+        return NV_ERR_NOT_SUPPORTED;
+
+    if (!*pPteComplete)
+    {
+        pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
+        if (pGpuState == NULL || pGpuState->pFmt == NULL ||
+            pGpuState->pWalk == NULL)
+            return NV_ERR_INVALID_STATE;
+        pLevelFmt = mmuFmtFindLevelWithPageShift(pGpuState->pFmt->pRoot,
+                                                 BIT_IDX_64(pageSize));
+        if (pLevelFmt == NULL || pLevelFmt->numSubLevels != 0)
+            return NV_ERR_NOT_SUPPORTED;
+        status = gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock,
+                                            &userCtx);
+        if (status != NV_OK)
+            return status;
+        status = gmmuRetirePteEntriesChecked(&userCtx, pLevelFmt,
+                                             vaLo, vaHi);
+        gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
+        if (status != NV_OK)
+        {
+            *pUncertain = NV_TRUE;
+            return status;
+        }
+        *pPteComplete = NV_TRUE;
+    }
+
+    if (!*pLedgerRemoved)
+    {
+        pMapNode = NULL;
+        if (pVASBlock->pMapTree == NULL)
+            return NV_ERR_INVALID_STATE;
+        status = btreeSearch(vaLo, (NODE **)&pMapNode,
+                             &pVASBlock->pMapTree->node);
+        if (status != NV_OK)
+            return status;
+        if (pMapNode == NULL || pMapNode->node.keyStart != vaLo ||
+            pMapNode->node.keyEnd != vaHi || pMapNode->gpuMask != gpuMask)
+            return NV_ERR_INVALID_STATE;
+        status = _gvaspaceMappingRemove(pGVAS, pGpu, pVASBlock,
+                                        vaLo, vaHi);
+        if (status != NV_OK)
+            return status;
+        *pLedgerRemoved = NV_TRUE;
+    }
+    return NV_OK;
+}
+#endif
+
 NV_STATUS
 gvaspaceInvalidateTlb_IMPL
 (

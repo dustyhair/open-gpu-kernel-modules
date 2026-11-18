@@ -45,4 +45,9 @@ NV_STATUS memUtilsAllocMemDesc(OBJGPU *pGpu, MEMORY_ALLOCATION_REQUEST *pAllocRe
 
 NV_STATUS  memUtilsMemSetNoBAR2(OBJGPU *pGpu, PMEMORY_DESCRIPTOR pMemDesc, NvU8 value);
 
+#if defined(NV_SUNOS)
+NV_STATUS memmgrZeroPteEntriesChecked(OBJGPU *, MEMORY_DESCRIPTOR *, NvU64,
+                                      NvU64);
+#endif
+
 #endif //_MEM_UTILS_H_
