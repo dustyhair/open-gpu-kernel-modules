@@ -641,6 +641,13 @@ continue_alloc_object:
             // flag NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE is set, bad_argument
             // will be passed back from the HAL
             //
+#if defined(NV_SUNOS)
+            if (memmgrZbcReleasePending_GM107(pGpu, pMemoryManager))
+            {
+                status = NV_ERR_STATE_IN_USE;
+                goto done_fbmem;
+            }
+#endif
             status = memmgrAllocHwResources(pGpu, pMemoryManager, pFbAllocInfo);
             if (status != NV_OK)
             {

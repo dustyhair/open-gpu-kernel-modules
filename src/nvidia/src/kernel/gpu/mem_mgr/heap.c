@@ -2690,6 +2690,14 @@ NV_STATUS heapAllocHint_IMPL
     //
     flags = pFbAllocInfo->pageFormat->flags;
     pFbAllocInfo->pageFormat->flags |= NVOS32_ALLOC_FLAGS_SKIP_RESOURCE_ALLOC;
+#if defined(NV_SUNOS)
+    if (memmgrZbcReleasePending_GM107(pGpu, pMemoryManager))
+    {
+        pFbAllocInfo->pageFormat->flags = flags;
+        status = NV_ERR_STATE_IN_USE;
+        goto exit;
+    }
+#endif
     status = memmgrAllocHwResources(pGpu, pMemoryManager, pFbAllocInfo);
     pFbAllocInfo->pageFormat->flags = flags;
     *pAllocHint->pAttr  = pFbAllocInfo->retAttr;

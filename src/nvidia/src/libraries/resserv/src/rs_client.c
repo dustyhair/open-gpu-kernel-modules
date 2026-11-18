@@ -1288,6 +1288,9 @@ clientUnmapResourceRefMappings
     NV_STATUS status;
     RS_LOCK_INFO lockInfo;
     RS_CPU_UNMAP_PARAMS params;
+#if defined(NV_SUNOS) && !RS_STANDALONE
+    NvBool checkedTeardown;
+#endif
 
     pCpuMapping = listHead(&pResourceRef->cpuMappings);
     while(pCpuMapping != NULL)
@@ -1313,6 +1316,13 @@ clientUnmapResourceRefMappings
         // TODO: temp WAR for bug 2840284: deadlock during recursive free operation
         lockInfo.flags |= RS_LOCK_FLAGS_NO_CLIENT_LOCK;
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
+        checkedTeardown = NV_FALSE;
+        status = memAdmitSysmemCpuUnmapChecked(
+            pResourceRef, pCpuMapping, &checkedTeardown);
+        if (status != NV_OK)
+            return status;
+#endif
         status = serverUnmap(pCallContext->pServer, params.hClient, params.hMemory, &params);
 
         if (status != NV_OK)
@@ -1326,8 +1336,9 @@ clientUnmapResourceRefMappings
             /* A failed teardown never proves that the native mapping is
              * gone. Keep the Resource Server record and its tokens for the
              * checked retry instead of applying the legacy forced remove. */
-            return status;
-#else
+            if (checkedTeardown)
+                return status;
+#endif
             if (pCpuMapping == listHead(&pResourceRef->cpuMappings))
             {
 #if !(RS_STANDALONE_TEST)
@@ -1335,7 +1346,6 @@ clientUnmapResourceRefMappings
 #endif
                 refRemoveMapping(pResourceRef, pCpuMapping);
             }
-#endif
         }
         pCpuMapping = listHead(&pResourceRef->cpuMappings);
     }

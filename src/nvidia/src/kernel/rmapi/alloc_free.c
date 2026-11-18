@@ -1793,6 +1793,7 @@ rmapiDisableClientsWithSecInfo
 )
 {
     OBJSYS            *pSys = SYS_GET_INSTANCE();
+    NV_STATUS          status;
     NvU32              lockState = 0;
     NvU32              i;
 
@@ -1810,14 +1811,15 @@ rmapiDisableClientsWithSecInfo
     for (i = 0; i < numClients; ++i)
         rmapiControlCacheFreeClientEntry(phClientList[i]);
 
-    serverMarkClientListDisabled(&g_resServ, phClientList, numClients, lockState, pSecInfo);
+    status = serverMarkClientListDisabled(
+        &g_resServ, phClientList, numClients, lockState, pSecInfo);
 
     if (!pRmApi->bRmSemaInternal)
         osReleaseRmSema(pSys->pSema, NULL);
 
-    NV_PRINTF(LEVEL_INFO, "Disable clients complete\n");
+    NV_PRINTF(LEVEL_INFO, "Disable clients complete: 0x%x\n", status);
 
-    return NV_OK;
+    return status;
 }
 
 NV_STATUS

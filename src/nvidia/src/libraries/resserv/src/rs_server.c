@@ -1311,8 +1311,16 @@ serverFreeResourceTree
         }
         else
         {
+#if defined(NV_SUNOS)
+            /* A previous disable-only pass may have retained a checked CPU
+             * mapping for native-drain retry. Re-enter the unmap walk while
+             * the client remains disabled instead of making that state
+             * permanently unretryable. */
+            status = NV_OK;
+#else
             status = NV_ERR_INVALID_STATE;
             goto done;
+#endif
         }
 
         pClient->bActive = NV_FALSE;

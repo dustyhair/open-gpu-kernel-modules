@@ -141,6 +141,13 @@ _hwresHwAlloc
         if (vgpuIsGuestManagedHwAlloc(pGpu) &&
             (FLD_TEST_DRF(OS32, _ATTR, _COMPR, _NONE, pFbAllocInfo->pageFormat->attr)))
         {
+#if defined(NV_SUNOS)
+            if (memmgrZbcReleasePending_GM107(pGpu, pMemoryManager))
+            {
+                status = NV_ERR_STATE_IN_USE;
+                goto failed;
+            }
+#endif
             status = memmgrAllocHwResources(pGpu, pMemoryManager, pFbAllocInfo);
             pHwAlloc->hwResource.isVgpuHostAllocated = NV_FALSE;
             NV_ASSERT(status == NV_OK);
@@ -173,6 +180,13 @@ _hwresHwAlloc
         // flag NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE is set, bad_argument
         // will be passed back from the HAL
         //
+#if defined(NV_SUNOS)
+        if (memmgrZbcReleasePending_GM107(pGpu, pMemoryManager))
+        {
+            status = NV_ERR_STATE_IN_USE;
+            goto failed;
+        }
+#endif
         status = memmgrAllocHwResources(pGpu, pMemoryManager, pFbAllocInfo);
     }
 

@@ -663,8 +663,12 @@ memmgrZbcReleasePending_GM107
     nv_priv_t *device;
     NvU32 index;
 
-    if (pGpu == NULL || pMemoryManager == NULL ||
-        (device = NV_GET_NV_PRIV(NV_GET_NV_STATE(pGpu))) == NULL)
+    if (pGpu == NULL || pMemoryManager == NULL)
+        return NV_TRUE;
+    if (!IsTU102(pGpu) || IS_VIRTUAL(pGpu) || !IS_GSP_CLIENT(pGpu))
+        return NV_FALSE;
+    device = NV_GET_NV_PRIV(NV_GET_NV_STATE(pGpu));
+    if (device == NULL)
         return NV_TRUE;
     for (index = 0;
          index < NV_ARRAY_ELEMENTS(pMemoryManager->zbcSurfaces);

@@ -150,7 +150,13 @@ physmemConstruct_IMPL
                                               FbAllocInfo.alignPad, FbAllocInfo.pageFormat->flags,
                                               FbAllocInfo.retAttr, FbAllocInfo.retAttr2, 0));
 
-        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, memmgrAllocHwResources(pGpu, pMemoryManager, &FbAllocInfo));
+#if defined(NV_SUNOS)
+        NV_CHECK_OR_RETURN(LEVEL_ERROR,
+            !memmgrZbcReleasePending_GM107(pGpu, pMemoryManager),
+            NV_ERR_STATE_IN_USE);
+#endif
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+            memmgrAllocHwResources(pGpu, pMemoryManager, &FbAllocInfo));
         NV_ASSERT_OR_RETURN(FbAllocInfo.format == pAllocParams->format, NV_ERR_INVALID_ARGUMENT);
 
         attr = FbAllocInfo.retAttr;
