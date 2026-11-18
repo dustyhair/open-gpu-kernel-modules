@@ -2424,6 +2424,22 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
         map->pMemDesc->_pParentDescriptor != NULL &&
         map->pMemDesc->_pParentDescriptor->Size == RM_PAGE_SIZE &&
         memdescGetCpuCacheAttrib(map->pMemDesc) == NV_MEMORY_CACHED;
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_CACHE48 H00 client=0x%x mapper=0x%x hmem=0x%x "
+        "sub=%u mask=0x%x expected=0x%x next=%u p2p=%u as=%u "
+        "memmatch=%u dma=0x%llx mapdma=0x%llx size=0x%llx "
+        "checked=0x%llx flags=0x%x mapflags=0x%x flags2=0x%x "
+        "phase=%u wc=%u p4k=%u view=%u parent=%u disabled=%u\n",
+        RES_GET_CLIENT(vm)->hClient, RES_GET_REF(vm)->hResource,
+        p->hMemory, p->bSubdeviceHandleProvided, p->gpuMask,
+        NVBIT(gpuGetInstance(p->pGpu)), map->pNext != NULL, map->bP2P,
+        map->checkedAddressSpace, map->checkedMemory == p->hMemory,
+        p->dmaOffset, map->DmaOffset, p->size, map->checkedLength,
+        p->flags, map->Flags, map->Flags2, map->checkedPhase,
+        wcMapping, page4kMapping, map->pMemDesc != NULL,
+        map->pMemDesc != NULL &&
+            map->pMemDesc->_pParentDescriptor != NULL,
+        RES_GET_CLIENT(vm)->bDisabled);
     needKernel = FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING,
                               _ENABLE, map->Flags);
     if (p->bSubdeviceHandleProvided ||
@@ -2449,13 +2465,22 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
          map->checkedPhase != VMM_PHASE_UNMAP_SENT &&
          map->checkedPhase != VMM_PHASE_REMOTE_UNMAPPED &&
          map->checkedPhase != VMM_PHASE_VIEW_RELEASED))
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE48 H01 stage=shape status=0x%x\n",
+            NV_ERR_NOT_SUPPORTED);
         return NV_ERR_NOT_SUPPORTED;
+    }
     if (map->checkedPhase == VMM_PHASE_UNMAP_SENT &&
         (!(wcMapping || page4kMapping) || !map->checkedPteTeardown))
         return NV_ERR_STATE_IN_USE;
     if (map->checkedPhase != VMM_PHASE_VIEW_RELEASED) {
         status = _vmmLocalSysViewCheckPolicy(map->pMemDesc, wcMapping);
-        if (status != NV_OK) return status;
+        if (status != NV_OK) {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE48 H01 stage=view status=0x%x\n", status);
+            return status;
+        }
     }
     subdevInst = gpumgrGetSubDeviceInstanceFromGpu(
         gpumgrGetParentGPU(p->pGpu));
@@ -2467,7 +2492,11 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
             return NV_ERR_INVALID_STATE;
         status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
             p->hBroadcastDevice, vm->hVASpace, &scope);
-        if (status != NV_OK) return status;
+        if (status != NV_OK) {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE48 H01 stage=scope status=0x%x\n", status);
+            return status;
+        }
         if ((wcMapping || page4kMapping) &&
             !RES_GET_CLIENT(vm)->bDisabled)
             status = kchannelAdmitActiveVaUnmapChecked(RES_GET_CLIENT(vm),
@@ -2475,7 +2504,11 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
         else
             status = kchannelAdmitVaRetireChecked(RES_GET_CLIENT(vm),
                                                   p->pGpu, scope);
-        if (status != NV_OK) return status;
+        if (status != NV_OK) {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE48 H01 stage=channel status=0x%x\n", status);
+            return status;
+        }
         if (wcMapping || page4kMapping)
             map->checkedPteTeardown = NV_TRUE;
     } else if (map->checkedPhase == VMM_PHASE_LOCAL_MAPPED_NO_KERNEL) {
@@ -2504,14 +2537,22 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
         status = dmaFreeMap(p->pGpu, GPU_GET_DMA(p->pGpu), scope, vm, map,
             DRF_DEF(OS47, _FLAGS, _DEFER_TLB_INVALIDATION, _FALSE));
         if (status != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE48 H01 stage=dma status=0x%x\n", status);
             return status == NV_ERR_GPU_IN_FULLCHIP_RESET ?
                    NV_ERR_INVALID_STATE : status;
+        }
         map->checkedPhase = VMM_PHASE_REMOTE_UNMAPPED;
     }
     if (map->checkedPhase == VMM_PHASE_REMOTE_UNMAPPED) {
         status = _vmmReleaseLocalSysViewCheckedPolicy(&map->pMemDesc,
                                                        wcMapping);
-        if (status != NV_OK) return status;
+        if (status != NV_OK) {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE48 H01 stage=release status=0x%x\n", status);
+            return status;
+        }
         map->checkedPhase = VMM_PHASE_VIEW_RELEASED;
     }
     status = intermapDelDmaMapping(RES_GET_CLIENT(vm), vm, p->dmaOffset,
