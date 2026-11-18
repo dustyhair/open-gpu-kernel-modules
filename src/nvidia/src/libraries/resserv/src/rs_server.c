@@ -1402,7 +1402,27 @@ serverFreeResourceTree
         if (hTarget == pParams->hResource)
         {
             // Target resource should always be the last one to be freed
+#if defined(NV_SUNOS)
+            /*
+             * Checked SunOS teardown can legitimately retain an unrelated
+             * resource after a fallible release.  A later explicit free may
+             * therefore find its own target at the head while older retained
+             * entries are still present.  Do not run the target prologue
+             * early (or weaken any of its lifetime predicates): move it to
+             * the tail and drain the other entries first.  Recursive frees
+             * keep the existing stack ordering, and a sole target still
+             * executes normally.
+             */
+            if (!bRecursive &&
+                listCount(&pClient->pendingFreeList) != 1)
+            {
+                listRemove(&pClient->pendingFreeList, pTargetRef);
+                listAppendExisting(&pClient->pendingFreeList, pTargetRef);
+                continue;
+            }
+#else
             NV_ASSERT((listCount(&pClient->pendingFreeList) == 1) || bRecursive);
+#endif
             status = serverFreeResourceTreeUnderLock(pServer, pParams);
             #if defined(NV_SUNOS)
             if (status != NV_OK && status != NV_ERR_GPU_IN_FULLCHIP_RESET) goto done;
