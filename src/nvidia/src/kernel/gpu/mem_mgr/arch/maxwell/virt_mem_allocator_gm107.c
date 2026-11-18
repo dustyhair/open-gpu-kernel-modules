@@ -1617,13 +1617,29 @@ dmaFreeMapping_GM107
                     pCliMapInfo->pDmaMappingInfo;
                 OBJGVASPACE *pGVAS = dynamicCast(pVAS, OBJGVASPACE);
                 KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
+                NvU32 cacheFlags =
+                    DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
+                NvU32 kernelFlags =
+                    DRF_DEF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE);
+                NvU32 page4kFlags =
+                    DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
+                NvBool wcMapping = pMapping->Flags == 0 &&
+                    pMapping->Flags2 == 0 &&
+                    pMapping->checkedLength == 0x40000 &&
+                    pTempMemDesc->Size == pMapping->checkedLength &&
+                    memdescGetCpuCacheAttrib(pTempMemDesc) ==
+                        NV_MEMORY_WRITECOMBINED;
+                NvBool page4kMapping =
+                    pMapping->Flags ==
+                        (cacheFlags | kernelFlags | page4kFlags) &&
+                    pMapping->Flags2 == 0 &&
+                    pMapping->checkedLength == RM_PAGE_SIZE &&
+                    pTempMemDesc->Size == RM_PAGE_SIZE &&
+                    memdescGetCpuCacheAttrib(pTempMemDesc) ==
+                        NV_MEMORY_CACHED;
 
                 if (pGVAS == NULL || p2p != NVOS46_FLAGS_P2P_ENABLE_NONE ||
-                    pMapping->Flags != 0 || pMapping->Flags2 != 0 ||
-                    pMapping->checkedLength != 0x40000 ||
-                    pTempMemDesc->Size != pMapping->checkedLength ||
-                    memdescGetCpuCacheAttrib(pTempMemDesc) !=
-                        NV_MEMORY_WRITECOMBINED ||
+                    (!wcMapping && !page4kMapping) ||
                     pageOffset != 0 || mapLength != pMapping->checkedLength ||
                     vaLo != vAddr || vaHi < vaLo ||
                     pMapping->checkedPteWriteUncertain)
