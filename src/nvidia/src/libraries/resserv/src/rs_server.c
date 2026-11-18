@@ -2662,13 +2662,26 @@ serverInterUnmapMapping
     NvBool          bNewMappingRightAdded = NV_FALSE;
 
 #if defined(NV_SUNOS) && !RS_STANDALONE
-    if (virtmemSelectedMapperChecked(pMapperRef))
+    NvBool bSelectedChecked = virtmemSelectedMapperChecked(pMapperRef);
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_CACHE52 T00 inter-unmap client=0x%x mapper=0x%x mappable=0x%x context=0x%x dma=0x%llx size=0x%llx request_dma=0x%llx request_size=0x%llx selected=%u partial=%u mapdesc=%u\n",
+        pClient->hClient, pMapperRef->hResource,
+        pMapping->pMappableRef != NULL ? pMapping->pMappableRef->hResource : 0,
+        pMapping->pContextRef != NULL ? pMapping->pContextRef->hResource : 0,
+        pMapping->dmaOffset, pMapping->size,
+        pParams->dmaOffset, pParams->size, bSelectedChecked,
+        bPartialUnmap, pMapping->pMemDesc != NULL);
+    if (bSelectedChecked)
     {
         if (pParams->dmaOffset != pMapping->dmaOffset || pParams->size != pMapping->size)
             return NV_ERR_NOT_SUPPORTED;
         pParams->hMappable = pMapping->pMappableRef->hResource;
         pParams->pMemDesc = pMapping->pMemDesc;
         status = clientInterUnmap(pClient, pMapperRef, pParams);
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE52 T01 selected-unmap-return client=0x%x mapper=0x%x dma=0x%llx status=0x%x\n",
+            pClient->hClient, pMapperRef->hResource,
+            pMapping->dmaOffset, status);
         if (status != NV_OK) return status;
         refRemoveInterMapping(pMapperRef, pMapping, NV_FALSE);
         refDestroyInterMapping(pMapperRef, pMapping);

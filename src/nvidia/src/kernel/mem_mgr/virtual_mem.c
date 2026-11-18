@@ -3176,6 +3176,17 @@ virtmemUnmapFrom_IMPL
     {
         CLI_DMA_MAPPING_INFO *checked = intermapGetDmaMapping(pVirtualMemory,
             pParams->dmaOffset, pParams->gpuMask);
+        if (checked != NULL && checked->map40Experimental)
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE52 T10 map40-unmap-entry client=0x%x mapper=0x%x hmem=0x%x dma=0x%llx size=0x%llx request_flags=0x%x map_flags=0x%x map_flags2=0x%x pending=%u counted=%u desc=%u desc_size=0x%llx desc_parent=%u\n",
+                pClient->hClient, RES_GET_HANDLE(pVirtualMemory), hMemory,
+                dmaOffset, pParams->size, pParams->flags,
+                checked->Flags, checked->Flags2,
+                checked->map40PendingFinalize, checked->map40Counted,
+                checked->pMemDesc != NULL,
+                checked->pMemDesc != NULL ? checked->pMemDesc->Size : 0,
+                checked->pMemDesc != NULL &&
+                    checked->pMemDesc->_pParentDescriptor != NULL);
         if (checked == NULL || !checked->map40Experimental)
         {
             if (checked != NULL && checked->checkedHybrid)
@@ -3329,6 +3340,13 @@ virtmemUnmapFrom_IMPL
         status = dmaFreeMap(pGpu, GPU_GET_DMA(pGpu), pVas, pVirtualMemory,
                             pDmaMappingInfoUnmap, pParams->flags);
 #if defined(NV_SUNOS)
+        if (pDmaMappingInfo->map40Experimental)
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE52 T11 map40-dmafree-return client=0x%x mapper=0x%x dma=0x%llx size=0x%llx status=0x%x desc=%u parent=%u\n",
+                pClient->hClient, hVirtualMem, dmaOffset, pParams->size,
+                status, pDmaMappingInfoUnmap->pMemDesc != NULL,
+                pDmaMappingInfoUnmap->pMemDesc != NULL &&
+                    pDmaMappingInfoUnmap->pMemDesc->_pParentDescriptor != NULL);
         if (pDmaMappingInfo->map40Experimental && status != NV_OK)
             goto failed;
 #endif
@@ -3341,6 +3359,18 @@ virtmemUnmapFrom_IMPL
     }
 
     // free memory descriptor
+#if defined(NV_SUNOS)
+    if (pDmaMappingInfo->map40Experimental)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE52 T12 map40-desc-release client=0x%x mapper=0x%x dma=0x%llx desc_ref=%u desc_child=%u parent_ref=%u parent_child=%u\n",
+            pClient->hClient, hVirtualMem, dmaOffset,
+            pDmaMappingInfo->pMemDesc->RefCount,
+            pDmaMappingInfo->pMemDesc->childDescriptorCnt,
+            pDmaMappingInfo->pMemDesc->_pParentDescriptor != NULL ?
+                pDmaMappingInfo->pMemDesc->_pParentDescriptor->RefCount : 0,
+            pDmaMappingInfo->pMemDesc->_pParentDescriptor != NULL ?
+                pDmaMappingInfo->pMemDesc->_pParentDescriptor->childDescriptorCnt : 0);
+#endif
     memdescFree(pDmaMappingInfo->pMemDesc);
     memdescDestroy(pDmaMappingInfo->pMemDesc);
     pDmaMappingInfo->pMemDesc = NULL;
