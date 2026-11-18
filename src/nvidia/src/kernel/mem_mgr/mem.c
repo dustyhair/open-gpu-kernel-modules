@@ -962,11 +962,12 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
     NV_SYSMEM_LIFETIME *owner;
     NV_STATUS status;
     NODE *node = NULL;
-    NvBool diag;
+    NvBool diag, diagRusd;
     if (memory == NULL || (m = memory->pMemDesc) == NULL ||
         m->_addressSpace != ADDR_SYSMEM)
         return NV_OK;
     diag = ref->externalClassId == NV01_MEMORY_SYSTEM;
+    diagRusd = ref->externalClassId == RM_USER_SHARED_DATA;
     owner = _memSysmemBackingOwner(memory);
     if (owner == NULL)
     {
@@ -976,16 +977,59 @@ memPrepareSysmemFreeChecked(RsResourceRef *ref, NvBool release)
                 "alloc=%u memdata=%u iommu=%u\n",
                 ref->pClient->hClient, ref->hResource, m->Allocated,
                 memdescGetMemData(m) != NULL, m->_pIommuMappings != NULL);
+        if (diagRusd)
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CLEANUP32 S10 owner=0 apiwrite=%u gpu=%u "
+                "rusd=%u alloc=%u memdata=%u iommu=%u ref=%u dup=%u "
+                "childdesc=%u parentdesc=%u internal=%u cpu=%u back=%u "
+                "inter=%u imappable=%u icontext=%u child=%u dep=%u "
+                "depback=%u constructed=%u rpcalloc=%u rpcfree=%u hw=%u "
+                "client=0x%x resource=0x%x release=%u\n",
+                rmapiLockIsWriteOwner(), m->pGpu != NULL,
+                m->pGpu != NULL && m == m->pGpu->userSharedData.pMemDesc,
+                m->Allocated, memdescGetMemData(m) != NULL,
+                m->_pIommuMappings != NULL, m->RefCount, m->DupCount,
+                m->childDescriptorCnt, m->_pParentDescriptor != NULL,
+                m->_pInternalMapping != NULL,
+                (NvU32)listCount(&ref->cpuMappings),
+                (NvU32)listCount(&ref->backRefs),
+                (NvU32)mapCount(&ref->interMappingContextMap),
+                (NvU32)listCount(&ref->interBackRefsMappable),
+                (NvU32)listCount(&ref->interBackRefsContext),
+                (NvU32)multimapCountItems(&ref->childRefMap),
+                (NvU32)multimapCountItems(&ref->depRefMap),
+                (NvU32)multimapCountItems(&ref->depBackRefMap),
+                memory->bConstructed, memory->bRpcAlloc,
+                staticCast(memory, RmResource)->bRpcFree,
+                memory->pHwResource != NULL, ref->pClient->hClient,
+                ref->hResource, release);
         /* Keep all other legacy shapes blocked, including allocated-zero
          * descriptors that still own MemData after an allocator abort. */
         return (m->Allocated == 0 && memdescGetMemData(m) == NULL &&
                 m->_pIommuMappings == NULL) ?
                NV_OK : NV_ERR_NOT_SUPPORTED;
     }
+    if (diagRusd)
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CLEANUP32 S11 owner=1 remote=%u published=%u "
+            "retiring=%u released=%u error=0x%x client=0x%x "
+            "resource=0x%x release=%u\n",
+            owner->remote, owner->published, owner->retiring,
+            owner->released, owner->lastError, ref->pClient->hClient,
+            ref->hResource, release);
     if (!rmapiLockIsWriteOwner()) return NV_ERR_INVALID_LOCK_STATE;
     if (owner->released) return NV_OK;
     if (m->DupCount > 1)
-        return _memPrepareSharedSysmemFreeChecked(ref, owner, memory, release);
+    {
+        status = _memPrepareSharedSysmemFreeChecked(ref, owner, memory,
+                                                     release);
+        if (diagRusd)
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CLEANUP32 S12 shared status=0x%x client=0x%x "
+                "resource=0x%x release=%u\n",
+                status, ref->pClient->hClient, ref->hResource, release);
+        return status;
+    }
     if (diag)
         NV_PRINTF(LEVEL_ERROR,
         "RTX615_SYSMEM_DIAG M00 client=0x%x resource=0x%x class=0x%x "

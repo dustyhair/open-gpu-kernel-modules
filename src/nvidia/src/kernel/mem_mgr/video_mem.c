@@ -1283,6 +1283,18 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
     NV_FB_RETIRE *record;
     NODE *node = NULL;
     NV_STATUS status;
+#define VIDMEM_REJECT(_id, _condition)                                      \
+    do {                                                                   \
+        if (_condition)                                                    \
+        {                                                                  \
+            NV_PRINTF(LEVEL_ERROR,                                         \
+                "RTX615_CLEANUP32 V10 reject=%u client=0x%x resource=0x%x " \
+                "class=0x%x release=%u\n",                               \
+                (_id), ref->pClient->hClient, ref->hResource,              \
+                ref->externalClassId, release);                            \
+            return NV_ERR_NOT_SUPPORTED;                                   \
+        }                                                                  \
+    } while (0)
     if (video == NULL) return NV_OK;
     memory = staticCast(video, Memory); gpu = memory->pGpu;
     if (gpu == NULL || !IsTU102(gpu) || IS_VIRTUAL(gpu) || !IS_GSP_CLIENT(gpu)) return NV_OK;
@@ -1290,38 +1302,67 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
         !rmDeviceGpuLockIsOwner(gpu->gpuInstance))) return NV_ERR_INVALID_LOCK_STATE;
     device = NV_GET_NV_PRIV(NV_GET_NV_STATE(gpu)); m = memory->pMemDesc;
     pma = m != NULL ? m->pPmaAllocInfo : NULL;
-    if (device == NULL || gpuIsCCFeatureEnabled(gpu) ||
-        IsSLIEnabled(gpu) || gpumgrGetBcEnabledStatus(gpu) ||
-        gpu->pGpuArch->bGpuArchIsZeroFb || m == NULL ||
-        m->_addressSpace != ADDR_FBMEM || m->Allocated != 0 ||
-        m->RefCount != 1 || m->childDescriptorCnt != 0 || m->_pParentDescriptor != NULL ||
-        m->_pIommuMappings != NULL || m->_subDeviceAllocCount != 1 ||
-        memdescHasSubDeviceMemDescs(m) || memdescGetMemData(m) != NULL ||
-        m->_pMemDataReleaseCallback != NULL || memdescGetDestroyCallbackList(m) != NULL ||
-        m->_pInternalMapping != NULL || m->_pStandbyBuffer != NULL || m->bDeferredFree ||
-        pma == NULL || pma->refCount != 1 ||
-        memory->pDevice == NULL ||
-        m->pHeap == NULL || m->pHeap->pPmaObject == NULL ||
-        memory->pHeap != m->pHeap || memory->HeapOwner == NVOS32_BLOCK_TYPE_FREE ||
-        memdescGetCustomHeap(m) != MEMDESC_CUSTOM_HEAP_NONE ||
-        memory->pHwResource != NULL || memory->KernelVAddr != NvP64_NULL ||
-        memory->RefCount != 1 ||
-        kbusShouldRefcountConstruct_HAL(gpu, GPU_GET_KERNEL_BUS(gpu), m) ||
-        listCount(&ref->cpuMappings) != 0 || listCount(&ref->backRefs) != 0 ||
-        multimapCountItems(&ref->childRefMap) != 0 ||
-        multimapCountItems(&ref->depRefMap) != 0 ||
-        multimapCountItems(&ref->depBackRefMap) != 0 ||
-        listCount(&ref->interBackRefsMappable) != 0 ||
-        listCount(&ref->interBackRefsContext) != 0 ||
-        mapCount(&ref->interMappingContextMap) != 0)
-        return NV_ERR_NOT_SUPPORTED;
+    /* Diagnostic-only decomposition of the existing fail-closed predicate.
+     * IDs follow the original expression order and change no admission. */
+    VIDMEM_REJECT(1, device == NULL);
+    VIDMEM_REJECT(2, gpuIsCCFeatureEnabled(gpu));
+    VIDMEM_REJECT(3, IsSLIEnabled(gpu));
+    VIDMEM_REJECT(4, gpumgrGetBcEnabledStatus(gpu));
+    VIDMEM_REJECT(5, gpu->pGpuArch->bGpuArchIsZeroFb);
+    VIDMEM_REJECT(6, m == NULL);
+    VIDMEM_REJECT(7, m->_addressSpace != ADDR_FBMEM);
+    VIDMEM_REJECT(8, m->Allocated != 0);
+    VIDMEM_REJECT(9, m->RefCount != 1);
+    VIDMEM_REJECT(10, m->childDescriptorCnt != 0);
+    VIDMEM_REJECT(11, m->_pParentDescriptor != NULL);
+    VIDMEM_REJECT(12, m->_pIommuMappings != NULL);
+    VIDMEM_REJECT(13, m->_subDeviceAllocCount != 1);
+    VIDMEM_REJECT(14, memdescHasSubDeviceMemDescs(m));
+    VIDMEM_REJECT(15, memdescGetMemData(m) != NULL);
+    VIDMEM_REJECT(16, m->_pMemDataReleaseCallback != NULL);
+    VIDMEM_REJECT(17, memdescGetDestroyCallbackList(m) != NULL);
+    VIDMEM_REJECT(18, m->_pInternalMapping != NULL);
+    VIDMEM_REJECT(19, m->_pStandbyBuffer != NULL);
+    VIDMEM_REJECT(20, m->bDeferredFree);
+    VIDMEM_REJECT(21, pma == NULL);
+    VIDMEM_REJECT(22, pma->refCount != 1);
+    VIDMEM_REJECT(23, memory->pDevice == NULL);
+    VIDMEM_REJECT(24, m->pHeap == NULL);
+    VIDMEM_REJECT(25, m->pHeap->pPmaObject == NULL);
+    VIDMEM_REJECT(26, memory->pHeap != m->pHeap);
+    VIDMEM_REJECT(27, memory->HeapOwner == NVOS32_BLOCK_TYPE_FREE);
+    VIDMEM_REJECT(28, memdescGetCustomHeap(m) != MEMDESC_CUSTOM_HEAP_NONE);
+    VIDMEM_REJECT(29, memory->pHwResource != NULL);
+    VIDMEM_REJECT(30, memory->KernelVAddr != NvP64_NULL);
+    VIDMEM_REJECT(31, memory->RefCount != 1);
+    VIDMEM_REJECT(32,
+        kbusShouldRefcountConstruct_HAL(gpu, GPU_GET_KERNEL_BUS(gpu), m));
+    VIDMEM_REJECT(33, listCount(&ref->cpuMappings) != 0);
+    VIDMEM_REJECT(34, listCount(&ref->backRefs) != 0);
+    VIDMEM_REJECT(35, multimapCountItems(&ref->childRefMap) != 0);
+    VIDMEM_REJECT(36, multimapCountItems(&ref->depRefMap) != 0);
+    VIDMEM_REJECT(37, multimapCountItems(&ref->depBackRefMap) != 0);
+    VIDMEM_REJECT(38, listCount(&ref->interBackRefsMappable) != 0);
+    VIDMEM_REJECT(39, listCount(&ref->interBackRefsContext) != 0);
+    VIDMEM_REJECT(40, mapCount(&ref->interMappingContextMap) != 0);
     status = btreeSearch(memory->Node.keyStart, &node,
                          memory->pDevice->DevMemoryTable);
     if (status != NV_OK || node != &memory->Node ||
         memory->Node.keyStart != ref->hResource ||
         memory->Node.keyEnd != ref->hResource ||
         memory->Node.Data != memory)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CLEANUP32 V11 btree status=0x%x node=%u start=%u "
+            "end=%u data=%u client=0x%x resource=0x%x release=%u\n",
+            status, node == &memory->Node,
+            memory->Node.keyStart == ref->hResource,
+            memory->Node.keyEnd == ref->hResource,
+            memory->Node.Data == memory, ref->pClient->hClient,
+            ref->hResource, release);
         return NV_ERR_NOT_SUPPORTED;
+    }
+#undef VIDMEM_REJECT
     if (!ref->pClient->bDisabled)
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_ACTIVE_FREE A03 vidmem client=0x%x resource=0x%x\n",
