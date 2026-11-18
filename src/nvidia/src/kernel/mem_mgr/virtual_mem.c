@@ -1636,6 +1636,64 @@ _vmmReleaseLocalSysViewCheckedPolicy(MEMORY_DESCRIPTOR **owner,
     return NV_OK;
 }
 
+/* Observation only.  The 256 KiB write-combined allocations are submitted by
+ * the client with cache flags zero.  Record the installed first and last PTE
+ * without changing either the requested flags or the mapping. */
+static void
+_vmmLocalSysPteDiag56(OBJGPU *gpu, OBJVASPACE *scope,
+                      CLI_DMA_MAPPING_INFO *map)
+{
+    NvU64 offsets[2];
+    NvU32 endpoint;
+
+    if (gpu == NULL || scope == NULL || map == NULL ||
+        map->pMemDesc == NULL || map->Flags != 0 || map->Flags2 != 0 ||
+        map->checkedLength != 0x40000 || map->pMemDesc->Size != 0x40000 ||
+        memdescGetCpuCacheAttrib(map->pMemDesc) !=
+            NV_MEMORY_WRITECOMBINED)
+        return;
+
+    offsets[0] = 0;
+    offsets[1] = map->checkedLength - RM_PAGE_SIZE;
+    for (endpoint = 0; endpoint < 2; endpoint++) {
+        NV0080_CTRL_DMA_GET_PTE_INFO_PARAMS params = {0};
+        RmPhysAddr actual = 0;
+        RmPhysAddr expected;
+        NV_STATUS status;
+        NvU32 block;
+        NvU32 blocks = 0;
+
+        params.gpuAddr = map->DmaOffset + offsets[endpoint];
+        params.skipVASpaceInit = NV_TRUE;
+        expected = memdescGetPhysAddr(map->pMemDesc,
+            VAS_ADDRESS_TRANSLATION(scope), offsets[endpoint]);
+        status = vaspaceGetPteInfo(scope, gpu, &params, &actual);
+        for (block = 0; block < NV0080_CTRL_DMA_GET_PTE_INFO_PTE_BLOCKS;
+             block++) {
+            NV0080_CTRL_DMA_PTE_INFO_PTE_BLOCK *pte =
+                &params.pteBlocks[block];
+            if (pte->pageSize == 0)
+                continue;
+            blocks++;
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE56 V00 endpoint=%u block=%u status=0x%x "
+                "va=0x%llx expected=0x%llx actual=0x%llx "
+                "page=0x%llx entry=0x%llx kind=0x%x flags=0x%x "
+                "cpu_snoop=%u gpu_snoop=%u\n",
+                endpoint, block, status, params.gpuAddr, expected, actual,
+                pte->pageSize, pte->pteEntrySize, pte->kind,
+                pte->pteFlags,
+                memdescGetCpuCacheSnoop(map->pMemDesc),
+                memdescGetGpuCacheSnoop(map->pMemDesc));
+        }
+        if (status != NV_OK || blocks == 0)
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CACHE56 V01 endpoint=%u status=0x%x va=0x%llx "
+                "expected=0x%llx actual=0x%llx blocks=%u\n",
+                endpoint, status, params.gpuAddr, expected, actual, blocks);
+    }
+}
+
 static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
 {
     Memory *memory = staticCast(vm, Memory);
@@ -2043,6 +2101,8 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
             NV_ERR_INVALID_STATE, expected, map->DmaOffset);
         return NV_ERR_INVALID_STATE;
     }
+    if (wcRequest)
+        _vmmLocalSysPteDiag56(p->pGpu, scope, map);
     *p->pDmaOffset = expected;
     if (needKernel) {
         map->checkedPhase = VMM_PHASE_LOCAL_MAPPED_NO_KERNEL;

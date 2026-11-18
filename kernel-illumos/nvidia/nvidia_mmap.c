@@ -281,6 +281,28 @@ nv_devmap_sysmem(nv_illumos_file_private_t *nvifp, devmap_cookie_t dhp,
 
     flags = nv_cache_to_iomem(at->cache_type);
 
+    if (at->cache_type == NV_MEMORY_WRITECOMBINED && at->size == 0x40000 &&
+        at->num_pages == 0x40000 / MMU_PAGESIZE) {
+        nvidia_pte_t *first = &at->page_table[0];
+        nvidia_pte_t *last = &at->page_table[at->num_pages - 1];
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_CACHE56 U00 size=0x%llx pages=%u index=%llu len=0x%lx "
+            "cache=%u iomem=0x%x ready=%u quarantine=%u wc=%u "
+            "first_pfn=0x%llx last_pfn=0x%llx "
+            "first_primary=%u first_kpm=%u first_known=%u/%u "
+            "last_primary=%u last_kpm=%u last_known=%u/%u\n",
+            at->size, at->num_pages,
+            (unsigned long long)mmap_context->page_index, len,
+            at->cache_type, flags, at->flags.cache_ready,
+            at->flags.kpm_quarantine, at->flags.kpm_wc,
+            first->phys_addr >> MMU_PAGESHIFT,
+            last->phys_addr >> MMU_PAGESHIFT,
+            first->primary_policy, first->kpm_policy,
+            first->primary_known, first->kpm_known,
+            last->primary_policy, last->kpm_policy,
+            last->primary_known, last->kpm_known);
+    }
+
     rc = devmap_umem_setup(dhp, at->dip, &nv_devmap_callbacks, at->umem_cookie,
         aoff, len, nv_prot_to_maxprot(mmap_context->prot), flags, NULL);
     if (rc != 0)
