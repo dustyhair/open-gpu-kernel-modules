@@ -2127,6 +2127,20 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
             NV_ERR_NOT_SUPPORTED, expected);
         return NV_ERR_NOT_SUPPORTED;
     }
+    if (fourPageWcKernelRequest) {
+        OBJGVASPACE *gvas = dynamicCast(scope, OBJGVASPACE);
+
+        if (gvas == NULL) return NV_ERR_NOT_SUPPORTED;
+        status = gvaspaceAdmitLeafChecked(gvas, p->pGpu, expected,
+                                          expected + p->length - 1,
+                                          RM_PAGE_SIZE);
+        if (status != NV_OK) {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_SYSMEM_MAP L02 stage=leaf-admission status=0x%x "
+                "base=0x%llx\n", status, expected);
+            return status;
+        }
+    }
     status = intermapCreateDmaMapping(RES_GET_CLIENT(vm), vm, &map,
                                       p->flags, p->flags2);
     if (status != NV_OK) {
@@ -2772,6 +2786,16 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
         status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
             p->hBroadcastDevice, vm->hVASpace, &scope);
         if (status != NV_OK) return status;
+        if (checkedPteMapping && !map->checkedPteWriteComplete) {
+            status = _vmmLocalSysAdmitTeardownChecked(
+                RES_GET_CLIENT(vm), p->pGpu, scope, map, NV_TRUE);
+            if (status != NV_OK) {
+                NV_PRINTF(LEVEL_ERROR,
+                    "RTX615_CACHE48 H01 stage=retry-channel status=0x%x\n",
+                    status);
+                return status;
+            }
+        }
     }
     if (map->checkedPhase == VMM_PHASE_MAPPED ||
         map->checkedPhase == VMM_PHASE_LOCAL_MAPPED_NO_KERNEL ||

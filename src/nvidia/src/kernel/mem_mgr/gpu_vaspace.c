@@ -2100,6 +2100,44 @@ gvaspaceUnmap_IMPL
 }
 
 #if defined(NV_SUNOS)
+/* Prove that one reserved range can later use the checked leaf teardown
+ * before the first PTE is published. Allocation-level sparse state is
+ * independent of the global VAS flag and must be rejected here. */
+NV_STATUS
+gvaspaceAdmitLeafChecked
+(
+    OBJGVASPACE *pGVAS,
+    OBJGPU      *pGpu,
+    NvU64        vaLo,
+    NvU64        vaHi,
+    NvU64        pageSize
+)
+{
+    OBJVASPACE *pVAS = staticCast(pGVAS, OBJVASPACE);
+    EMEMBLOCK *pMemBlock;
+    GVAS_BLOCK *pVASBlock;
+
+    if (pGVAS == NULL || pGpu == NULL || vaLo > vaHi || vaHi == NV_U64_MAX ||
+        pageSize == 0 || (pageSize & (pageSize - 1)) != 0 ||
+        !NV_IS_ALIGNED(vaLo, pageSize) ||
+        !NV_IS_ALIGNED(vaHi + 1, pageSize))
+        return NV_ERR_INVALID_ARGUMENT;
+    if (!rmapiLockIsWriteOwner() || !rmGpuLockIsOwner())
+        return NV_ERR_INVALID_LOCK_STATE;
+    if (gpumgrGetBcEnabledStatus(pGpu) ||
+        pVAS->gpuMask != NVBIT(pGpu->gpuInstance) ||
+        (pGVAS->flags & (VASPACE_FLAGS_SPARSIFIED | VASPACE_FLAGS_FLA)) != 0)
+        return NV_ERR_NOT_SUPPORTED;
+
+    pMemBlock = pGVAS->pHeap->eheapGetBlock(pGVAS->pHeap, vaLo, 0);
+    if (pMemBlock == NULL || vaHi > pMemBlock->end || pMemBlock->pData == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    pVASBlock = (GVAS_BLOCK *)pMemBlock->pData;
+    if (pVASBlock->flags.bSparse)
+        return NV_ERR_NOT_SUPPORTED;
+    return NV_OK;
+}
+
 /* Retire one exact, fully mapped leaf range without freeing page-table
  * backing. PTE completion and ledger removal are separate durable phases so
  * a later caller can resume after a ledger failure without rewriting PTEs.

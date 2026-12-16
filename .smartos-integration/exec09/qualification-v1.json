@@ -1,0 +1,90 @@
+{
+  "schema": "exec09-live-qualification/v1",
+  "decision": "OBSERVED_PASS_SOURCE_BINDING_UNPROVEN",
+  "qualification_date": "2026-12-16",
+  "measurement_window_utc": {
+    "start": "2026-12-16T22:46:37Z",
+    "final_reconciliation": "2026-12-16T22:49:38Z"
+  },
+  "implementation": {
+    "commit": "7ceeaacfa4240557cd875b9f223761a920603c47",
+    "branch": "nvidia/rtx615-cache56-visibility",
+    "vendor_version": "615.71.09",
+    "live_module_source_binding": "NOT_INDEPENDENTLY_PROVEN",
+    "files": {
+      "kernel-illumos/nvidia/nvidia_dma.c": "177156efd33c337869c0f5874b0a19015ff5a03399153f99b4f75c5e00a74ede",
+      "kernel-illumos/nvidia/nvidia_dma_abort_impl.h": "1670601219876b6e61e64dc2520f4770294388a039c16f0f8a5a817c03bdee58",
+      "kernel-illumos/tests/dma/test_vmm_four_page_wc.py": "81c643d6013c5b4bb40e556e4f4947f7df1915cbb5c2b2c465177adde16cdf60",
+      "src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c": "b4dff0335828083ceccf21014ca907dda1d752fd55d8aa3070a0b2578c7867a0",
+      "src/nvidia/src/kernel/mem_mgr/virtual_mem.c": "a242a128ab779c749778d39373a63dabe2a4c19a22f13d93e31147edb77ab180"
+    }
+  },
+  "platform": {
+    "host": "SmartOS",
+    "zone_brand": "lx",
+    "gpu": "NVIDIA GeForce RTX 2080 Ti",
+    "driver": "615.71.09",
+    "display": "Xorg :1",
+    "workload_resolution": "1280x720"
+  },
+  "artifacts": {
+    "q2rtx.exe": "2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58",
+    "baseq2/gamex86_64.dll": "53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48",
+    "proton": "6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97",
+    "memfd-shim.so": "bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199"
+  },
+  "milestones": {
+    "windows_x86_64_game": true,
+    "proton_11": true,
+    "vulkan_ray_query": true,
+    "fp16": true,
+    "q2rtx_demo1_outer_base": true,
+    "manual_zombie_reconciliation": true,
+    "recovery_completed": true,
+    "nvidia_xid": false,
+    "vulkan_device_loss": false
+  },
+  "performance": {
+    "workload": "Quake II RTX 1.8.1 demo1, one bounce, ray queries, FP16, no DRS, vsync off",
+    "runs": [
+      {
+        "id": "04-A",
+        "requested_sync": "server",
+        "actual_sync": "server",
+        "nofile": 65536,
+        "fps": [178.025024, 173.207031],
+        "mean_fps": 175.6160275
+      },
+      {
+        "id": "05-B",
+        "requested_sync": "esync",
+        "actual_sync": "server",
+        "nofile": 524288,
+        "fps": [175.824158, 175.582977],
+        "mean_fps": 175.7035675
+      }
+    ],
+    "esync_comparison_valid": false,
+    "reason": "The installed Proton/Wine has no ESYNC path; both runs used server-side synchronization."
+  },
+  "evidence": {
+    "q2rtx_report_sha256": "83b3c8cc8fb45dbdb3ad992a4591e01d0e812f755f0cc85be2a59beda0e3cdea",
+    "q2rtx_evidence_manifest_sha256": "00202bcee7863c322587629f77648bf46de99f9fca095d0fb4456ba935eadc94",
+    "sync_report_sha256": "8561d4bc1e57fc52cced782d9546b4305b65213a5d7d0c5b22bfbc0ad4e7b2e3",
+    "sync_evidence_manifest_sha256": "df4e164e74ae4fbe3d7fb0fd3dc749e591d498f42224f1401046cdd755b7e7c2"
+  },
+  "recovery_obligations": [
+    "Reconcile exited Wine and Q2RTX tasks; the 04-A harness initially reported HOLD before both game processes became zombies.",
+    "Restore all six experimental LX gates to zero.",
+    "Stop the task Xorg, Openbox, and session D-Bus processes.",
+    "Unmount the synthetic PCI LOFS view and remove its transient source.",
+    "Reboot the LX zone and verify that its normal sysfs mount returns.",
+    "Verify that no Steam, Proton, or Q2RTX process remains and review host NVIDIA Xid evidence."
+  ],
+  "limitations": [
+    "The result does not qualify PE32 Vulkan or OpenGL workloads.",
+    "The run did not qualify physical audio or persistent input handling.",
+    "ESYNC was not available and NTSYNC cannot run without a reviewed /dev/ntsync implementation.",
+    "The live evidence archives remain external to Git and must be retained by their recorded SHA-256 manifests."
+  ]
+}

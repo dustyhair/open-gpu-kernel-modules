@@ -14,6 +14,7 @@ SOURCE = ROOT / "src/nvidia/src/kernel/mem_mgr/virtual_mem.c"
 ALLOCATOR_SOURCE = ROOT / (
     "src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/"
     "virt_mem_allocator_gm107.c")
+GVASPACE_SOURCE = ROOT / "src/nvidia/src/kernel/mem_mgr/gpu_vaspace.c"
 
 
 def function_body(source: str, signature: str) -> str:
@@ -35,6 +36,7 @@ class FourPageWriteCombinedShape(unittest.TestCase):
     def setUpClass(cls):
         cls.source = SOURCE.read_text()
         cls.allocator_source = ALLOCATOR_SOURCE.read_text()
+        cls.gvaspace_source = GVASPACE_SOURCE.read_text()
 
     def test_exact_predicates_compile_and_reject_near_misses(self):
         descriptor = function_body(
@@ -183,6 +185,8 @@ int main(void)
             "fourPageWcKernelRequest &&\n"
             "        (vaspaceGetFlags(scope) & VASPACE_FLAGS_SPARSIFIED)",
             map_body)
+        self.assertIn("gvaspaceAdmitLeafChecked(", map_body)
+        self.assertIn("stage=leaf-admission", map_body)
 
         self.assertIn("_vmmLocalSysFourPageWcShape(", unmap_body)
         self.assertIn(
@@ -202,8 +206,11 @@ int main(void)
             "                                                       "
             "writeCombinedMapping)", unmap_body)
         self.assertEqual(
-            unmap_body.count("_vmmLocalSysAdmitTeardownChecked("), 2)
+            unmap_body.count("_vmmLocalSysAdmitTeardownChecked("), 3)
         self.assertIn("stage=rollback-channel", unmap_body)
+        self.assertIn("stage=retry-channel", unmap_body)
+        self.assertIn(
+            "checkedPteMapping && !map->checkedPteWriteComplete", unmap_body)
 
         allocator_unmap = function_body(
             self.allocator_source, "dmaFreeMapping_GM107\n(")
@@ -302,6 +309,112 @@ int main(void)
         with tempfile.TemporaryDirectory() as temp:
             c_file = Path(temp) / "teardown_retry.c"
             binary = Path(temp) / "teardown_retry"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_sparse_leaf_admission_uses_reserved_block_state(self):
+        helper = function_body(
+            self.gvaspace_source,
+            "NV_STATUS\ngvaspaceAdmitLeafChecked\n(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef uint32_t NvU32;
+typedef uint64_t NvU64;
+typedef int NV_STATUS;
+typedef struct { int bSparse; } VAS_FLAGS;
+typedef struct { VAS_FLAGS flags; } GVAS_BLOCK;
+typedef struct { NvU64 end; void *pData; } EMEMBLOCK;
+typedef struct HEAP HEAP;
+struct HEAP {
+    EMEMBLOCK *(*eheapGetBlock)(HEAP *, NvU64, int);
+};
+typedef struct { NvU32 gpuMask; } OBJVASPACE;
+typedef struct { HEAP *pHeap; NvU32 flags; } OBJGVASPACE;
+typedef struct { NvU32 gpuInstance; } OBJGPU;
+
+#define NV_OK 0
+#define NV_ERR_INVALID_ARGUMENT 1
+#define NV_ERR_INVALID_LOCK_STATE 2
+#define NV_ERR_NOT_SUPPORTED 3
+#define NV_U64_MAX UINT64_MAX
+#define VASPACE_FLAGS_SPARSIFIED 0x1000U
+#define VASPACE_FLAGS_FLA 0x2000U
+#define NVBIT(n) (1U << (n))
+#define NV_IS_ALIGNED(v, a) (((v) & ((a) - 1)) == 0)
+
+static OBJVASPACE vas;
+static EMEMBLOCK block;
+static GVAS_BLOCK vas_block;
+static int write_lock = 1;
+static int gpu_lock = 1;
+static int bc_enabled;
+
+#define staticCast(object, type) (&vas)
+static int rmapiLockIsWriteOwner(void) { return write_lock; }
+static int rmGpuLockIsOwner(void) { return gpu_lock; }
+static int gpumgrGetBcEnabledStatus(OBJGPU *gpu)
+{
+    (void)gpu;
+    return bc_enabled;
+}
+static EMEMBLOCK *get_block(HEAP *heap, NvU64 address, int flags)
+{
+    (void)heap; (void)address; (void)flags;
+    return &block;
+}
+
+''' + helper + r'''
+
+static void expect(const char *name, int actual, int wanted)
+{
+    if (actual != wanted) {
+        fprintf(stderr, "%s: got %d, wanted %d\n", name, actual, wanted);
+        exit(1);
+    }
+}
+
+int main(void)
+{
+    HEAP heap = { get_block };
+    OBJGVASPACE gvas = { &heap, 0 };
+    OBJGPU gpu = { 0 };
+
+    vas.gpuMask = 1;
+    block.end = 0x4fff;
+    block.pData = &vas_block;
+    expect("ordinary range", gvaspaceAdmitLeafChecked(
+        &gvas, &gpu, 0x1000, 0x4fff, 0x1000), NV_OK);
+
+    vas_block.flags.bSparse = 1;
+    expect("allocation sparse", gvaspaceAdmitLeafChecked(
+        &gvas, &gpu, 0x1000, 0x4fff, 0x1000), NV_ERR_NOT_SUPPORTED);
+    vas_block.flags.bSparse = 0;
+
+    gvas.flags = VASPACE_FLAGS_SPARSIFIED;
+    expect("global sparse", gvaspaceAdmitLeafChecked(
+        &gvas, &gpu, 0x1000, 0x4fff, 0x1000), NV_ERR_NOT_SUPPORTED);
+    gvas.flags = 0;
+
+    write_lock = 0;
+    expect("missing write lock", gvaspaceAdmitLeafChecked(
+        &gvas, &gpu, 0x1000, 0x4fff, 0x1000), NV_ERR_INVALID_LOCK_STATE);
+    write_lock = 1;
+
+    block.end = 0x3fff;
+    expect("range outside block", gvaspaceAdmitLeafChecked(
+        &gvas, &gpu, 0x1000, 0x4fff, 0x1000), NV_ERR_INVALID_ARGUMENT);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "leaf_admission.c"
+            binary = Path(temp) / "leaf_admission"
             c_file.write_text(harness)
             subprocess.run(
                 ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",

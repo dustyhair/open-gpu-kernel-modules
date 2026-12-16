@@ -1,0 +1,34 @@
+# EXEC09 qualification contract
+
+`qualification-v1.json` is the compact, repository-owned record of the
+successful SmartOS LX / NVIDIA / Proton milestone. It binds the exact driver
+implementation files, workload components, observed capabilities, performance
+samples, external evidence manifests, and known limitations.
+
+The raw logs and screenshots are intentionally not duplicated in Git. Retain
+them in an evidence store under the SHA-256 manifests recorded in the
+contract. A Git checkout plus those externally sealed archives is the complete
+review input.
+
+Verify the contract from the repository root:
+
+```sh
+python3 tools/exec09/verify_qualification.py
+python3 tools/exec09/test_verify_qualification.py
+```
+
+That first command validates the immutable offline contract and reports
+`evidence=UNVERIFIED`. Verify the retained external evidence separately:
+
+```sh
+python3 tools/exec09/verify_qualification.py \
+  --q2rtx-evidence-dir ../steam-proton-20261213/exec09-proton-q2rtx-live-20261216 \
+  --sync-evidence-dir ../steam-proton-20261213/exec09-proton-esync-ab-20261216
+```
+
+`tools/exec09/run_q2rtx_sync_ab.sh` is the exact-workload runner made portable
+enough for a qualified successor zone. It deliberately does not create or
+alter zones, LX gates, PCI views, Xorg, driver files, or game content. Those
+are separate deployment and recovery responsibilities. The runner requires a
+fresh per-run directory and absent source logs; it never overwrites an earlier
+run. Host Xid review and the recovery checklist remain separate evidence.
