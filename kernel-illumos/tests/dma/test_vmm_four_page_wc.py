@@ -555,7 +555,10 @@ int main(void)
             subprocess.run([str(binary)], check=True)
 
     def test_failed_intermap_retention_is_transaction_specific(self):
-        helper = function_body(
+        owner_helper = function_body(
+            self.source,
+            "static CLI_DMA_MAPPING_INFO *_virtmemOwnedInterMapChecked(")
+        keep_helper = function_body(
             self.source,
             "NvBool virtmemKeepFailedInterMapChecked(")
         harness = r'''
@@ -586,9 +589,11 @@ typedef struct {
     NvU32 Flags2;
     NvU32 checkedPhase;
     NvBool map40Experimental;
+    void *checkedOwnerToken;
 } CLI_DMA_MAPPING_INFO;
 
 #define NV_FALSE 0
+#define NV_TRUE 1
 static VirtualMemory vm;
 static CLI_DMA_MAPPING_INFO *lookup_result;
 #define dynamicCast(resource, type) ((VirtualMemory *)(resource))
@@ -599,7 +604,7 @@ static CLI_DMA_MAPPING_INFO *intermapGetDmaMapping(
     return lookup_result;
 }
 
-''' + helper + r'''
+''' + owner_helper + '\n' + keep_helper + r'''
 
 static void expect(const char *name, int actual, int wanted)
 {
@@ -617,28 +622,32 @@ int main(void)
     RsInterMapping owner = {
         &mapper, &memory, &context, 0x120, 0, 0x8000, 0x4000
     };
+    int current_token;
+    int old_token;
     CLI_DMA_MAPPING_INFO current = {
-        0x8000, 1, 2, 0x4000, 0x120, 0, 1, 0
+        0, 1, 2, 0x4000, 0x120, 0, 1, 0, &current_token
     };
     CLI_DMA_MAPPING_INFO older_overlap = {
-        0x4000, 1, 2, 0x4000, 0x120, 0, 1, 0
+        0x4000, 1, 2, 0x4000, 0x120, 0, 1, 0, &old_token
     };
     lookup_result = &current;
-    expect("current transaction", virtmemKeepFailedInterMapChecked(
-        &mapper, &owner, 0x8000, 1), 1);
+    expect("nonzero-base failed transaction", virtmemKeepFailedInterMapChecked(
+        &mapper, &owner, 0x8000, 1, &current_token), 1);
+    expect("token consumed", current.checkedOwnerToken == NULL, 1);
 
     lookup_result = &older_overlap;
     expect("overlap +0x1000", virtmemKeepFailedInterMapChecked(
-        &mapper, &owner, 0x8000, 1), 0);
+        &mapper, &owner, 0x8000, 1, &current_token), 0);
     expect("overlap +0x2000", virtmemKeepFailedInterMapChecked(
-        &mapper, &owner, 0x9000, 1), 0);
+        &mapper, &owner, 0x9000, 1, &current_token), 0);
     expect("overlap +0x3000", virtmemKeepFailedInterMapChecked(
-        &mapper, &owner, 0xa000, 1), 0);
+        &mapper, &owner, 0xa000, 1, &current_token), 0);
 
     lookup_result = &current;
+    current.checkedOwnerToken = &current_token;
     current.checkedMemory = 99;
     expect("wrong memory owner", virtmemKeepFailedInterMapChecked(
-        &mapper, &owner, 0x8000, 1), 0);
+        &mapper, &owner, 0x8000, 1, &current_token), 0);
     return 0;
 }
 '''

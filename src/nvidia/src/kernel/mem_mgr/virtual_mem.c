@@ -1893,6 +1893,7 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
     /* Build and validate the borrowed view before publishing ownership. */
     map->DmaOffset = *p->pDmaOffset; map->checkedLength = p->length;
     map->checkedMemory = p->pMemoryRef->hResource;
+    map->checkedOwnerToken = p->ppMemDesc;
     map->checkedPhase = VMM_PHASE_PREPARED;
     map->checkedAddressSpace = ADDR_FBMEM;
     status = memdescCreateSubMem(&map->pMemDesc, root, p->pGpu, 0, p->length);
@@ -2152,6 +2153,7 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     map->DmaOffset = *p->pDmaOffset;
     map->checkedLength = p->length;
     map->checkedMemory = p->pMemoryRef->hResource;
+    map->checkedOwnerToken = p->ppMemDesc;
     map->checkedPhase = VMM_PHASE_PREPARED;
     map->checkedAddressSpace = ADDR_SYSMEM;
     status = memdescCreateSubMem(&map->pMemDesc, root, p->pGpu, 0, p->length);
@@ -2308,6 +2310,7 @@ _virtmemWatchdogHybridMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
     map->checkedRemoteOffset = ILLUMOS_WATCHDOG_PENDING_KEY;
     map->checkedLength = p->length;
     map->checkedMemory = p->pMemoryRef->hResource;
+    map->checkedOwnerToken = p->ppMemDesc;
     map->checkedAddressSpace = ADDR_SYSMEM;
     map->checkedPhase = VMM_PHASE_PREPARED;
     map->checkedHybrid = NV_TRUE;
@@ -2495,6 +2498,7 @@ static NV_STATUS _virtmemMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
     map->pMemDesc = root;
     map->DmaOffset = *p->pDmaOffset; map->checkedLength = p->length;
     map->checkedMemory = p->pMemoryRef->hResource;
+    map->checkedOwnerToken = p->ppMemDesc;
     map->checkedPhase = VMM_PHASE_PREPARED;
     status = intermapRegisterDmaMapping(RES_GET_CLIENT(vm), vm, map, map->DmaOffset, p->gpuMask);
     if (status != NV_OK) { map->pMemDesc = NULL; intermapFreeDmaMapping(map); return status; }
@@ -2836,28 +2840,57 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
     --((nv_priv_t *)NV_GET_NV_PRIV(NV_GET_NV_STATE(p->pGpu)))->vmm_mapping_count;
     return NV_OK;
 }
-NvBool virtmemKeepFailedInterMapChecked(RsResourceRef *ref,
-                                        RsInterMapping *owner,
-                                        NvU64 key, NvU32 mask)
+static CLI_DMA_MAPPING_INFO *_virtmemOwnedInterMapChecked(
+    RsResourceRef *ref, RsInterMapping *owner, NvU64 key, NvU32 mask,
+    void *token)
 {
     VirtualMemory *vm = dynamicCast(ref->pResource, VirtualMemory);
     CLI_DMA_MAPPING_INFO *map;
-    if (vm == NULL || owner == NULL || owner->pMapperRef != ref ||
+    if (vm == NULL || owner == NULL || token == NULL ||
+        owner->pMapperRef != ref ||
         owner->pMappableRef == NULL || owner->pContextRef == NULL ||
         owner->dmaOffset != key || owner->size == 0)
-        return NV_FALSE;
+        return NULL;
 
-    /* intermapGetDmaMapping() is a range lookup.  An older overlapping map
-     * therefore cannot prove that this transaction owns a newly prelinked RS
-     * record.  Require the exact CLI key and every immutable request identity
-     * before retaining only this transaction's record. */
+    /* intermapGetDmaMapping() is a range lookup, and DmaOffset is still the
+     * relative input when dmaAllocMap() fails.  The one-use token is the
+     * address of this server call's result slot.  Successful and retained
+     * calls consume it before the stack frame ends, so an older overlapping
+     * mapping cannot authorize a new RS record even if all values coincide. */
     map = intermapGetDmaMapping(vm, key, mask);
-    if (map == NULL || map->DmaOffset != key || map->gpuMask != mask ||
+    if (map == NULL || map->checkedOwnerToken != token ||
+        map->gpuMask != mask ||
         map->checkedMemory != owner->pMappableRef->hResource ||
         map->checkedLength != owner->size || map->Flags != owner->flags ||
         map->Flags2 != owner->flags2)
+        return NULL;
+    return map;
+}
+
+NvBool virtmemKeepFailedInterMapChecked(RsResourceRef *ref,
+                                        RsInterMapping *owner,
+                                        NvU64 key, NvU32 mask, void *token)
+{
+    CLI_DMA_MAPPING_INFO *map = _virtmemOwnedInterMapChecked(
+        ref, owner, key, mask, token);
+    if (map == NULL ||
+        (map->checkedPhase == 0 && !map->map40Experimental))
         return NV_FALSE;
-    return map->checkedPhase != 0 || map->map40Experimental;
+    map->checkedOwnerToken = NULL;
+    return NV_TRUE;
+}
+
+NV_STATUS virtmemFinishInterMapChecked(RsResourceRef *ref,
+                                       RsInterMapping *owner,
+                                       NvU64 key, NvU32 mask, void *token)
+{
+    CLI_DMA_MAPPING_INFO *map = _virtmemOwnedInterMapChecked(
+        ref, owner, key, mask, token);
+    if (map == NULL ||
+        (map->checkedPhase == 0 && !map->map40Experimental))
+        return NV_ERR_INVALID_STATE;
+    map->checkedOwnerToken = NULL;
+    return NV_OK;
 }
 #endif
 
@@ -2965,6 +2998,7 @@ virtmemMapTo_IMPL
         pDmaMappingInfo->map40Experimental = NV_TRUE;
         pDmaMappingInfo->map40PendingFinalize = NV_TRUE;
         pDmaMappingInfo->checkedKey = VMM_MAP40_PENDING_KEY;
+        pDmaMappingInfo->checkedOwnerToken = pParams->ppMemDesc;
     }
 #endif
 

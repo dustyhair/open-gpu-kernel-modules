@@ -2568,6 +2568,12 @@ serverInterMap
             status = NV_ERR_INVALID_STATE;
             goto done;
         }
+        status = virtmemFinishInterMapChecked(pMapperRef, pMapping,
+            checkedMapKey,
+            ((RS_INTER_MAP_PRIVATE *)pParams->pPrivate)->gpuMask,
+            &pParams->pMemDesc);
+        if (status != NV_OK)
+            goto done;
         pMapping->pMemDesc = pParams->pMemDesc;
         goto done;
     }
@@ -2588,7 +2594,8 @@ done:
 #if defined(NV_SUNOS) && !RS_STANDALONE
     if (status != NV_OK && bCheckedPrelinked &&
         virtmemKeepFailedInterMapChecked(pMapperRef, pMapping, checkedMapKey,
-            ((RS_INTER_MAP_PRIVATE *)pParams->pPrivate)->gpuMask))
+            ((RS_INTER_MAP_PRIVATE *)pParams->pPrivate)->gpuMask,
+            &pParams->pMemDesc))
     {
         /* Actual CLI/subdescriptor and RS reference graph are still owners. */
         bClientInterMapped = NV_FALSE;

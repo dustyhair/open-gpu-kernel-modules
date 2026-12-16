@@ -73,6 +73,7 @@ struct _def_client_dma_mapping_info
     NvBool checkedPteWriteUncertain;
     NvBool checkedVasLedgerRemoved;
     NvBool checkedTlbInvalidated;
+    void *checkedOwnerToken;
 #endif
     NvU64                 DmaOffset;
     void*                 KernelVAddr[NV_MAX_SUBDEVICES];   // Kernel's virtual address, if required
@@ -214,7 +215,9 @@ NV_STATUS virtmemCheckUseChecked(RsResourceRef *);
 NV_STATUS virtmemCheckedMapKey(RsResourceRef *, NvU64, NvU32, NvU64 *);
 NV_STATUS virtmemCheckedMapFinalKey(RsResourceRef *, NvU64 *);
 NvBool virtmemKeepFailedInterMapChecked(RsResourceRef *, RsInterMapping *,
-                                        NvU64, NvU32);
+                                        NvU64, NvU32, void *);
+NV_STATUS virtmemFinishInterMapChecked(RsResourceRef *, RsInterMapping *,
+                                       NvU64, NvU32, void *);
 NV_STATUS intermapMoveDmaMapping(VirtualMemory *, NvU64, NvU64, NvU32,
                                  CLI_DMA_MAPPING_INFO *);
 #endif
