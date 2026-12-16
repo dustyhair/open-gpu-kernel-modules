@@ -182,7 +182,7 @@ int main(void)
             map_body)
         self.assertIn("_vmmLocalSysPageRangeValid(base, p->length)", map_body)
         self.assertIn(
-            "fourPageWcKernelRequest &&\n"
+            "(wcRequest || page4kKernelRequest || fourPageWcKernelRequest) &&\n"
             "        (vaspaceGetFlags(scope) & VASPACE_FLAGS_SPARSIFIED)",
             map_body)
         self.assertIn("gvaspaceAdmitLeafChecked(", map_body)
@@ -219,6 +219,7 @@ int main(void)
         self.assertIn(
             "(!wcMapping && !page4kMapping && !fourPageWcMapping)",
             allocator_unmap)
+        self.assertIn("return NV_ERR_NOT_SUPPORTED;", allocator_unmap)
         self.assertIn("checkedPteTeardown", allocator_unmap)
         self.assertIn(
             "map->pMemDesc == NULL &&\n"
@@ -664,6 +665,146 @@ int main(void)
                  str(c_file), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
+    def test_map40_publication_and_retryable_detach(self):
+        publish_pending = function_body(
+            self.source, "static NV_STATUS _virtmemMap40PublishPending(")
+        publish_final = function_body(
+            self.source, "static NV_STATUS _virtmemMap40PublishFinal(")
+        detach = function_body(
+            self.source, "static NV_STATUS _virtmemMap40DetachOwned(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef uint32_t NvU32;
+typedef uint64_t NvU64;
+typedef int NvBool;
+typedef int NV_STATUS;
+typedef struct { int unused; } RsClient;
+typedef struct { int unused; } VirtualMemory;
+typedef struct { int marker; } MEMORY_DESCRIPTOR;
+typedef struct {
+    NvU32 checkedPhase;
+    NvU64 checkedKey;
+    NvU64 DmaOffset;
+    MEMORY_DESCRIPTOR *pMemDesc;
+    NvBool map40Counted;
+} CLI_DMA_MAPPING_INFO;
+
+#define NV_OK 0
+#define NV_ERR_INVALID_ARGUMENT 1
+#define NV_ERR_INVALID_STATE 2
+#define NV_FALSE 0
+#define NV_TRUE 1
+#define VMM_PHASE_MAP_SENT 3
+#define VMM_PHASE_MAPPED 4
+#define VMM_MAP40_PENDING_KEY 0x7000000000000001ULL
+
+static NV_STATUS register_status;
+static NV_STATUS move_status;
+static NV_STATUS delete_status;
+static NvU64 last_delete_key;
+static NV_STATUS intermapRegisterDmaMapping(RsClient *client,
+    VirtualMemory *vm, CLI_DMA_MAPPING_INFO *map, NvU64 key, NvU32 mask)
+{
+    (void)client; (void)vm; (void)map; (void)key; (void)mask;
+    return register_status;
+}
+static NV_STATUS intermapMoveDmaMapping(VirtualMemory *vm, NvU64 old_key,
+    NvU64 new_key, NvU32 mask, CLI_DMA_MAPPING_INFO *map)
+{
+    (void)vm; (void)old_key; (void)new_key; (void)mask; (void)map;
+    return move_status;
+}
+static NV_STATUS intermapDelDmaMapping(RsClient *client, VirtualMemory *vm,
+    NvU64 key, NvU32 mask)
+{
+    (void)client; (void)vm; (void)mask; last_delete_key = key;
+    return delete_status;
+}
+
+''' + publish_pending + '\n' + publish_final + '\n' + detach + r'''
+
+static void expect(const char *name, NvU64 actual, NvU64 wanted)
+{
+    if (actual != wanted) {
+        fprintf(stderr, "%s: got %llu, wanted %llu\n", name,
+            (unsigned long long)actual, (unsigned long long)wanted);
+        exit(1);
+    }
+}
+
+int main(void)
+{
+    RsClient client = { 0 };
+    VirtualMemory vm = { 0 };
+    MEMORY_DESCRIPTOR descriptor = { 7 };
+    MEMORY_DESCRIPTOR *detached = (void *)1;
+    NvBool counted = NV_TRUE;
+    CLI_DMA_MAPPING_INFO map = {
+        0, VMM_MAP40_PENDING_KEY, 0x9000, &descriptor, NV_TRUE
+    };
+
+    register_status = NV_ERR_INVALID_STATE;
+    expect("publish refusal", _virtmemMap40PublishPending(
+        &client, &vm, &map, 1), NV_ERR_INVALID_STATE);
+    expect("refusal does not advance", map.checkedPhase, 0);
+    register_status = NV_OK;
+    expect("publish pending", _virtmemMap40PublishPending(
+        &client, &vm, &map, 1), NV_OK);
+    expect("pending phase", map.checkedPhase, VMM_PHASE_MAP_SENT);
+
+    move_status = NV_ERR_INVALID_STATE;
+    expect("move refusal", _virtmemMap40PublishFinal(
+        &vm, &map, 1), NV_ERR_INVALID_STATE);
+    expect("pending key retained", map.checkedKey,
+        VMM_MAP40_PENDING_KEY);
+    expect("pending phase retained", map.checkedPhase,
+        VMM_PHASE_MAP_SENT);
+    move_status = NV_OK;
+    expect("move final", _virtmemMap40PublishFinal(
+        &vm, &map, 1), NV_OK);
+    expect("final key", map.checkedKey, 0x9000);
+    expect("mapped phase", map.checkedPhase, VMM_PHASE_MAPPED);
+
+    delete_status = NV_ERR_INVALID_STATE;
+    detached = (void *)1; counted = NV_TRUE;
+    expect("delete refusal", _virtmemMap40DetachOwned(
+        &client, &vm, &map, 1, &detached, &counted),
+        NV_ERR_INVALID_STATE);
+    expect("refusal output descriptor", detached == NULL, 1);
+    expect("refusal output count", counted, NV_FALSE);
+    expect("descriptor still attached", map.pMemDesc == &descriptor, 1);
+
+    delete_status = NV_OK;
+    expect("delete success", _virtmemMap40DetachOwned(
+        &client, &vm, &map, 1, &detached, &counted), NV_OK);
+    expect("delete uses final key", last_delete_key, 0x9000);
+    expect("detached descriptor", detached == &descriptor, 1);
+    expect("count transferred", counted, NV_TRUE);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "map40_ownership.c"
+            binary = Path(temp) / "map40_ownership"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+        map_body = function_body(self.source, "virtmemMapTo_IMPL\n(")
+        unmap_body = function_body(self.source, "virtmemUnmapFrom_IMPL\n(")
+        self.assertEqual(map_body.count("_virtmemMap40PublishPending("), 2)
+        self.assertEqual(map_body.count("_virtmemMap40PublishFinal("), 2)
+        self.assertIn(
+            "bMap40Experimental && bDmaMappingRegistered", map_body)
+        self.assertIn(
+            "checkedPhase != VMM_PHASE_REMOTE_UNMAPPED", unmap_body)
+        self.assertIn("_virtmemMap40DetachOwned(", unmap_body)
+
     def test_final_key_discovery_scans_for_transaction_token(self):
         helper = function_body(
             self.source, "NV_STATUS virtmemCheckedMapFinalKey(")
@@ -698,14 +839,11 @@ typedef struct { void *pResource; } RsResourceRef;
 #define NV_ERR_INVALID_STATE 2
 #define NV_FALSE 0
 #define NV_TRUE 1
-static NvU32 vmmCheckedMappings;
 #define dynamicCast(resource, type) ((VirtualMemory *)(resource))
 static void btreeEnumStart(NvU64 key, PNODE *node, PNODE root)
 { (void)key; *node = root; }
 static void btreeEnumNext(PNODE *node, PNODE root)
 { (void)root; *node = (*node)->next; }
-static void portAtomicIncrementU32(NvU32 *value) { ++*value; }
-
 ''' + helper + r'''
 
 static void expect(const char *name, NvU64 actual, NvU64 wanted)
@@ -722,10 +860,10 @@ int main(void)
     int current_token;
     int old_token;
     CLI_DMA_MAPPING_INFO older = {
-        NULL, &old_token, 0, 0, 1, 1, 0, 0x4000
+        NULL, &old_token, 0, 0x4000, 1, 1, 0, 0x4000
     };
     CLI_DMA_MAPPING_INFO current = {
-        NULL, &current_token, 0, 0, 1, 1, 0, 0x9000
+        NULL, &current_token, 0, 0x9000, 1, 1, 0, 0x9000
     };
     NODE second = { &current, NULL };
     NODE first = { &older, &second };
@@ -736,9 +874,8 @@ int main(void)
     expect("second-node result", virtmemCheckedMapFinalKey(
         &ref, &key, &current_token), NV_OK);
     expect("second-node key", key, 0x9000);
-    expect("pending cleared", current.map40PendingFinalize, 0);
-    expect("counted", current.map40Counted, 1);
-    expect("counter", vmmCheckedMappings, 1);
+    expect("pending retained", current.map40PendingFinalize, 1);
+    expect("not counted by discovery", current.map40Counted, 0);
 
     current.map40PendingFinalize = 1;
     older.checkedOwnerToken = &current_token;

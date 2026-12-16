@@ -1631,7 +1631,10 @@ dmaFreeMapping_GM107
             {
                 NV_PRINTF(LEVEL_ERROR, "Using dmaFreeMapping with sparse == False in sparse VASpace path!\n");
                 NV_ASSERT(0);
-                return status;
+                /* A sparse VAS does not perform the leaf teardown below.
+                 * Never report completion when no PTE write or TLB
+                 * invalidation occurred. */
+                return NV_ERR_NOT_SUPPORTED;
             }
 
 #if defined(NV_SUNOS)
