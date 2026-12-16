@@ -36,6 +36,10 @@ typedef int NV_STATUS;
 typedef void *ddi_dma_handle_t;
 typedef void nv_dma_device_t;
 
+typedef struct nv_illumos_alloc_s {
+    unsigned int refcnt;
+} nv_illumos_alloc_t;
+
 #define NV_API_CALL
 #define NV_OK 0
 #define NV_ERR_NOT_SUPPORTED 1
@@ -43,6 +47,7 @@ typedef void nv_dma_device_t;
 #define DDI_SUCCESS 0
 
 typedef struct nv_dma_map_s {
+    nv_illumos_alloc_t *alloc;
     ddi_dma_handle_t handle;
     char *kva;
     NvU64 page_count;
@@ -54,6 +59,7 @@ static int unbind_count;
 static int free_handle_count;
 static int unmap_kva_count;
 static int free_map_count;
+static int alloc_release_count;
 
 static int
 ddi_dma_unbind_handle(ddi_dma_handle_t handle)
@@ -87,6 +93,28 @@ kmem_free(void *p, size_t size)
     free(p);
 }
 
+static void
+nv_alloc_rele(nv_illumos_alloc_t *alloc)
+{
+    assert(alloc != NULL);
+    assert(alloc->refcnt > 1);
+    alloc->refcnt--;
+    alloc_release_count++;
+}
+
+static NV_STATUS
+nv_alloc_rele_checked(nv_illumos_alloc_t **allocp)
+{
+    assert(allocp != NULL);
+    assert(*allocp != NULL);
+    assert((*allocp)->refcnt == 1);
+    (*allocp)->refcnt = 0;
+    *allocp = NULL;
+    alloc_release_count++;
+    return NV_OK;
+}
+
+#include "../../nvidia/nvidia_dma_abort_impl.h"
 #include "../../nvidia/nvidia_dma_unmap_impl.h"
 
 int

@@ -1511,6 +1511,29 @@ cleanup:
     return status;
 }
 
+#if defined(NV_SUNOS)
+#define DMA_LOCAL_SYS_FOUR_PAGE_WC_LENGTH 0x4000ULL
+
+/* Match the exact WC46 local-system mapping admitted by virtual_mem.c.
+ * Keeping this predicate narrow prevents the checked leaf teardown from
+ * becoming a general raw system-memory unmap path. */
+static NvBool
+_dmaLocalSysFourPageWcTeardownShape(NvU32 flags, NvU32 flags2,
+                                    NvU64 length, NvU64 descSize,
+                                    NvU64 pageSize, NvU32 cpuCache)
+{
+    NvU32 kernelFlags = DRF_DEF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE);
+    NvU32 page4kFlags = DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
+
+    return flags == (kernelFlags | page4kFlags) &&
+        flags2 == 0 &&
+        length == DMA_LOCAL_SYS_FOUR_PAGE_WC_LENGTH &&
+        length == 4 * RM_PAGE_SIZE &&
+        descSize == length && pageSize == RM_PAGE_SIZE &&
+        cpuCache == NV_MEMORY_WRITECOMBINED;
+}
+#endif
+
 /*!
  * @brief Unmap a virtual allocation.
  *
@@ -1637,14 +1660,20 @@ dmaFreeMapping_GM107
                     pTempMemDesc->Size == RM_PAGE_SIZE &&
                     memdescGetCpuCacheAttrib(pTempMemDesc) ==
                         NV_MEMORY_CACHED;
+                NvBool fourPageWcMapping =
+                    _dmaLocalSysFourPageWcTeardownShape(
+                        pMapping->Flags, pMapping->Flags2,
+                        pMapping->checkedLength, pTempMemDesc->Size,
+                        pageSize, memdescGetCpuCacheAttrib(pTempMemDesc));
 
                 NV_PRINTF(LEVEL_ERROR,
                     "RTX615_CACHE47 C00 flags=0x%x flags2=0x%x wc=%u "
-                    "p4k=%u len=0x%llx desc=0x%llx page=0x%llx "
+                    "p4k=%u p4kwc=%u len=0x%llx desc=0x%llx page=0x%llx "
                     "off=0x%llx map=0x%llx va=0x%llx lo=0x%llx "
                     "hi=0x%llx complete=%u ledger=%u uncertain=%u tlb=%u\n",
                     pMapping->Flags, pMapping->Flags2, wcMapping,
-                    page4kMapping, pMapping->checkedLength,
+                    page4kMapping, fourPageWcMapping,
+                    pMapping->checkedLength,
                     pTempMemDesc->Size, pageSize, pageOffset, mapLength,
                     vAddr, vaLo, vaHi, pMapping->checkedPteWriteComplete,
                     pMapping->checkedVasLedgerRemoved,
@@ -1652,7 +1681,7 @@ dmaFreeMapping_GM107
                     pMapping->checkedTlbInvalidated);
 
                 if (pGVAS == NULL || p2p != NVOS46_FLAGS_P2P_ENABLE_NONE ||
-                    (!wcMapping && !page4kMapping) ||
+                    (!wcMapping && !page4kMapping && !fourPageWcMapping) ||
                     pageOffset != 0 || mapLength != pMapping->checkedLength ||
                     vaLo != vAddr || vaHi < vaLo ||
                     pMapping->checkedPteWriteUncertain)

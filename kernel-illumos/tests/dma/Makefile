@@ -51,6 +51,7 @@ check: all
 	python3 test_uvm_import_owner_lifetime.py
 	python3 test_uvm_import_owner_failure.py
 	python3 test_uvm_pending_map_gate.py
+	python3 test_vmm_four_page_wc.py
 
 clean:
 	rm -f $(TESTS)

@@ -1544,6 +1544,49 @@ static NV_STATUS _vmmReleaseFbViewChecked(MEMORY_DESCRIPTOR **owner)
  * write-combined root.  Every selected root remains GPU-uncached and
  * P2P-uncached.  The Memory resource owns the allocation and MemData; this
  * path owns only one range subdescriptor and the local GPU VA mapping. */
+#define VMM_LOCAL_SYS_FOUR_PAGE_WC_LENGTH 0x4000ULL
+
+/* The WC46 LX EGL setup submits one four-page write-combined buffer with
+ * exactly the kernel-map and explicit-4K flags (0x120).  It does not set the
+ * cache-snoop bit. Keep its descriptor admission in one exact predicate
+ * shared by map and unmap so teardown cannot silently accept a wider shape. */
+static NvBool
+_vmmLocalSysFourPageWcShape(NvU32 flags, NvU32 flags2, NvU64 length,
+                            NvU64 rootSize, NvU64 viewSize,
+                            NvU32 cpuCache)
+{
+    NvU32 kernelFlags = DRF_DEF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE);
+    NvU32 page4kFlags = DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
+
+    return flags == (kernelFlags | page4kFlags) &&
+        flags2 == 0 &&
+        length == VMM_LOCAL_SYS_FOUR_PAGE_WC_LENGTH &&
+        length == 4 * RM_PAGE_SIZE &&
+        (length & (RM_PAGE_SIZE - 1)) == 0 &&
+        rootSize == length && viewSize == length &&
+        cpuCache == NV_MEMORY_WRITECOMBINED;
+}
+
+static NvBool
+_vmmLocalSysFourPageWcRequestShape(NvU32 flags, NvU32 flags2,
+                                   NvU64 offset, NvU64 dmaOffset,
+                                   NvU64 length, NvU64 rootSize,
+                                   NvU64 viewSize, NvU32 cpuCache)
+{
+    return offset == 0 && dmaOffset == 0 &&
+        _vmmLocalSysFourPageWcShape(flags, flags2, length, rootSize,
+                                    viewSize, cpuCache);
+}
+
+static NvBool
+_vmmLocalSysPageRangeValid(NvU64 base, NvU64 length)
+{
+    return length != 0 &&
+        (base & (RM_PAGE_SIZE - 1)) == 0 &&
+        (length & (RM_PAGE_SIZE - 1)) == 0 &&
+        base <= NV_U64_MAX - length;
+}
+
 static NvBool _vmmLocalSysCacheCheckPolicy(MEMORY_DESCRIPTOR *desc,
                                            NvBool writeCombined)
 {
@@ -1980,12 +2023,23 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         root->Size == RM_PAGE_SIZE && memory->pMemDesc != NULL &&
         memory->pMemDesc->Size == RM_PAGE_SIZE &&
         memdescGetCpuCacheAttrib(root) == NV_MEMORY_CACHED;
+    NvBool fourPageWcKernelRequest =
+        vmRef != NULL && p->pMemoryRef != NULL &&
+        vm->bReserveVaOnAlloc &&
+        vmRef->externalClassId == NV50_MEMORY_VIRTUAL &&
+        p->pMemoryRef->externalClassId == NV01_MEMORY_SYSTEM &&
+        root != NULL && memory->pMemDesc != NULL &&
+        _vmmLocalSysFourPageWcRequestShape(
+            p->flags, p->flags2, p->offset, *p->pDmaOffset, p->length,
+            root->Size,
+            memory->pMemDesc->Size, memdescGetCpuCacheAttrib(root));
+    NvBool writeCombinedRequest = wcRequest || fourPageWcKernelRequest;
     NV_STATUS rootStatus = _vmmLocalSysRootCheckPolicy(root, p->pGpu, 1,
-                                                       wcRequest);
+                                                       writeCombinedRequest);
 
     if (status != NV_OK) return status;
     NV_PRINTF(LEVEL_ERROR,
-        "RTX615_SYSMEM_MAP L01 dest_rpc=%u dest_desc=%u dest_as=%u dest_alloc=%u dest_ref=%u dest_parent=%u dest_size=0x%llx src=%u src_same=%u src_reg=%u src_rpc=%u src_ctor=%u src_ref=%u src_hw=%u src_kva=%u root_gpu_same=%u root_size=0x%llx root_cpu=%u root_gpu=%u root_p2p=%u root_status=0x%x flags=0x%x flags2=0x%x off=0x%llx len=0x%llx dma=0x%llx list=%u wc=%u p4k=%u\n",
+        "RTX615_SYSMEM_MAP L01 dest_rpc=%u dest_desc=%u dest_as=%u dest_alloc=%u dest_ref=%u dest_parent=%u dest_size=0x%llx src=%u src_same=%u src_reg=%u src_rpc=%u src_ctor=%u src_ref=%u src_hw=%u src_kva=%u root_gpu_same=%u root_size=0x%llx root_cpu=%u root_gpu=%u root_p2p=%u root_status=0x%x flags=0x%x flags2=0x%x off=0x%llx len=0x%llx dma=0x%llx list=%u wc=%u p4k=%u p4kwc=%u\n",
         memory->bRpcAlloc, memory->pMemDesc != NULL,
         memory->pMemDesc != NULL ? memory->pMemDesc->_addressSpace : 0,
         memory->pMemDesc != NULL ? memory->pMemDesc->Allocated : 0,
@@ -2006,7 +2060,8 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         root != NULL ? memdescGetGpuP2PCacheAttrib(root) : 0,
         rootStatus, p->flags, p->flags2,
         p->offset, p->length, *p->pDmaOffset,
-        vm->pDmaMappingList != NULL, wcRequest, page4kKernelRequest);
+        vm->pDmaMappingList != NULL, wcRequest, page4kKernelRequest,
+        fourPageWcKernelRequest);
     if (memory->bRpcAlloc || memory->pMemDesc == NULL ||
         memory->pMemDesc->_addressSpace != ADDR_VIRTUAL ||
         memory->pMemDesc->Allocated != 0 ||
@@ -2018,7 +2073,8 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         source->pHwResource != NULL || source->KernelVAddr != NvP64_NULL ||
         p->pSrcGpu != p->pGpu || p->bSubdeviceHandleProvided ||
         p->bFlaMapping || p->gpuMask != NVBIT(gpuGetInstance(p->pGpu)) ||
-        (!wcRequest && !page4kKernelRequest && p->flags != cacheFlags &&
+        (!wcRequest && !page4kKernelRequest && !fourPageWcKernelRequest &&
+         p->flags != cacheFlags &&
          p->flags != (cacheFlags | kernelFlags)) ||
         p->flags2 != 0 || p->offset != 0 || *p->pDmaOffset != 0 ||
         p->length == 0 || vm->pDmaMappingList != NULL ||
@@ -2028,6 +2084,9 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
 
     base = memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0);
     if (base > NV_U64_MAX - p->length)
+        return NV_ERR_INVALID_OFFSET;
+    if (fourPageWcKernelRequest &&
+        !_vmmLocalSysPageRangeValid(base, p->length))
         return NV_ERR_INVALID_OFFSET;
     expected = base;
     status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
@@ -2059,7 +2118,8 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         intermapFreeDmaMapping(map);
         return status;
     }
-    status = _vmmLocalSysViewCheckPolicy(map->pMemDesc, wcRequest);
+    status = _vmmLocalSysViewCheckPolicy(map->pMemDesc,
+                                          writeCombinedRequest);
     if (status != NV_OK) {
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_SYSMEM_MAP L02 stage=view status=0x%x base=0x%llx\n",
@@ -2478,6 +2538,9 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
     NvBool needKernel;
     NvBool wcMapping;
     NvBool page4kMapping;
+    NvBool fourPageWcMapping;
+    NvBool writeCombinedMapping;
+    NvBool checkedPteMapping;
 
     if (status != NV_OK || memory->bRpcAlloc)
         return status != NV_OK ? status : NV_ERR_NOT_SUPPORTED;
@@ -2497,19 +2560,35 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
         map->pMemDesc->_pParentDescriptor != NULL &&
         map->pMemDesc->_pParentDescriptor->Size == RM_PAGE_SIZE &&
         memdescGetCpuCacheAttrib(map->pMemDesc) == NV_MEMORY_CACHED;
+    fourPageWcMapping = vm->bReserveVaOnAlloc &&
+        ((map->pMemDesc == NULL &&
+          map->checkedPhase == VMM_PHASE_VIEW_RELEASED &&
+          map->Flags == (kernelFlags | page4kFlags) &&
+          map->Flags2 == 0 &&
+          map->checkedLength == VMM_LOCAL_SYS_FOUR_PAGE_WC_LENGTH) ||
+         (map->pMemDesc != NULL &&
+          map->pMemDesc->_pParentDescriptor != NULL &&
+          _vmmLocalSysFourPageWcShape(
+              map->Flags, map->Flags2, map->checkedLength,
+              map->pMemDesc->_pParentDescriptor->Size,
+              map->pMemDesc->Size,
+              memdescGetCpuCacheAttrib(map->pMemDesc))));
+    writeCombinedMapping = wcMapping || fourPageWcMapping;
+    checkedPteMapping = wcMapping || page4kMapping || fourPageWcMapping;
     NV_PRINTF(LEVEL_ERROR,
         "RTX615_CACHE48 H00 client=0x%x mapper=0x%x hmem=0x%x "
         "sub=%u mask=0x%x expected=0x%x next=%u p2p=%u as=%u "
         "memmatch=%u dma=0x%llx mapdma=0x%llx size=0x%llx "
         "checked=0x%llx flags=0x%x mapflags=0x%x flags2=0x%x "
-        "phase=%u wc=%u p4k=%u view=%u parent=%u disabled=%u\n",
+        "phase=%u wc=%u p4k=%u p4kwc=%u view=%u parent=%u disabled=%u\n",
         RES_GET_CLIENT(vm)->hClient, RES_GET_REF(vm)->hResource,
         p->hMemory, p->bSubdeviceHandleProvided, p->gpuMask,
         NVBIT(gpuGetInstance(p->pGpu)), map->pNext != NULL, map->bP2P,
         map->checkedAddressSpace, map->checkedMemory == p->hMemory,
         p->dmaOffset, map->DmaOffset, p->size, map->checkedLength,
         p->flags, map->Flags, map->Flags2, map->checkedPhase,
-        wcMapping, page4kMapping, map->pMemDesc != NULL,
+        wcMapping, page4kMapping, fourPageWcMapping,
+        map->pMemDesc != NULL,
         map->pMemDesc != NULL &&
             map->pMemDesc->_pParentDescriptor != NULL,
         RES_GET_CLIENT(vm)->bDisabled);
@@ -2522,6 +2601,8 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
         map->checkedMemory != p->hMemory || p->hMemory == NV01_NULL_OBJECT ||
         p->dmaOffset != map->DmaOffset || p->size != map->checkedLength ||
         p->size == 0 || p->dmaOffset > NV_U64_MAX - p->size || p->flags != 0 ||
+        (fourPageWcMapping &&
+         !_vmmLocalSysPageRangeValid(p->dmaOffset, p->size)) ||
         map->Flags2 != 0 ||
         (wcMapping ?
          (map->Flags != 0 || map->checkedLength != 0x40000 ||
@@ -2531,7 +2612,8 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
             map->pMemDesc->_pParentDescriptor == NULL ||
             map->pMemDesc->_pParentDescriptor->Size !=
                 map->checkedLength))) :
-         (!page4kMapping && map->Flags != cacheFlags &&
+         (!page4kMapping && !fourPageWcMapping &&
+          map->Flags != cacheFlags &&
           map->Flags != (cacheFlags | kernelFlags))) ||
         (map->checkedPhase != VMM_PHASE_MAPPED &&
          map->checkedPhase != VMM_PHASE_LOCAL_MAPPED_NO_KERNEL &&
@@ -2545,10 +2627,11 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
         return NV_ERR_NOT_SUPPORTED;
     }
     if (map->checkedPhase == VMM_PHASE_UNMAP_SENT &&
-        (!(wcMapping || page4kMapping) || !map->checkedPteTeardown))
+        (!checkedPteMapping || !map->checkedPteTeardown))
         return NV_ERR_STATE_IN_USE;
     if (map->checkedPhase != VMM_PHASE_VIEW_RELEASED) {
-        status = _vmmLocalSysViewCheckPolicy(map->pMemDesc, wcMapping);
+        status = _vmmLocalSysViewCheckPolicy(map->pMemDesc,
+                                              writeCombinedMapping);
         if (status != NV_OK) {
             MEMORY_DESCRIPTOR *view = map->pMemDesc;
             MEMORY_DESCRIPTOR *root = view == NULL ? NULL :
@@ -2631,7 +2714,7 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
                 "RTX615_CACHE48 H01 stage=scope status=0x%x\n", status);
             return status;
         }
-        if ((wcMapping || page4kMapping) &&
+        if (checkedPteMapping &&
             !RES_GET_CLIENT(vm)->bDisabled)
             status = kchannelAdmitActiveVaUnmapChecked(RES_GET_CLIENT(vm),
                                                        p->pGpu, scope);
@@ -2643,7 +2726,7 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
                 "RTX615_CACHE48 H01 stage=channel status=0x%x\n", status);
             return status;
         }
-        if (wcMapping || page4kMapping)
+        if (checkedPteMapping)
             map->checkedPteTeardown = NV_TRUE;
     } else if (map->checkedPhase == VMM_PHASE_LOCAL_MAPPED_NO_KERNEL) {
         if (!needKernel || map->KernelPriv != NULL ||
@@ -2681,7 +2764,7 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
     }
     if (map->checkedPhase == VMM_PHASE_REMOTE_UNMAPPED) {
         status = _vmmReleaseLocalSysViewCheckedPolicy(&map->pMemDesc,
-                                                       wcMapping);
+                                                       writeCombinedMapping);
         if (status != NV_OK) {
             NV_PRINTF(LEVEL_ERROR,
                 "RTX615_CACHE48 H01 stage=release status=0x%x\n", status);
