@@ -1587,6 +1587,28 @@ _vmmLocalSysPageRangeValid(NvU64 base, NvU64 length)
         base <= NV_U64_MAX - length;
 }
 
+/* A checked PTE mapping must acquire its consumer barrier before any
+ * dmaFreeMap attempt, including rollback after a kernel CPU-map failure.
+ * Leave the flag clear on admission failure so an identical retry repeats
+ * the barrier instead of entering leaf teardown with an unproved channel
+ * state. */
+static NV_STATUS
+_vmmLocalSysAdmitTeardownChecked(RsClient *client, OBJGPU *gpu,
+                                 OBJVASPACE *scope,
+                                 CLI_DMA_MAPPING_INFO *map,
+                                 NvBool checkedPteMapping)
+{
+    NV_STATUS status;
+
+    if (checkedPteMapping && !client->bDisabled)
+        status = kchannelAdmitActiveVaUnmapChecked(client, gpu, scope);
+    else
+        status = kchannelAdmitVaRetireChecked(client, gpu, scope);
+    if (status == NV_OK && checkedPteMapping)
+        map->checkedPteTeardown = NV_TRUE;
+    return status;
+}
+
 static NvBool _vmmLocalSysCacheCheckPolicy(MEMORY_DESCRIPTOR *desc,
                                            NvBool writeCombined)
 {
@@ -2096,6 +2118,14 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
             "RTX615_SYSMEM_MAP L02 stage=scope status=0x%x base=0x%llx\n",
             status, expected);
         return status;
+    }
+    if (fourPageWcKernelRequest &&
+        (vaspaceGetFlags(scope) & VASPACE_FLAGS_SPARSIFIED))
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_SYSMEM_MAP L02 stage=sparse status=0x%x base=0x%llx\n",
+            NV_ERR_NOT_SUPPORTED, expected);
+        return NV_ERR_NOT_SUPPORTED;
     }
     status = intermapCreateDmaMapping(RES_GET_CLIENT(vm), vm, &map,
                                       p->flags, p->flags2);
@@ -2714,20 +2744,13 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
                 "RTX615_CACHE48 H01 stage=scope status=0x%x\n", status);
             return status;
         }
-        if (checkedPteMapping &&
-            !RES_GET_CLIENT(vm)->bDisabled)
-            status = kchannelAdmitActiveVaUnmapChecked(RES_GET_CLIENT(vm),
-                                                       p->pGpu, scope);
-        else
-            status = kchannelAdmitVaRetireChecked(RES_GET_CLIENT(vm),
-                                                  p->pGpu, scope);
+        status = _vmmLocalSysAdmitTeardownChecked(
+            RES_GET_CLIENT(vm), p->pGpu, scope, map, checkedPteMapping);
         if (status != NV_OK) {
             NV_PRINTF(LEVEL_ERROR,
                 "RTX615_CACHE48 H01 stage=channel status=0x%x\n", status);
             return status;
         }
-        if (checkedPteMapping)
-            map->checkedPteTeardown = NV_TRUE;
     } else if (map->checkedPhase == VMM_PHASE_LOCAL_MAPPED_NO_KERNEL) {
         if (!needKernel || map->KernelPriv != NULL ||
             map->KernelVAddr[subdevInst] != NULL)
@@ -2735,6 +2758,16 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
         status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
             p->hBroadcastDevice, vm->hVASpace, &scope);
         if (status != NV_OK) return status;
+        if (checkedPteMapping) {
+            status = _vmmLocalSysAdmitTeardownChecked(
+                RES_GET_CLIENT(vm), p->pGpu, scope, map, NV_TRUE);
+            if (status != NV_OK) {
+                NV_PRINTF(LEVEL_ERROR,
+                    "RTX615_CACHE48 H01 stage=rollback-channel status=0x%x\n",
+                    status);
+                return status;
+            }
+        }
     } else if (map->checkedPhase == VMM_PHASE_UNMAP_SENT) {
         status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
             p->hBroadcastDevice, vm->hVASpace, &scope);

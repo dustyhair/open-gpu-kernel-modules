@@ -179,6 +179,10 @@ int main(void)
             "                                          writeCombinedRequest)",
             map_body)
         self.assertIn("_vmmLocalSysPageRangeValid(base, p->length)", map_body)
+        self.assertIn(
+            "fourPageWcKernelRequest &&\n"
+            "        (vaspaceGetFlags(scope) & VASPACE_FLAGS_SPARSIFIED)",
+            map_body)
 
         self.assertIn("_vmmLocalSysFourPageWcShape(", unmap_body)
         self.assertIn(
@@ -197,6 +201,9 @@ int main(void)
             "_vmmReleaseLocalSysViewCheckedPolicy(&map->pMemDesc,\n"
             "                                                       "
             "writeCombinedMapping)", unmap_body)
+        self.assertEqual(
+            unmap_body.count("_vmmLocalSysAdmitTeardownChecked("), 2)
+        self.assertIn("stage=rollback-channel", unmap_body)
 
         allocator_unmap = function_body(
             self.allocator_source, "dmaFreeMapping_GM107\n(")
@@ -206,6 +213,100 @@ int main(void)
             "(!wcMapping && !page4kMapping && !fourPageWcMapping)",
             allocator_unmap)
         self.assertIn("checkedPteTeardown", allocator_unmap)
+
+    def test_checked_teardown_admission_failure_is_retryable(self):
+        helper = function_body(
+            self.source,
+            "static NV_STATUS\n_vmmLocalSysAdmitTeardownChecked(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef int NV_STATUS;
+typedef int NvBool;
+typedef struct { int bDisabled; } RsClient;
+typedef struct { int unused; } OBJGPU;
+typedef struct { int unused; } OBJVASPACE;
+typedef struct { int checkedPteTeardown; } CLI_DMA_MAPPING_INFO;
+
+#define NV_OK 0
+#define NV_ERR_STATE_IN_USE 2
+#define NV_TRUE 1
+
+static NV_STATUS active_result;
+static NV_STATUS retire_result;
+static int active_calls;
+static int retire_calls;
+
+static NV_STATUS kchannelAdmitActiveVaUnmapChecked(
+    RsClient *client, OBJGPU *gpu, OBJVASPACE *scope)
+{
+    (void)client; (void)gpu; (void)scope;
+    active_calls++;
+    return active_result;
+}
+
+static NV_STATUS kchannelAdmitVaRetireChecked(
+    RsClient *client, OBJGPU *gpu, OBJVASPACE *scope)
+{
+    (void)client; (void)gpu; (void)scope;
+    retire_calls++;
+    return retire_result;
+}
+
+''' + helper + r'''
+
+static void expect(const char *name, int actual, int wanted)
+{
+    if (actual != wanted) {
+        fprintf(stderr, "%s: got %d, wanted %d\n", name, actual, wanted);
+        exit(1);
+    }
+}
+
+int main(void)
+{
+    RsClient client = {0};
+    OBJGPU gpu = {0};
+    OBJVASPACE scope = {0};
+    CLI_DMA_MAPPING_INFO map = {0};
+
+    active_result = NV_ERR_STATE_IN_USE;
+    expect("first failure", _vmmLocalSysAdmitTeardownChecked(
+        &client, &gpu, &scope, &map, 1), NV_ERR_STATE_IN_USE);
+    expect("flag clear", map.checkedPteTeardown, 0);
+    expect("first admission", active_calls, 1);
+
+    active_result = NV_OK;
+    expect("retry success", _vmmLocalSysAdmitTeardownChecked(
+        &client, &gpu, &scope, &map, 1), NV_OK);
+    expect("flag set", map.checkedPteTeardown, 1);
+    expect("retry admission", active_calls, 2);
+
+    map.checkedPteTeardown = 0;
+    retire_result = NV_OK;
+    expect("ordinary retire", _vmmLocalSysAdmitTeardownChecked(
+        &client, &gpu, &scope, &map, 0), NV_OK);
+    expect("ordinary flag clear", map.checkedPteTeardown, 0);
+    expect("ordinary retire call", retire_calls, 1);
+
+    client.bDisabled = 1;
+    expect("disabled retire", _vmmLocalSysAdmitTeardownChecked(
+        &client, &gpu, &scope, &map, 1), NV_OK);
+    expect("disabled flag set", map.checkedPteTeardown, 1);
+    expect("disabled retire call", retire_calls, 2);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "teardown_retry.c"
+            binary = Path(temp) / "teardown_retry"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
 
 
 if __name__ == "__main__":
