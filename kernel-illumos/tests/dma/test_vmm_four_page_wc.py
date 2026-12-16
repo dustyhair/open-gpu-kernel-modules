@@ -421,6 +421,236 @@ int main(void)
                  str(c_file), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
+    def test_checked_tlb_requires_positive_hardware_preconditions(self):
+        helper = function_body(
+            self.gvaspace_source,
+            "NV_STATUS\ngvaspaceInvalidateTlbChecked\n(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef uint32_t NvU32;
+typedef int NV_STATUS;
+typedef int VAS_PTE_UPDATE_TYPE;
+typedef struct { int unused; } MMU_WALK;
+typedef struct { int unused; } MMU_FMT_LEVEL;
+typedef struct { MMU_FMT_LEVEL *pRoot; } GMMU_FMT;
+typedef struct { int unused; } MEMORY_DESCRIPTOR;
+typedef MEMORY_DESCRIPTOR MMU_WALK_MEMDESC;
+typedef struct { MMU_WALK *pWalk; GMMU_FMT *pFmt; } GVAS_GPU_STATE;
+typedef struct { int unused; } KernelGmmu;
+typedef struct { NvU32 gpuMask; } OBJVASPACE;
+typedef struct { NvU32 flags; GVAS_GPU_STATE *state; } OBJGVASPACE;
+typedef struct { NvU32 gpuInstance; } OBJGPU;
+
+#define NV_OK 0
+#define NV_ERR_INVALID_ARGUMENT 1
+#define NV_ERR_INVALID_LOCK_STATE 2
+#define NV_ERR_NOT_SUPPORTED 3
+#define NV_ERR_INVALID_STATE 4
+#define VASPACE_FLAGS_BAR 0x10U
+#define NVBIT(n) (1U << (n))
+
+static OBJVASPACE vas;
+static MEMORY_DESCRIPTOR root_mem;
+static KernelGmmu kernel_gmmu;
+static int write_lock = 1;
+static int gpu_lock = 1;
+static int bc_enabled;
+static int in_reset;
+static int virtual_gpu;
+static int sriov_gpu;
+static int heavy_sriov;
+static int ignore_bar;
+static int have_root = 1;
+static int invalidate_calls;
+
+#define staticCast(object, type) (&vas)
+#define API_GPU_IN_RESET_SANITY_CHECK(gpu) (in_reset)
+#define IS_VIRTUAL(gpu) (virtual_gpu)
+#define IS_VIRTUAL_WITHOUT_SRIOV(gpu) (virtual_gpu && !sriov_gpu)
+#define GPU_GET_KERNEL_GMMU(gpu) (&kernel_gmmu)
+static int rmapiLockIsWriteOwner(void) { return write_lock; }
+static int rmGpuLockIsOwner(void) { return gpu_lock; }
+static int gpumgrGetBcEnabledStatus(OBJGPU *gpu)
+{ (void)gpu; return bc_enabled; }
+static int gpuIsWarBug200577889SriovHeavyEnabled(OBJGPU *gpu)
+{ (void)gpu; return heavy_sriov; }
+static GVAS_GPU_STATE *gvaspaceGetGpuState(OBJGVASPACE *gvas, OBJGPU *gpu)
+{ (void)gpu; return gvas->state; }
+static void mmuWalkGetPageLevelInfo(MMU_WALK *walk, MMU_FMT_LEVEL *level,
+    int index, const MMU_WALK_MEMDESC **root, NvU32 *root_size)
+{
+    (void)walk; (void)level; (void)index;
+    *root = have_root ? &root_mem : NULL;
+    *root_size = have_root ? 0x1000U : 0;
+}
+static int kgmmuIsIgnoreHubTlbInvalidate(KernelGmmu *gmmu)
+{ (void)gmmu; return ignore_bar; }
+static NV_STATUS gvaspaceInvalidateTlb(OBJGVASPACE *gvas, OBJGPU *gpu,
+    VAS_PTE_UPDATE_TYPE update)
+{
+    (void)gvas; (void)gpu; (void)update;
+    invalidate_calls++;
+    return NV_OK;
+}
+
+''' + helper + r'''
+
+static void expect(const char *name, int actual, int wanted)
+{
+    if (actual != wanted) {
+        fprintf(stderr, "%s: got %d, wanted %d\n", name, actual, wanted);
+        exit(1);
+    }
+}
+
+int main(void)
+{
+    MMU_WALK walk;
+    MMU_FMT_LEVEL level;
+    GMMU_FMT fmt = { &level };
+    GVAS_GPU_STATE state = { &walk, &fmt };
+    OBJGVASPACE gvas = { 0, &state };
+    OBJGPU gpu = { 0 };
+    vas.gpuMask = 1;
+
+    expect("ordinary invalidate", gvaspaceInvalidateTlbChecked(
+        &gvas, &gpu, 1), NV_OK);
+    expect("ordinary call", invalidate_calls, 1);
+
+    have_root = 0;
+    expect("missing root", gvaspaceInvalidateTlbChecked(
+        &gvas, &gpu, 1), NV_ERR_INVALID_STATE);
+    expect("missing root no call", invalidate_calls, 1);
+    have_root = 1;
+
+    in_reset = 1;
+    expect("reset", gvaspaceInvalidateTlbChecked(
+        &gvas, &gpu, 1), NV_ERR_INVALID_STATE);
+    expect("reset no call", invalidate_calls, 1);
+    in_reset = 0;
+
+    virtual_gpu = 1;
+    expect("virtual no sriov", gvaspaceInvalidateTlbChecked(
+        &gvas, &gpu, 1), NV_ERR_NOT_SUPPORTED);
+    virtual_gpu = 0;
+
+    gvas.flags = VASPACE_FLAGS_BAR;
+    ignore_bar = 1;
+    expect("bar invalidate disabled", gvaspaceInvalidateTlbChecked(
+        &gvas, &gpu, 1), NV_ERR_NOT_SUPPORTED);
+    expect("all no-ops rejected", invalidate_calls, 1);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "checked_tlb.c"
+            binary = Path(temp) / "checked_tlb"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_failed_intermap_retention_is_transaction_specific(self):
+        helper = function_body(
+            self.source,
+            "NvBool virtmemKeepFailedInterMapChecked(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef uint32_t NvU32;
+typedef uint64_t NvU64;
+typedef int NvBool;
+typedef struct { int unused; } VirtualMemory;
+typedef struct { NvU64 hResource; void *pResource; } RsResourceRef;
+typedef struct {
+    RsResourceRef *pMapperRef;
+    RsResourceRef *pMappableRef;
+    RsResourceRef *pContextRef;
+    NvU32 flags;
+    NvU32 flags2;
+    NvU64 dmaOffset;
+    NvU64 size;
+} RsInterMapping;
+typedef struct {
+    NvU64 DmaOffset;
+    NvU32 gpuMask;
+    NvU64 checkedMemory;
+    NvU64 checkedLength;
+    NvU32 Flags;
+    NvU32 Flags2;
+    NvU32 checkedPhase;
+    NvBool map40Experimental;
+} CLI_DMA_MAPPING_INFO;
+
+#define NV_FALSE 0
+static VirtualMemory vm;
+static CLI_DMA_MAPPING_INFO *lookup_result;
+#define dynamicCast(resource, type) ((VirtualMemory *)(resource))
+static CLI_DMA_MAPPING_INFO *intermapGetDmaMapping(
+    VirtualMemory *input, NvU64 key, NvU32 mask)
+{
+    (void)input; (void)key; (void)mask;
+    return lookup_result;
+}
+
+''' + helper + r'''
+
+static void expect(const char *name, int actual, int wanted)
+{
+    if (!!actual != !!wanted) {
+        fprintf(stderr, "%s: got %d, wanted %d\n", name, !!actual, !!wanted);
+        exit(1);
+    }
+}
+
+int main(void)
+{
+    RsResourceRef mapper = { 1, &vm };
+    RsResourceRef memory = { 2, NULL };
+    RsResourceRef context = { 3, NULL };
+    RsInterMapping owner = {
+        &mapper, &memory, &context, 0x120, 0, 0x8000, 0x4000
+    };
+    CLI_DMA_MAPPING_INFO current = {
+        0x8000, 1, 2, 0x4000, 0x120, 0, 1, 0
+    };
+    CLI_DMA_MAPPING_INFO older_overlap = {
+        0x4000, 1, 2, 0x4000, 0x120, 0, 1, 0
+    };
+    lookup_result = &current;
+    expect("current transaction", virtmemKeepFailedInterMapChecked(
+        &mapper, &owner, 0x8000, 1), 1);
+
+    lookup_result = &older_overlap;
+    expect("overlap +0x1000", virtmemKeepFailedInterMapChecked(
+        &mapper, &owner, 0x8000, 1), 0);
+    expect("overlap +0x2000", virtmemKeepFailedInterMapChecked(
+        &mapper, &owner, 0x9000, 1), 0);
+    expect("overlap +0x3000", virtmemKeepFailedInterMapChecked(
+        &mapper, &owner, 0xa000, 1), 0);
+
+    lookup_result = &current;
+    current.checkedMemory = 99;
+    expect("wrong memory owner", virtmemKeepFailedInterMapChecked(
+        &mapper, &owner, 0x8000, 1), 0);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "intermap_owner.c"
+            binary = Path(temp) / "intermap_owner"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

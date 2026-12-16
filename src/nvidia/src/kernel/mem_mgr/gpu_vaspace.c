@@ -33,6 +33,7 @@
 #include "mem_mgr/fabric_vaspace.h"
 #include "gpu/mem_mgr/virt_mem_allocator_common.h"
 #include "gpu/mem_mgr/virt_mem_allocator.h"
+#include "gpu/mem_mgr/gpu_vaspace_checked.h"
 #include "os/os.h"
 #include "containers/eheap_old.h"
 #include "gpu/mem_mgr/mem_desc.h"
@@ -2282,6 +2283,58 @@ gvaspaceUnmapLeafChecked
         *pLedgerRemoved = NV_TRUE;
     }
     return NV_OK;
+}
+
+/* The ordinary invalidation interface deliberately treats several hardware
+ * no-op conditions as success.  Checked teardown must instead prove that a
+ * root exists and that the selected HAL cannot take one of those no-op exits
+ * before releasing the mapping's final ownership records. */
+NV_STATUS
+gvaspaceInvalidateTlbChecked
+(
+    OBJGVASPACE        *pGVAS,
+    OBJGPU             *pGpu,
+    VAS_PTE_UPDATE_TYPE updateType
+)
+{
+    OBJVASPACE *pVAS;
+    GVAS_GPU_STATE *pGpuState;
+    MEMORY_DESCRIPTOR *pRootMem = NULL;
+    KernelGmmu *pKernelGmmu;
+    NvU32 rootSize = 0;
+
+    if (pGVAS == NULL || pGpu == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    if (!rmapiLockIsWriteOwner() || !rmGpuLockIsOwner())
+        return NV_ERR_INVALID_LOCK_STATE;
+    pVAS = staticCast(pGVAS, OBJVASPACE);
+    if (gpumgrGetBcEnabledStatus(pGpu) ||
+        pVAS->gpuMask != NVBIT(pGpu->gpuInstance))
+        return NV_ERR_NOT_SUPPORTED;
+    if (API_GPU_IN_RESET_SANITY_CHECK(pGpu))
+        return NV_ERR_INVALID_STATE;
+    if (IS_VIRTUAL_WITHOUT_SRIOV(pGpu) ||
+        (IS_VIRTUAL(pGpu) &&
+         gpuIsWarBug200577889SriovHeavyEnabled(pGpu)))
+        return NV_ERR_NOT_SUPPORTED;
+
+    pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
+    if (pGpuState == NULL || pGpuState->pWalk == NULL ||
+        pGpuState->pFmt == NULL || pGpuState->pFmt->pRoot == NULL)
+        return NV_ERR_INVALID_STATE;
+    mmuWalkGetPageLevelInfo(pGpuState->pWalk, pGpuState->pFmt->pRoot, 0,
+                            (const MMU_WALK_MEMDESC **)&pRootMem,
+                            &rootSize);
+    if (pRootMem == NULL || rootSize == 0)
+        return NV_ERR_INVALID_STATE;
+
+    pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
+    if (pKernelGmmu == NULL ||
+        ((pGVAS->flags & VASPACE_FLAGS_BAR) != 0 &&
+         kgmmuIsIgnoreHubTlbInvalidate(pKernelGmmu)))
+        return NV_ERR_NOT_SUPPORTED;
+
+    return gvaspaceInvalidateTlb(pGVAS, pGpu, updateType);
 }
 #endif
 

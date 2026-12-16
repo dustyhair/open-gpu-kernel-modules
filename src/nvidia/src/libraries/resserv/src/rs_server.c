@@ -2587,8 +2587,7 @@ serverInterMap
 done:
 #if defined(NV_SUNOS) && !RS_STANDALONE
     if (status != NV_OK && bCheckedPrelinked &&
-        virtmemKeepFailedInterMapChecked(pMapperRef, pParams->dmaOffset,
-            pParams->flags,
+        virtmemKeepFailedInterMapChecked(pMapperRef, pMapping, checkedMapKey,
             ((RS_INTER_MAP_PRIVATE *)pParams->pPrivate)->gpuMask))
     {
         /* Actual CLI/subdescriptor and RS reference graph are still owners. */

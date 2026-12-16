@@ -126,6 +126,7 @@
 #include "rmapi/mapping_list.h"
 
 #include "gpu/mmu/kern_gmmu.h"
+#include "gpu/mem_mgr/gpu_vaspace_checked.h"
 #include "gpu/mem_sys/kern_mem_sys.h"
 #include "gpu_mgr/gpu_group.h"
 #include "mmu/mmu_fmt.h"
@@ -1713,8 +1714,8 @@ dmaFreeMapping_GM107
                     kbusFlush_HAL(pGpu, pKernelBus,
                                   BUS_FLUSH_VIDEO_MEMORY |
                                   BUS_FLUSH_SYSTEM_MEMORY);
-                    status = gvaspaceInvalidateTlb(pGVAS, pGpu,
-                                                   PTE_DOWNGRADE);
+                    status = gvaspaceInvalidateTlbChecked(pGVAS, pGpu,
+                                                          PTE_DOWNGRADE);
                     if (status != NV_OK)
                     {
                         NV_PRINTF(LEVEL_ERROR,

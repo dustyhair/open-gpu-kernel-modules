@@ -2836,30 +2836,28 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
     --((nv_priv_t *)NV_GET_NV_PRIV(NV_GET_NV_STATE(p->pGpu)))->vmm_mapping_count;
     return NV_OK;
 }
-NvBool virtmemKeepFailedInterMapChecked(RsResourceRef *ref, NvU64 offset,
-                                        NvU32 flags, NvU32 mask)
+NvBool virtmemKeepFailedInterMapChecked(RsResourceRef *ref,
+                                        RsInterMapping *owner,
+                                        NvU64 key, NvU32 mask)
 {
     VirtualMemory *vm = dynamicCast(ref->pResource, VirtualMemory);
     CLI_DMA_MAPPING_INFO *map;
-    NvU64 key;
-    if (vm == NULL) return NV_FALSE;
-    map = intermapGetDmaMapping(vm, offset, mask);
-    if (map == NULL &&
-        virtmemCheckedMapKey(ref, offset, flags, &key) == NV_OK && key != offset)
-        map = intermapGetDmaMapping(vm, key, mask);
-    if (map != NULL && (map->checkedPhase != 0 || map->map40Experimental))
-        return NV_TRUE;
-    if (vm->pDmaMappingList != NULL)
-    {
-        map = vm->pDmaMappingList->Data;
-        while (map != NULL)
-        {
-            if (map->map40Experimental)
-                return NV_TRUE;
-            map = map->pNext;
-        }
-    }
-    return NV_FALSE;
+    if (vm == NULL || owner == NULL || owner->pMapperRef != ref ||
+        owner->pMappableRef == NULL || owner->pContextRef == NULL ||
+        owner->dmaOffset != key || owner->size == 0)
+        return NV_FALSE;
+
+    /* intermapGetDmaMapping() is a range lookup.  An older overlapping map
+     * therefore cannot prove that this transaction owns a newly prelinked RS
+     * record.  Require the exact CLI key and every immutable request identity
+     * before retaining only this transaction's record. */
+    map = intermapGetDmaMapping(vm, key, mask);
+    if (map == NULL || map->DmaOffset != key || map->gpuMask != mask ||
+        map->checkedMemory != owner->pMappableRef->hResource ||
+        map->checkedLength != owner->size || map->Flags != owner->flags ||
+        map->Flags2 != owner->flags2)
+        return NV_FALSE;
+    return map->checkedPhase != 0 || map->map40Experimental;
 }
 #endif
 
