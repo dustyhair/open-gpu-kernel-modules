@@ -213,7 +213,7 @@ NvBool virtmemMap40ExperimentalInterMap(RsResourceRef *, RsResourceRef *,
                                         NvU32, NvU32);
 NV_STATUS virtmemCheckUseChecked(RsResourceRef *);
 NV_STATUS virtmemCheckedMapKey(RsResourceRef *, NvU64, NvU32, NvU64 *);
-NV_STATUS virtmemCheckedMapFinalKey(RsResourceRef *, NvU64 *);
+NV_STATUS virtmemCheckedMapFinalKey(RsResourceRef *, NvU64 *, void *);
 NvBool virtmemKeepFailedInterMapChecked(RsResourceRef *, RsInterMapping *,
                                         NvU64, NvU32, void *);
 NV_STATUS virtmemFinishInterMapChecked(RsResourceRef *, RsInterMapping *,

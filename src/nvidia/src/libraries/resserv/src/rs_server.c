@@ -2540,8 +2540,8 @@ serverInterMap
     if (bCheckedPrelinked)
     {
         NvU64 finalMapKey = checkedMapKey;
-        NV_STATUS finalStatus = virtmemCheckedMapFinalKey(pMapperRef,
-                                                           &finalMapKey);
+        NV_STATUS finalStatus = virtmemCheckedMapFinalKey(
+            pMapperRef, &finalMapKey, &pParams->pMemDesc);
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_INTERMAP_FLOW I01 mapper=0x%x status=0x%x output=0x%llx checked=0x%llx finalstatus=0x%x final=0x%llx\n",
             pMapperRef->hResource, status, pParams->dmaOffset,

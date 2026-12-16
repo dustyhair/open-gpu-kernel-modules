@@ -220,6 +220,10 @@ int main(void)
             "(!wcMapping && !page4kMapping && !fourPageWcMapping)",
             allocator_unmap)
         self.assertIn("checkedPteTeardown", allocator_unmap)
+        self.assertIn(
+            "map->pMemDesc == NULL &&\n"
+            "          map->checkedPhase == VMM_PHASE_VIEW_RELEASED",
+            unmap_body)
 
     def test_checked_teardown_admission_failure_is_retryable(self):
         helper = function_body(
@@ -654,6 +658,98 @@ int main(void)
         with tempfile.TemporaryDirectory() as temp:
             c_file = Path(temp) / "intermap_owner.c"
             binary = Path(temp) / "intermap_owner"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_final_key_discovery_scans_for_transaction_token(self):
+        helper = function_body(
+            self.source, "NV_STATUS virtmemCheckedMapFinalKey(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef uint32_t NvU32;
+typedef uint64_t NvU64;
+typedef int NV_STATUS;
+typedef struct CLI_DMA_MAPPING_INFO CLI_DMA_MAPPING_INFO;
+struct CLI_DMA_MAPPING_INFO {
+    CLI_DMA_MAPPING_INFO *pNext;
+    void *checkedOwnerToken;
+    int checkedHybrid;
+    NvU64 checkedKey;
+    int map40Experimental;
+    int map40PendingFinalize;
+    int map40Counted;
+    NvU64 DmaOffset;
+};
+typedef struct NODE {
+    void *Data;
+    struct NODE *next;
+} NODE, *PNODE;
+typedef struct { PNODE pDmaMappingList; } VirtualMemory;
+typedef struct { void *pResource; } RsResourceRef;
+
+#define NV_OK 0
+#define NV_ERR_OBJECT_NOT_FOUND 1
+#define NV_ERR_INVALID_STATE 2
+#define NV_FALSE 0
+#define NV_TRUE 1
+static NvU32 vmmCheckedMappings;
+#define dynamicCast(resource, type) ((VirtualMemory *)(resource))
+static void btreeEnumStart(NvU64 key, PNODE *node, PNODE root)
+{ (void)key; *node = root; }
+static void btreeEnumNext(PNODE *node, PNODE root)
+{ (void)root; *node = (*node)->next; }
+static void portAtomicIncrementU32(NvU32 *value) { ++*value; }
+
+''' + helper + r'''
+
+static void expect(const char *name, NvU64 actual, NvU64 wanted)
+{
+    if (actual != wanted) {
+        fprintf(stderr, "%s: got %llu, wanted %llu\n", name,
+            (unsigned long long)actual, (unsigned long long)wanted);
+        exit(1);
+    }
+}
+
+int main(void)
+{
+    int current_token;
+    int old_token;
+    CLI_DMA_MAPPING_INFO older = {
+        NULL, &old_token, 0, 0, 1, 1, 0, 0x4000
+    };
+    CLI_DMA_MAPPING_INFO current = {
+        NULL, &current_token, 0, 0, 1, 1, 0, 0x9000
+    };
+    NODE second = { &current, NULL };
+    NODE first = { &older, &second };
+    VirtualMemory vm = { &first };
+    RsResourceRef ref = { &vm };
+    NvU64 key = 1;
+
+    expect("second-node result", virtmemCheckedMapFinalKey(
+        &ref, &key, &current_token), NV_OK);
+    expect("second-node key", key, 0x9000);
+    expect("pending cleared", current.map40PendingFinalize, 0);
+    expect("counted", current.map40Counted, 1);
+    expect("counter", vmmCheckedMappings, 1);
+
+    current.map40PendingFinalize = 1;
+    older.checkedOwnerToken = &current_token;
+    expect("duplicate token", virtmemCheckedMapFinalKey(
+        &ref, &key, &current_token), NV_ERR_INVALID_STATE);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "final_key.c"
+            binary = Path(temp) / "final_key"
             c_file.write_text(harness)
             subprocess.run(
                 ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",

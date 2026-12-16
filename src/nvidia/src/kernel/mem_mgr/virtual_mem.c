@@ -1367,38 +1367,47 @@ NV_STATUS virtmemCheckedMapKey(RsResourceRef *ref, NvU64 offset, NvU32 flags,
     *key = base + offset;
     return NV_OK;
 }
-NV_STATUS virtmemCheckedMapFinalKey(RsResourceRef *ref, NvU64 *key)
+NV_STATUS virtmemCheckedMapFinalKey(RsResourceRef *ref, NvU64 *key,
+                                    void *token)
 {
     VirtualMemory *vm;
     CLI_DMA_MAPPING_INFO *map;
-    CLI_DMA_MAPPING_INFO *pending = NULL;
+    CLI_DMA_MAPPING_INFO *owned = NULL;
+    PNODE node;
 
-    if (ref == NULL || key == NULL ||
+    if (ref == NULL || key == NULL || token == NULL ||
         (vm = dynamicCast(ref->pResource, VirtualMemory)) == NULL ||
         vm->pDmaMappingList == NULL)
         return NV_ERR_OBJECT_NOT_FOUND;
-    map = vm->pDmaMappingList->Data;
-    if (map != NULL && map->pNext == NULL && map->checkedHybrid)
+    btreeEnumStart(0, &node, vm->pDmaMappingList);
+    while (node != NULL)
     {
-        *key = map->checkedKey;
+        map = node->Data;
+        while (map != NULL)
+        {
+            if (map->checkedOwnerToken == token)
+            {
+                if (owned != NULL)
+                    return NV_ERR_INVALID_STATE;
+                owned = map;
+            }
+            map = map->pNext;
+        }
+        btreeEnumNext(&node, vm->pDmaMappingList);
+    }
+    if (owned == NULL)
+        return NV_ERR_OBJECT_NOT_FOUND;
+    if (owned->checkedHybrid)
+    {
+        *key = owned->checkedKey;
         return NV_OK;
     }
-    while (map != NULL)
-    {
-        if (map->map40Experimental && map->map40PendingFinalize)
-        {
-            if (pending != NULL)
-                return NV_ERR_INVALID_STATE;
-            pending = map;
-        }
-        map = map->pNext;
-    }
-    if (pending == NULL)
+    if (!owned->map40Experimental || !owned->map40PendingFinalize)
         return NV_ERR_OBJECT_NOT_FOUND;
-    *key = pending->DmaOffset;
-    pending->checkedKey = pending->DmaOffset;
-    pending->map40PendingFinalize = NV_FALSE;
-    pending->map40Counted = NV_TRUE;
+    *key = owned->DmaOffset;
+    owned->checkedKey = owned->DmaOffset;
+    owned->map40PendingFinalize = NV_FALSE;
+    owned->map40Counted = NV_TRUE;
     portAtomicIncrementU32(&vmmCheckedMappings);
     return NV_OK;
 }
@@ -2603,11 +2612,14 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
     page4kMapping =
         map->Flags == (cacheFlags | kernelFlags | page4kFlags) &&
         map->Flags2 == 0 && vm->bReserveVaOnAlloc &&
-        map->checkedLength == RM_PAGE_SIZE && map->pMemDesc != NULL &&
-        map->pMemDesc->Size == RM_PAGE_SIZE &&
-        map->pMemDesc->_pParentDescriptor != NULL &&
-        map->pMemDesc->_pParentDescriptor->Size == RM_PAGE_SIZE &&
-        memdescGetCpuCacheAttrib(map->pMemDesc) == NV_MEMORY_CACHED;
+        map->checkedLength == RM_PAGE_SIZE &&
+        ((map->pMemDesc == NULL &&
+          map->checkedPhase == VMM_PHASE_VIEW_RELEASED) ||
+         (map->pMemDesc != NULL &&
+          map->pMemDesc->Size == RM_PAGE_SIZE &&
+          map->pMemDesc->_pParentDescriptor != NULL &&
+          map->pMemDesc->_pParentDescriptor->Size == RM_PAGE_SIZE &&
+          memdescGetCpuCacheAttrib(map->pMemDesc) == NV_MEMORY_CACHED));
     fourPageWcMapping = vm->bReserveVaOnAlloc &&
         ((map->pMemDesc == NULL &&
           map->checkedPhase == VMM_PHASE_VIEW_RELEASED &&
@@ -2998,6 +3010,8 @@ virtmemMapTo_IMPL
         pDmaMappingInfo->map40Experimental = NV_TRUE;
         pDmaMappingInfo->map40PendingFinalize = NV_TRUE;
         pDmaMappingInfo->checkedKey = VMM_MAP40_PENDING_KEY;
+        pDmaMappingInfo->checkedLength = pParams->length;
+        pDmaMappingInfo->checkedMemory = pParams->pMemoryRef->hResource;
         pDmaMappingInfo->checkedOwnerToken = pParams->ppMemDesc;
     }
 #endif
