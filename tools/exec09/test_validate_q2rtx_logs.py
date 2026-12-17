@@ -2,7 +2,11 @@
 """Adversarial tests for fresh Q2RTX observation validation."""
 
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 
@@ -49,6 +53,58 @@ class Q2RtxLogValidator(unittest.TestCase):
             with self.subTest(console=console[:60], proton=proton[:60]), \
                     self.assertRaises(VALIDATE.ValidationError):
                 VALIDATE.validate(console, proton, "", "esync")
+
+    def test_conflicting_workload_identity_is_rejected(self):
+        cases = (
+            (CONSOLE.replace(
+                "Using VK_KHR_ray_query",
+                "Engine version: other\nUsing VK_KHR_ray_query"), PROTON),
+            (CONSOLE.replace(
+                "Outer Base", "SpawnServer: demo2\nOuter Base"), PROTON),
+            (CONSOLE.replace(
+                "0.728000 seconds", "loading demo2\n0.728000 seconds"), PROTON),
+            (CONSOLE, PROTON + "Proton: conflicting\n"),
+            (CONSOLE, PROTON + "SteamGameId: 999\n"),
+            (CONSOLE, PROTON + "Command: ['./q2rtx.exe', '+set', "
+             "'vid_geometry', '1920x1080', '+map', 'demo2']\n"),
+        )
+        for console, proton in cases:
+            with self.subTest(console=console[-100:], proton=proton[-100:]), \
+                    self.assertRaises(VALIDATE.ValidationError):
+                VALIDATE.validate(console, proton, "", "esync")
+
+    def test_loading_must_precede_measurements(self):
+        changed = CONSOLE.replace("loading demo1\n", "")
+        changed = changed.replace(
+            "==== ShutdownGame ====", "loading demo1\n==== ShutdownGame ====")
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "out of order"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_geometry_claim_is_explicitly_request_only(self):
+        result = VALIDATE.validate(CONSOLE, PROTON, "", "server")
+        self.assertEqual(result["requested_geometry"], "1280x720+100+100")
+        self.assertEqual(result["observed_geometry"],
+                         "NOT_EMITTED_BY_WORKLOAD")
+
+    def test_special_standalone_log_is_rejected_without_blocking(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            console = root / "console"
+            proton = root / "proton"
+            console.write_text(CONSOLE, encoding="utf-8")
+            proton.write_text(PROTON, encoding="utf-8")
+            fifo = root / "process"
+            os.mkfifo(fifo)
+            for process in (fifo, Path("/dev/null")):
+                result = subprocess.run(
+                    [sys.executable, str(MODULE_PATH),
+                     "--console", str(console), "--proton", str(proton),
+                     "--process", str(process), "--requested-sync", "server"],
+                    text=True, capture_output=True, timeout=2, check=False)
+                with self.subTest(process=process):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("not a regular file", result.stderr)
 
     def test_additional_ntsync_signal_is_rejected(self):
         with self.assertRaisesRegex(

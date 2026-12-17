@@ -61,6 +61,14 @@ source_directories_unchanged()
     [[ $(stat -Lc '%d:%i' -- "$logs_dir") == "$logs_identity" ]] || return 1
 }
 
+sha256_file()
+{
+    local output
+    output=$(sha256sum -- "$1") || return 1
+    [[ $output =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
 [[ -d $output_dir ]]
 output_dir=$(cd "$output_dir" && pwd -P)
 run_dir=$output_dir/$run_id
@@ -216,21 +224,47 @@ linked_inventory=
 published=0
 cleanup_temporary()
 {
-    local cleanup_rc=$?
+    local cleanup_rc=$? command_rc
     trap - EXIT
-    [[ -z ${revalidation:-} ]] || rm -f -- "$revalidation"
-    [[ -z ${manifest_pending:-} ]] || rm -f -- "$manifest_pending"
-    [[ -z ${decision_pending:-} ]] || rm -f -- "$decision_pending"
-    [[ -z ${linked_inventory:-} ]] || rm -f -- "$linked_inventory"
-    if (( ! published )); then
-        rm -f -- "$run_dir/decision.txt" "$run_dir/SHA256SUMS"
+    # Cleanup must continue after an individual failure.  In particular, a
+    # failed temporary-file cleanup after publication must still revoke both
+    # public PASS objects.
+    set +e
+    for temporary in "${revalidation:-}" "${manifest_pending:-}" \
+        "${decision_pending:-}" "${linked_inventory:-}"; do
+        [[ -z $temporary ]] && continue
+        rm -f -- "$temporary"
+        command_rc=$?
+        if (( command_rc != 0 && cleanup_rc == 0 )); then
+            cleanup_rc=$command_rc
+        fi
+    done
+    if (( cleanup_rc != 0 || ! published )); then
+        rm -f -- "$run_dir/decision.txt" "$run_dir/SHA256SUMS" \
+            "$run_dir/.decision.pending" "$run_dir/.SHA256SUMS.pending"
+        command_rc=$?
+        if (( command_rc != 0 && cleanup_rc == 0 )); then
+            cleanup_rc=$command_rc
+        fi
     fi
     if [[ -d ${input_dir:-} ]]; then
-        find "$input_dir" -type d -exec chmod u+w {} + || true
-        find "$input_dir" -depth -delete || true
+        find "$input_dir" -type d -exec chmod u+w {} +
+        command_rc=$?
+        if (( command_rc != 0 && cleanup_rc == 0 )); then
+            cleanup_rc=$command_rc
+        fi
+        find "$input_dir" -depth -delete
+        command_rc=$?
+        if (( command_rc != 0 && cleanup_rc == 0 )); then
+            cleanup_rc=$command_rc
+        fi
     fi
     if (( shim_exec_created )); then
         rm -f -- "$shim_exec_path"
+        command_rc=$?
+        if (( command_rc != 0 && cleanup_rc == 0 )); then
+            cleanup_rc=$command_rc
+        fi
     fi
     exit "$cleanup_rc"
 }
@@ -245,33 +279,10 @@ cp -a --reflink=never -- "$proton_root/." "$snapshot_proton_dir/"
 cp -a --reflink=never -- "$shim" "$snapshot_shim"
 
 # A preserved relative link may be used only when it resolves inside the
-# copied tree.  Absolute or escaping links would reintroduce mutable inputs.
-python3 - "$snapshot_game_dir" "$snapshot_proton_dir" <<'PY'
-from pathlib import Path
-import sys
-
-for spelling in sys.argv[1:]:
-    root = Path(spelling).resolve(strict=True)
-    writable_log_root = root / "baseq2" / "logs"
-    for path in root.rglob("*"):
-        if path.is_symlink():
-            try:
-                resolved = path.resolve(strict=True)
-                resolved.relative_to(root)
-                if writable_log_root.is_dir():
-                    resolved.relative_to(writable_log_root)
-                    raise SystemExit(
-                        f"HOLD input symlink reaches workload logs: {path}")
-            except SystemExit:
-                raise
-            except (OSError, ValueError):
-                try:
-                    resolved.relative_to(root)
-                except (OSError, ValueError):
-                    raise SystemExit(f"HOLD escaping input symlink: {path}")
-        elif not (path.is_file() or path.is_dir()):
-            raise SystemExit(f"HOLD special input object: {path}")
-PY
+# copied tree, never into the mutable log tree.  Every link must resolve now;
+# a link to a future output is not an immutable input.
+python3 "$script_dir/validate_snapshot_tree.py" \
+    "$snapshot_game_dir" "$snapshot_proton_dir"
 chown -Rh root:root "$snapshot_game_dir" "$snapshot_proton_dir"
 [[ -f $snapshot_shim && ! -L $snapshot_shim ]]
 chown root:root "$snapshot_shim"
@@ -288,19 +299,19 @@ snapshot_proton=$snapshot_proton_dir/$proton_name
 [[ -f $snapshot_game_dir/baseq2/gamex86_64.dll &&
    ! -L $snapshot_game_dir/baseq2/gamex86_64.dll ]]
 [[ -f $snapshot_proton && ! -L $snapshot_proton ]]
-[[ $(sha256sum "$snapshot_game_dir/q2rtx.exe" | awk '{print $1}') == \
+[[ $(sha256_file "$snapshot_game_dir/q2rtx.exe") == \
    2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 ]]
-[[ $(sha256sum "$snapshot_game_dir/baseq2/gamex86_64.dll" | awk '{print $1}') == \
+[[ $(sha256_file "$snapshot_game_dir/baseq2/gamex86_64.dll") == \
    53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48 ]]
-[[ $(sha256sum "$snapshot_proton" | awk '{print $1}') == \
+[[ $(sha256_file "$snapshot_proton") == \
    6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97 ]]
-[[ $(sha256sum "$snapshot_shim" | awk '{print $1}') == \
+[[ $(sha256_file "$snapshot_shim") == \
    bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 ]]
 source_directories_unchanged
 chmod 0555 "$input_dir"
 [[ ! -e $shim_exec_path ]]
-install -o root -g root -m 0555 "$snapshot_shim" "$shim_exec_path"
 shim_exec_created=1
+install -o root -g root -m 0555 "$snapshot_shim" "$shim_exec_path"
 
 exec {snapshot_game_fd}<"$snapshot_game_dir"
 exec {snapshot_logs_fd}<"$snapshot_logs_dir"
@@ -308,19 +319,25 @@ snapshot_game_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$snapshot_game_fd")
 snapshot_logs_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$snapshot_logs_fd")
 snapshot_inputs_unchanged()
 {
+    local actual
     [[ $(stat -Lc '%d:%i' -- "$snapshot_game_dir") == \
        "$snapshot_game_identity" ]] || return 1
     [[ $(stat -Lc '%d:%i' -- "$snapshot_logs_dir") == \
        "$snapshot_logs_identity" ]] || return 1
-    [[ $(sha256sum "$snapshot_game_dir/q2rtx.exe" | awk '{print $1}') == \
+    actual=$(sha256_file "$snapshot_game_dir/q2rtx.exe") || return 1
+    [[ $actual == \
        2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 ]] || return 1
-    [[ $(sha256sum "$snapshot_game_dir/baseq2/gamex86_64.dll" | awk '{print $1}') == \
+    actual=$(sha256_file "$snapshot_game_dir/baseq2/gamex86_64.dll") || return 1
+    [[ $actual == \
        53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48 ]] || return 1
-    [[ $(sha256sum "$snapshot_proton" | awk '{print $1}') == \
+    actual=$(sha256_file "$snapshot_proton") || return 1
+    [[ $actual == \
        6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97 ]] || return 1
-    [[ $(sha256sum "$snapshot_shim" | awk '{print $1}') == \
+    actual=$(sha256_file "$snapshot_shim") || return 1
+    [[ $actual == \
        bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 ]] || return 1
-    [[ $(sha256sum "$shim_exec_path" | awk '{print $1}') == \
+    actual=$(sha256_file "$shim_exec_path") || return 1
+    [[ $actual == \
        bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 ]] || return 1
 }
 (
@@ -414,6 +431,9 @@ snapshot_inputs_unchanged
 [[ $(stat -Lc '%d:%i' -- "$console_log") == "$console_created_identity" ]]
 [[ $(stat -Lc '%d:%i' -- "$proton_log") == "$proton_created_identity" ]]
 [[ $(stat -Lc '%d:%i' -- "$process_log") == "$process_created_identity" ]]
+initial_console_digest=$(sha256_file "/proc/self/fd/$console_fd")
+initial_proton_log_digest=$(sha256_file "/proc/self/fd/$proton_log_fd")
+initial_process_log_digest=$(sha256_file "/proc/self/fd/$process_log_fd")
 chmod 0444 "$console_log" "$proton_log" "$process_log"
 chown root:root "$console_log" "$proton_log" "$process_log"
 [[ $(stat -c %h -- "$console_log") == 1 ]]
@@ -433,55 +453,20 @@ if ! live_q2_pids >"$run_dir/live-pids.txt"; then
 fi
 [[ ! -s $run_dir/live-pids.txt ]] || { echo 'HOLD live process survived' >&2; exit 4; }
 
-# Modes now prevent new writers.  Refuse the run if any process retained a
-# writable descriptor acquired before the freeze.
-python3 - "$console_created_identity" "$proton_created_identity" \
-    "$process_created_identity" <<'PY'
-import os
-from pathlib import Path
-import sys
-
-targets = {tuple(map(int, item.split(":"))) for item in sys.argv[1:]}
-writers = []
-errors = []
-for proc in Path("/proc").iterdir():
-    if not proc.name.isdigit():
-        continue
-    fd_root = proc / "fd"
-    try:
-        descriptors = list(fd_root.iterdir())
-    except FileNotFoundError:
-        continue
-    except OSError as error:
-        errors.append(f"{fd_root}: {error}")
-        continue
-    for descriptor in descriptors:
-        try:
-            metadata = descriptor.stat()
-            if (metadata.st_dev, metadata.st_ino) not in targets:
-                continue
-            info = (proc / "fdinfo" / descriptor.name).read_text()
-            flags_line = next(
-                line for line in info.splitlines() if line.startswith("flags:"))
-            flags = int(flags_line.split()[1], 8)
-            if flags & os.O_ACCMODE:
-                writers.append(f"pid={proc.name} fd={descriptor.name}")
-        except FileNotFoundError:
-            continue
-        except (OSError, StopIteration, ValueError) as error:
-            errors.append(f"{descriptor}: {error}")
-if errors:
-    raise SystemExit("HOLD incomplete writable-FD census: " + "; ".join(errors))
-if writers:
-    raise SystemExit("HOLD workload log writer survived: " + "; ".join(writers))
-PY
+# Modes now prevent new writers.  Refuse the run if any thread retained a
+# writable descriptor acquired before the freeze, or if any task descriptor
+# table/fdinfo record needed for that decision cannot be inspected.
+python3 "$script_dir/check_log_writers.py" \
+    --identity "$console_created_identity" \
+    --identity "$proton_created_identity" \
+    --identity "$process_created_identity"
 
 console_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$console_fd")
 proton_log_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$proton_log_fd")
 process_log_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$process_log_fd")
-console_digest=$(sha256sum "/proc/self/fd/$console_fd" | awk '{print $1}')
-proton_log_digest=$(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{print $1}')
-process_log_digest=$(sha256sum "/proc/self/fd/$process_log_fd" | awk '{print $1}')
+console_digest=$initial_console_digest
+proton_log_digest=$initial_proton_log_digest
+process_log_digest=$initial_process_log_digest
 source_evidence_unchanged()
 {
     [[ -f $console_log && ! -L $console_log &&
@@ -497,11 +482,11 @@ source_evidence_unchanged()
        "$process_log_identity" &&
        $(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$process_log_fd") == \
        "$process_log_identity" ]] || return 1
-    [[ $(sha256sum "/proc/self/fd/$console_fd" | awk '{print $1}') == \
+    [[ $(sha256_file "/proc/self/fd/$console_fd") == \
        "$console_digest" ]] || return 1
-    [[ $(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{print $1}') == \
+    [[ $(sha256_file "/proc/self/fd/$proton_log_fd") == \
        "$proton_log_digest" ]] || return 1
-    [[ $(sha256sum "/proc/self/fd/$process_log_fd" | awk '{print $1}') == \
+    [[ $(sha256_file "/proc/self/fd/$process_log_fd") == \
        "$process_log_digest" ]] || return 1
 }
 source_directories_unchanged
@@ -522,12 +507,9 @@ sealed_proton_identity=$(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
     "$run_dir/steam-1089130.log")
 sealed_process_identity=$(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
     "$run_dir/process.log")
-[[ $(sha256sum "/proc/self/fd/$console_fd" | awk '{print $1}') == \
-   $(sha256sum "$run_dir/q2rtx-console.log" | awk '{print $1}') ]]
-[[ $(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{print $1}') == \
-   $(sha256sum "$run_dir/steam-1089130.log" | awk '{print $1}') ]]
-[[ $(sha256sum "/proc/self/fd/$process_log_fd" | awk '{print $1}') == \
-   $(sha256sum "$run_dir/process.log" | awk '{print $1}') ]]
+[[ $(sha256_file "$run_dir/q2rtx-console.log") == "$console_digest" ]]
+[[ $(sha256_file "$run_dir/steam-1089130.log") == "$proton_log_digest" ]]
+[[ $(sha256_file "$run_dir/process.log") == "$process_log_digest" ]]
 source_evidence_unchanged
 rm -- "$console_log" "$proton_log" "$process_log"
 [[ $(stat -Lc %h -- "/proc/self/fd/$console_fd") == 0 ]]
@@ -537,6 +519,9 @@ rmdir -- "$raw_dir"
 find "$input_dir" -type d -exec chmod u+w {} +
 find "$input_dir" -depth -delete
 [[ ! -e $input_dir ]]
+rm -- "$shim_exec_path"
+shim_exec_created=0
+[[ ! -e $shim_exec_path ]]
 [[ $rc == 0 ]]
 requested_sync=$([[ $variant == A ]] && echo server || echo esync)
 python3 "$script_dir/validate_q2rtx_logs.py" \
@@ -584,16 +569,25 @@ if [[ -s $linked_inventory ]]; then
 fi
 rm -f -- "$linked_inventory"
 linked_inventory=
-install -o root -g root -m 0444 "$decision_pending" "$run_dir/decision.txt"
 manifest_pending=$(mktemp "$output_dir/.${run_id}.SHA256SUMS.XXXXXX")
 (
     cd "$run_dir"
     find . -maxdepth 1 -type f \
-        ! -name harness.log ! -name SHA256SUMS -printf '%P\0' | sort -z | \
+        ! -name harness.log ! -name SHA256SUMS ! -name decision.txt \
+        -printf '%P\0' | sort -z | \
         xargs -0 sha256sum
 ) >|"$manifest_pending"
-(cd "$run_dir" && sha256sum -c "$manifest_pending")
-install -o root -g root -m 0444 "$manifest_pending" "$run_dir/SHA256SUMS"
+decision_digest=$(sha256_file "$decision_pending")
+printf '%s  decision.txt\n' "$decision_digest" >>"$manifest_pending"
+install -o root -g root -m 0444 "$manifest_pending" \
+    "$run_dir/.SHA256SUMS.pending"
+install -o root -g root -m 0444 "$decision_pending" \
+    "$run_dir/.decision.pending"
+(cd "$run_dir" && sed 's/  decision.txt$/  .decision.pending/' \
+    .SHA256SUMS.pending | sha256sum -c -)
+mv -- "$run_dir/.SHA256SUMS.pending" "$run_dir/SHA256SUMS"
+mv -- "$run_dir/.decision.pending" "$run_dir/decision.txt"
+(cd "$run_dir" && sha256sum -c SHA256SUMS)
 published=1
 rm -f -- "$decision_pending" "$manifest_pending" "$revalidation"
 decision_pending=

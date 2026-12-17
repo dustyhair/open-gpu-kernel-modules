@@ -600,7 +600,9 @@ def main() -> int:
     parser.add_argument("--sync-evidence-dir", type=Path)
     args = parser.parse_args()
     try:
-        contract = loads_strict(args.contract.read_text(encoding="utf-8"))
+        contract = loads_strict(
+            read_unlinked_file(args.contract, "qualification contract")
+            .decode("utf-8", errors="strict"))
         verify(args.repo.resolve(), contract)
         require((args.q2rtx_evidence_dir is None) ==
                 (args.sync_evidence_dir is None),

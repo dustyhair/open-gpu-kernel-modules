@@ -7,8 +7,10 @@ import argparse
 import ast
 from decimal import Decimal, InvalidOperation
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 
@@ -64,6 +66,26 @@ EXPECTED_COMMAND = [
     "+timerefresh", "+quit"]
 
 
+def read_regular_text(path: Path, label: str) -> str:
+    """Read one nonblocking regular file without following a leaf symlink."""
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
+             getattr(os, "O_NONBLOCK", 0))
+    descriptor = os.open(path, flags)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValidationError(f"{label} is not a regular file")
+        chunks = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="strict")
+    finally:
+        os.close(descriptor)
+
+
 def payload(line: str) -> str:
     return TIMESTAMP_PREFIX.sub("", line)
 
@@ -107,10 +129,25 @@ def validate(console: str, proton: str, process: str,
         marker_positions.append(matches[0])
     if marker_positions != sorted(marker_positions):
         raise ValidationError("console markers are out of order")
+    identity_prefixes = {
+        "Engine version:": MARKERS[0],
+        "SpawnServer:": "SpawnServer: demo1",
+        "loading ": "loading demo1",
+    }
+    payload_lines = [payload(line) for line in console_lines]
+    for prefix, expected in identity_prefixes.items():
+        records = [line for line in payload_lines if line.startswith(prefix)]
+        if records != [expected]:
+            raise ValidationError(
+                f"ambiguous console workload identity for {prefix}")
     proton_lines = proton.splitlines()
-    if proton_lines.count(PROTON_VERSION) != 1:
+    proton_records = [line for line in proton_lines
+                      if line.startswith("Proton: ")]
+    if proton_records != [PROTON_VERSION]:
         raise ValidationError("unexpected Proton version")
-    if proton_lines.count("SteamGameId: 1089130") != 1:
+    app_records = [line for line in proton_lines
+                   if line.startswith("SteamGameId: ")]
+    if app_records != ["SteamGameId: 1089130"]:
         raise ValidationError("unexpected Steam application ID")
     command_lines = [line for line in proton_lines if line.startswith("Command: ")]
     if len(command_lines) != 1:
@@ -162,8 +199,9 @@ def validate(console: str, proton: str, process: str,
         measurement_positions.append(index)
         measurements.append({"seconds": str(seconds), "fps": str(fps)})
     outer_base = marker_positions[MARKERS.index("Outer Base")]
+    loading = marker_positions[MARKERS.index("loading demo1")]
     shutdown = marker_positions[MARKERS.index("==== ShutdownGame ====")]
-    if not all(outer_base < index < shutdown
+    if not all(outer_base < loading < index < shutdown
                for index in measurement_positions):
         raise ValidationError("timerefresh measurements are out of order")
 
@@ -204,6 +242,8 @@ def validate(console: str, proton: str, process: str,
         "requested_sync": requested_sync,
         "observed_sync": "server",
         "timerefresh": measurements,
+        "requested_geometry": "1280x720+100+100",
+        "observed_geometry": "NOT_EMITTED_BY_WORKLOAD",
         "host_xid_check": "OUTSTANDING",
     }
 
@@ -218,9 +258,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         result = validate(
-            args.console.read_text(encoding="utf-8", errors="strict"),
-            args.proton.read_text(encoding="utf-8", errors="strict"),
-            args.process.read_text(encoding="utf-8", errors="strict"),
+            read_regular_text(args.console, "console log"),
+            read_regular_text(args.proton, "Proton log"),
+            read_regular_text(args.process, "process log"),
             args.requested_sync)
     except (OSError, UnicodeError, ValidationError) as error:
         print(f"Q2RTX_EVIDENCE_HOLD: {error}", file=sys.stderr)

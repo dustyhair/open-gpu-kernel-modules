@@ -25,6 +25,12 @@ class Q2RtxRunner(unittest.TestCase):
         start = cls.source.index("source_evidence_unchanged()\n{")
         end = cls.source.index("\n}\nsource_directories_unchanged", start) + 2
         cls.source_evidence_function = cls.source[start:end]
+        start = cls.source.index("sha256_file()\n{")
+        end = cls.source.index("\n}\n\n[[ -d $output_dir", start) + 2
+        cls.sha256_function = cls.source[start:end]
+        start = cls.source.index("cleanup_temporary()\n{")
+        end = cls.source.index("\n}\ntrap cleanup_temporary EXIT", start) + 2
+        cls.cleanup_function = cls.source[start:end]
 
     def run_inspection(self, *, pgrep_output="123456789", pgrep_rc=0,
                        ps_output="Z", ps_rc=0, redirect_full=False,
@@ -196,8 +202,79 @@ source_directories_unchanged
         self.assertGreaterEqual(
             self.source.count('validate_q2rtx_logs.py"'), 2)
         self.assertIn('cmp -s -- "$run_dir/validation.json"', self.source)
-        self.assertIn('sha256sum -c "$manifest_pending"', self.source)
+        self.assertIn('sha256sum -c SHA256SUMS', self.source)
         self.assertIn('-print -quit >|"$linked_inventory"', self.source)
+
+    def run_cleanup(self, *, published, fail_temporary=False,
+                    partial_shim=False, exit_code=74):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        run_dir = root / "run"
+        run_dir.mkdir()
+        (run_dir / "decision.txt").write_text("RUN_PASS=01-A\n")
+        (run_dir / "SHA256SUMS").write_text("manifest\n")
+        pending = root / "pending"
+        pending.write_text("pending\n")
+        shim = root / "shim"
+        if partial_shim:
+            shim.write_text("partial\n")
+        environment = os.environ.copy()
+        if fail_temporary:
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_rm = fake_bin / "rm"
+            fake_rm.write_text(
+                "#!/bin/sh\n"
+                f"case \" $* \" in *' {pending} '*) exit 71;; esac\n"
+                "exec /bin/rm \"$@\"\n", encoding="utf-8")
+            fake_rm.chmod(0o755)
+            environment["PATH"] = f"{fake_bin}:{environment['PATH']}"
+        command = f"""
+set -euo pipefail
+run_dir={shlex.quote(str(run_dir))}
+input_dir={shlex.quote(str(root / 'absent-input'))}
+revalidation={shlex.quote(str(pending))}
+manifest_pending=
+decision_pending=
+linked_inventory=
+shim_exec_path={shlex.quote(str(shim))}
+shim_exec_created={1 if partial_shim else 0}
+published={1 if published else 0}
+{self.cleanup_function}
+trap cleanup_temporary EXIT
+exit {exit_code}
+"""
+        result = subprocess.run(
+            ["bash", "-c", command], text=True, capture_output=True,
+            env=environment, check=False)
+        return result, run_dir, pending, shim
+
+    def test_final_failure_revokes_publication(self):
+        result, run_dir, _, _ = self.run_cleanup(published=True)
+        self.assertEqual(result.returncode, 74, result.stderr)
+        self.assertFalse((run_dir / "decision.txt").exists())
+        self.assertFalse((run_dir / "SHA256SUMS").exists())
+
+    def test_manifest_failure_leaves_no_publication(self):
+        result, run_dir, _, _ = self.run_cleanup(published=False)
+        self.assertEqual(result.returncode, 74, result.stderr)
+        self.assertFalse((run_dir / "decision.txt").exists())
+        self.assertFalse((run_dir / "SHA256SUMS").exists())
+
+    def test_cleanup_failure_still_revokes_publication(self):
+        result, run_dir, pending, _ = self.run_cleanup(
+            published=True, fail_temporary=True, exit_code=0)
+        self.assertEqual(result.returncode, 71, result.stderr)
+        self.assertTrue(pending.exists())
+        self.assertFalse((run_dir / "decision.txt").exists())
+        self.assertFalse((run_dir / "SHA256SUMS").exists())
+
+    def test_partial_shim_is_removed_on_failure(self):
+        result, _, _, shim = self.run_cleanup(
+            published=False, partial_shim=True)
+        self.assertEqual(result.returncode, 74, result.stderr)
+        self.assertFalse(shim.exists())
 
     def test_workload_and_console_paths_are_pinned(self):
         self.assertLess(
@@ -207,8 +284,11 @@ source_directories_unchanged
         self.assertIn('source_evidence_unchanged', self.source)
         self.assertIn('process_log=$raw_dir/process.log', self.source)
         self.assertIn(
-            'process_log_digest=$(sha256sum '
-            '"/proc/self/fd/$process_log_fd"', self.source)
+            'initial_process_log_digest=$(sha256_file '
+            '"/proc/self/fd/$process_log_fd")', self.source)
+        self.assertIn(
+            '[[ $(sha256_file "$run_dir/process.log") == '
+            '"$process_log_digest" ]]', self.source)
         self.assertIn(
             'install -o root -g root -m 0444 '
             '"/proc/self/fd/$process_log_fd"', self.source)
@@ -234,7 +314,7 @@ source_directories_unchanged
         self.assertNotIn('/proc/self/fd/$shim_fd', launch)
         self.assertIn('mkdir -m 0700 "$input_dir"', self.source)
         self.assertIn('chmod 0555 "$input_dir"', self.source)
-        self.assertIn('input symlink reaches workload logs', self.source)
+        self.assertIn('validate_snapshot_tree.py', self.source)
         self.assertIn(
             "if ! snapshot_inputs_unchanged; then", launch)
 
@@ -248,7 +328,7 @@ source_directories_unchanged
         self.assertIn(
             'chown root:root "$console_log" "$proton_log" "$process_log"',
             self.source)
-        self.assertIn('HOLD workload log writer survived', self.source)
+        self.assertIn('check_log_writers.py', self.source)
         self.assertIn(
             '[[ $(stat -Lc %h -- "/proc/self/fd/$process_log_fd") == 0 ]]',
             self.source)
@@ -257,11 +337,20 @@ source_directories_unchanged
         self.assertIn("printf 'RUN_PASS=%s\\n' \"$run_id\" >\"$decision_pending\"",
                       self.source)
         self.assertIn("-printf '%P\\0'", self.source)
-        self.assertIn('(cd "$run_dir" && sha256sum -c "$manifest_pending")',
+        self.assertIn('(cd "$run_dir" && sha256sum -c SHA256SUMS)',
                       self.source)
         self.assertIn(
-            'install -o root -g root -m 0444 "$decision_pending" '
-            '"$run_dir/decision.txt"', self.source)
+            'install -o root -g root -m 0444 "$decision_pending"',
+            self.source)
+        self.assertIn('"$run_dir/.decision.pending"', self.source)
+        manifest_move = self.source.index(
+            'mv -- "$run_dir/.SHA256SUMS.pending" "$run_dir/SHA256SUMS"')
+        decision_move = self.source.index(
+            'mv -- "$run_dir/.decision.pending" "$run_dir/decision.txt"')
+        published = self.source.index("published=1", decision_move)
+        self.assertLess(manifest_move, decision_move)
+        self.assertLess(decision_move, published)
+        self.assertIn('cleanup_rc != 0 || ! published', self.source)
 
     def test_descriptor_limit_lowers_soft_before_hard(self):
         self.assertLess(self.source.index('ulimit -Sn "$nofile"'),
@@ -289,6 +378,7 @@ process_log_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$process_log_fd"
 console_digest=$(sha256sum "/proc/self/fd/$console_fd" | awk '{{print $1}}')
 proton_log_digest=$(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{{print $1}}')
 process_log_digest=$(sha256sum "/proc/self/fd/$process_log_fd" | awk '{{print $1}}')
+{self.sha256_function}
 {self.source_evidence_function}
 source_evidence_unchanged
 printf fatalerror >"$console_log"
@@ -321,6 +411,7 @@ process_log_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$process_log_fd"
 console_digest=$(sha256sum "/proc/self/fd/$console_fd" | awk '{{print $1}}')
 proton_log_digest=$(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{{print $1}}')
 process_log_digest=$(sha256sum "/proc/self/fd/$process_log_fd" | awk '{{print $1}}')
+{self.sha256_function}
 {self.source_evidence_function}
 source_evidence_unchanged
 ln "$process_log" {shlex.quote(str(root / 'retained-process.log'))}
@@ -349,6 +440,36 @@ printf fatalerror >&$writer_fd
                 ["bash", "-c", command], text=True, capture_output=True,
                 check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_checksum_output_with_failed_status_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            payload = root / "payload"
+            payload.write_bytes(b"payload")
+            fake = root / "sha256sum"
+            fake.write_text(
+                "#!/bin/sh\n"
+                "printf '%064d  %s\\n' 0 \"$2\"\n"
+                "exit 73\n", encoding="utf-8")
+            fake.chmod(0o755)
+            command = self.sha256_function + "\nsha256_file \"$1\"\n"
+            environment = os.environ.copy()
+            environment["PATH"] = f"{root}:{environment['PATH']}"
+            result = subprocess.run(
+                ["bash", "-c", command, "bash", str(payload)],
+                text=True, capture_output=True, env=environment, check=False)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_partial_shim_install_is_cleanup_armed(self):
+        armed = self.source.index("shim_exec_created=1")
+        install = self.source.index(
+            'install -o root -g root -m 0555 "$snapshot_shim" '
+            '"$shim_exec_path"')
+        removed = self.source.index('rm -- "$shim_exec_path"', install)
+        decision = self.source.index("decision_pending=$(mktemp", removed)
+        self.assertLess(armed, install)
+        self.assertLess(install, removed)
+        self.assertLess(removed, decision)
 
 
 if __name__ == "__main__":

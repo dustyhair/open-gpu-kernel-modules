@@ -3,7 +3,10 @@
 
 from copy import deepcopy
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -159,7 +162,6 @@ class QualificationVerifier(unittest.TestCase):
                 VERIFY.verify_manifest(manifest, evidence)
 
     def test_external_manifest_rejects_fifo_without_blocking(self):
-        import os
         with tempfile.TemporaryDirectory() as temp:
             evidence = Path(temp)
             fifo = evidence / "payload"
@@ -172,6 +174,19 @@ class QualificationVerifier(unittest.TestCase):
                         root_fd, Path("payload"), "evidence payload")
             finally:
                 os.close(root_fd)
+
+    def test_contract_rejects_special_file_without_blocking(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fifo = Path(temp) / "contract.json"
+            os.mkfifo(fifo)
+            for contract in (fifo, Path("/dev/null")):
+                result = subprocess.run(
+                    [sys.executable, str(MODULE_PATH),
+                     "--repo", str(ROOT), "--contract", str(contract)],
+                    text=True, capture_output=True, timeout=2, check=False)
+                with self.subTest(contract=contract):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("not regular", result.stderr)
 
     def test_checked_directory_rejects_symlink_root(self):
         with tempfile.TemporaryDirectory() as temp:

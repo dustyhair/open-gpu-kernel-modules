@@ -17,6 +17,8 @@ python3 tools/exec09/verify_qualification.py
 python3 tools/exec09/test_verify_qualification.py
 python3 tools/exec09/test_validate_q2rtx_logs.py
 python3 tools/exec09/test_run_q2rtx_runner.py
+python3 tools/exec09/test_validate_snapshot_tree.py
+python3 tools/exec09/test_check_log_writers.py
 ```
 
 That first command validates the immutable offline contract and reports
@@ -38,13 +40,17 @@ copies of the game tree, Proton tree, and shim, then removes those copies after
 recording the exact four pinned inputs. All workload logs are precreated in
 root-controlled directories, frozen to root/0444 after execution, and accepted
 only after a complete `/proc` census finds no surviving writable descriptor.
-Its log validator pins the Proton version, application, complete command,
-Q2RTX version and map, and rejects ambiguous synchronization signals, preload
-failures, graphics faults, and nonpositive or extra measurements. A successful
-run publishes a portable relative `SHA256SUMS` containing `decision.txt`.
-Failure removes only the private input copies and never publishes either file;
-raw failure evidence stays in the fresh run directory. Host Xid review and the
-recovery checklist remain separate evidence.
+Its log validator pins the unique Proton version, application, complete
+command (including requested geometry), Q2RTX version and map, and requires
+map loading before either measurement. The realized display geometry is not
+present in the workload logs and is reported explicitly as unobserved. The
+validator rejects ambiguous synchronization signals, preload failures,
+graphics faults, and nonpositive or extra measurements. A successful run
+publishes a portable relative `SHA256SUMS` containing `decision.txt` only
+after both hidden candidates verify. Any later write or cleanup failure
+revokes both public files. Raw failure evidence stays in the fresh run
+directory. Host Xid review and the recovery checklist remain separate
+evidence.
 
 External verification captures every listed file twice with unchanged
 metadata, validates the captured bytes, and emits one combined

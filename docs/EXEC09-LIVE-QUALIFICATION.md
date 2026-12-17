@@ -19,7 +19,9 @@ The observed path created a Vulkan ray-query device, reported FP16 support,
 loaded the Windows game DLL, entered `Outer Base`, rendered `demo1`, completed
 two in-engine `timerefresh` samples per treatment, and tore down without an
 NVIDIA Xid or Vulkan device loss. The two qualified means were 175.616028 FPS
-and 175.703568 FPS at 1280x720.
+and 175.703568 FPS with a requested 1280x720 window. The workload logs do not
+independently emit the realized output geometry, so resolution remains a
+request-bound identity rather than an observed display measurement.
 
 This is stronger than a screenshot or process-presence check: it binds exact
 game, Proton, shim, driver-source, workload, output, and recovery evidence.
@@ -42,6 +44,8 @@ python3 tools/exec09/verify_qualification.py
 python3 tools/exec09/test_verify_qualification.py
 python3 tools/exec09/test_validate_q2rtx_logs.py
 python3 tools/exec09/test_run_q2rtx_runner.py
+python3 tools/exec09/test_validate_snapshot_tree.py
+python3 tools/exec09/test_check_log_writers.py
 bash -n tools/exec09/run_q2rtx_sync_ab.sh
 ```
 
