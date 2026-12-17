@@ -173,6 +173,35 @@ class QualificationVerifier(unittest.TestCase):
                     VERIFY.VerificationError, "contains a symlink"):
                 VERIFY.checked_directory(ambiguous, "evidence root")
 
+    def test_checked_directory_rejects_invalid_parent_components(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report = root / "REPORT.md"
+            report.write_text("report", encoding="utf-8")
+            for invalid in (report / "..", root / "missing" / ".."):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(
+                        VERIFY.VerificationError, "not a directory"):
+                    VERIFY.checked_directory(invalid, "evidence root")
+
+    def test_directory_identity_rejects_runtime_replacement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            evidence = root / "evidence"
+            evidence.mkdir()
+            checked, descriptor, identity = VERIFY.open_checked_directory(
+                evidence, "evidence root")
+            moved = root / "moved"
+            evidence.rename(moved)
+            evidence.symlink_to(moved, target_is_directory=True)
+            try:
+                with self.assertRaisesRegex(
+                        VERIFY.VerificationError, "replaced"):
+                    VERIFY.require_directory_identity(
+                        checked, identity, "evidence root")
+            finally:
+                import os
+                os.close(descriptor)
+
     def test_manifest_content_is_a_single_snapshot(self):
         with tempfile.TemporaryDirectory() as temp:
             evidence = Path(temp)

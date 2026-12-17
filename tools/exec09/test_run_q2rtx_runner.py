@@ -180,6 +180,16 @@ source_directories_unchanged
         self.assertIn('sha256sum -c "$run_dir/SHA256SUMS"', self.source)
         self.assertIn('-print -quit >|"$linked_inventory"', self.source)
 
+    def test_workload_and_console_paths_are_pinned(self):
+        self.assertLess(
+            self.source.index('exec {game_fd}<"$game_dir"'),
+            self.source.index('sha256sum "$game"'))
+        self.assertLess(
+            self.source.index('live_q2_pids >"$run_dir/live-pids.txt"'),
+            self.source.index('mv "$console_log"'))
+        self.assertIn(
+            '[[ ! -e /proc/self/fd/$logs_fd/console.log ]]', self.source)
+
 
 if __name__ == "__main__":
     unittest.main()

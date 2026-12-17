@@ -128,6 +128,16 @@ class Q2RtxLogValidator(unittest.TestCase):
                 VALIDATE.ValidationError, "semantic console marker"):
             VALIDATE.validate(changed, PROTON, "", "server")
 
+    def test_split_extra_measurement_is_rejected(self):
+        changed = CONSOLE.replace(
+            "==== ShutdownGame ====",
+            "-0.500 sec\n[2026-12-16 22:48:31] onds "
+            "(-1.000 f\n[2026-12-16 22:48:31] ps)\n"
+            "==== ShutdownGame ====")
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "semantic timerefresh"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
     def test_nul_evidence_is_rejected(self):
         for source in ("console", "proton", "process"):
             logs = {"console": CONSOLE, "proton": PROTON, "process": ""}

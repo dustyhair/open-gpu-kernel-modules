@@ -194,8 +194,32 @@ def checked_directory(path: Path, label: str) -> Path:
             continue
         current /= part
         require(not current.is_symlink(), f"{label} contains a symlink: {current}")
+        require(current.is_dir(),
+                f"{label} component is not a directory: {current}")
     require(current.is_dir(), f"{label} is not a directory")
     return current
+
+
+def open_checked_directory(path: Path, label: str) -> tuple[Path, int, tuple[int, int]]:
+    checked = checked_directory(path, label)
+    before = os.lstat(checked)
+    flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
+             getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(checked, flags)
+    metadata = os.fstat(descriptor)
+    identity = (metadata.st_dev, metadata.st_ino)
+    require(stat.S_ISDIR(metadata.st_mode), f"{label} is not a directory")
+    require(identity == (before.st_dev, before.st_ino),
+            f"{label} changed while opening")
+    return checked, descriptor, identity
+
+
+def require_directory_identity(path: Path, identity: tuple[int, int],
+                               label: str) -> None:
+    metadata = os.lstat(path)
+    require(stat.S_ISDIR(metadata.st_mode), f"{label} was replaced")
+    require((metadata.st_dev, metadata.st_ino) == identity,
+            f"{label} changed during verification")
 
 
 def read_unlinked_file(path: Path, label: str) -> bytes:
@@ -217,6 +241,39 @@ def read_unlinked_file(path: Path, label: str) -> bytes:
         os.close(descriptor)
 
 
+def read_relative_unlinked_file(root_fd: int, relative: Path,
+                                label: str) -> bytes:
+    require(not relative.is_absolute() and relative.parts and
+            ".." not in relative.parts,
+            f"unsafe {label}: {relative}")
+    directory_fd = os.dup(root_fd)
+    try:
+        directory_flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
+                           getattr(os, "O_NOFOLLOW", 0))
+        for part in relative.parts[:-1]:
+            child_fd = os.open(part, directory_flags, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = child_fd
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(relative.parts[-1], file_flags,
+                             dir_fd=directory_fd)
+        try:
+            metadata = os.fstat(descriptor)
+            require(stat.S_ISREG(metadata.st_mode), f"{label} is not regular")
+            require(metadata.st_nlink == 1, f"{label} is multiply linked")
+            chunks = []
+            while True:
+                chunk = os.read(descriptor, 1024 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(directory_fd)
+
+
 def require_unlinked_path(base: Path, relative: Path, label: str) -> Path:
     current = base
     for part in relative.parts:
@@ -234,7 +291,8 @@ def committed_digest(repo: Path, commit: str, relative: str) -> str:
 
 
 def verify_manifest(manifest: Path, base: Path, prefix: str = "",
-                    content: bytes | None = None) -> int:
+                    content: bytes | None = None,
+                    root_fd: int | None = None) -> int:
     if content is None:
         content = read_unlinked_file(manifest, "evidence manifest")
     seen = set()
@@ -253,12 +311,18 @@ def verify_manifest(manifest: Path, base: Path, prefix: str = "",
                 f"unsafe manifest path: {name}")
         require(name not in seen, f"duplicate manifest path: {name}")
         seen.add(name)
-        path = require_unlinked_path(base, relative, "evidence path")
-        require(path.is_file(),
-                f"missing or linked evidence file: {name}")
-        require(path.stat().st_nlink == 1,
-                f"multiply linked evidence file: {name}")
-        require(digest(path) == expected, f"evidence drift: {name}")
+        if root_fd is None:
+            path = require_unlinked_path(base, relative, "evidence path")
+            require(path.is_file(),
+                    f"missing or linked evidence file: {name}")
+            require(path.stat().st_nlink == 1,
+                    f"multiply linked evidence file: {name}")
+            actual = digest(path)
+        else:
+            payload = read_relative_unlinked_file(
+                root_fd, relative, f"evidence file {name}")
+            actual = hashlib.sha256(payload).hexdigest()
+        require(actual == expected, f"evidence drift: {name}")
         count += 1
     require(count > 0, "empty evidence manifest")
     return count
@@ -375,29 +439,54 @@ def verify(repo: Path, contract: dict) -> None:
 
 
 def verify_external(q2rtx_dir: Path, sync_dir: Path) -> tuple[int, int]:
-    q2rtx_dir = checked_directory(q2rtx_dir, "Q2RTX evidence root")
-    sync_dir = checked_directory(sync_dir, "synchronization evidence root")
+    q2rtx_dir, q2_fd, q2_identity = open_checked_directory(
+        q2rtx_dir, "Q2RTX evidence root")
+    sync_dir, sync_fd, sync_identity = open_checked_directory(
+        sync_dir, "synchronization evidence root")
     q2_manifest = q2rtx_dir / "EVIDENCE.sha256"
     sync_manifest = sync_dir / "EVIDENCE.sha256"
-    q2_content = read_unlinked_file(q2_manifest, "Q2RTX evidence manifest")
-    sync_content = read_unlinked_file(
-        sync_manifest, "synchronization evidence manifest")
-    require(hashlib.sha256(q2_content).hexdigest() ==
-            EXPECTED_EVIDENCE["q2rtx_evidence_manifest_sha256"],
-            "Q2RTX evidence manifest drift")
-    require(hashlib.sha256(sync_content).hexdigest() ==
-            EXPECTED_EVIDENCE["sync_evidence_manifest_sha256"],
-            "synchronization evidence manifest drift")
-    q2_count = verify_manifest(
-        q2_manifest, q2rtx_dir, Q2_MANIFEST_PREFIX, q2_content)
-    sync_count = verify_manifest(
-        sync_manifest, sync_dir, content=sync_content)
-    require(read_unlinked_file(q2_manifest, "Q2RTX evidence manifest") ==
-            q2_content, "Q2RTX evidence manifest changed during verification")
-    require(read_unlinked_file(
-        sync_manifest, "synchronization evidence manifest") == sync_content,
-        "synchronization evidence manifest changed during verification")
-    return q2_count, sync_count
+    try:
+        q2_content = read_relative_unlinked_file(
+            q2_fd, Path("EVIDENCE.sha256"), "Q2RTX evidence manifest")
+        sync_content = read_relative_unlinked_file(
+            sync_fd, Path("EVIDENCE.sha256"),
+            "synchronization evidence manifest")
+        require(hashlib.sha256(q2_content).hexdigest() ==
+                EXPECTED_EVIDENCE["q2rtx_evidence_manifest_sha256"],
+                "Q2RTX evidence manifest drift")
+        require(hashlib.sha256(sync_content).hexdigest() ==
+                EXPECTED_EVIDENCE["sync_evidence_manifest_sha256"],
+                "synchronization evidence manifest drift")
+        q2_count = verify_manifest(
+            q2_manifest, q2rtx_dir, Q2_MANIFEST_PREFIX, q2_content, q2_fd)
+        sync_count = verify_manifest(
+            sync_manifest, sync_dir, content=sync_content, root_fd=sync_fd)
+        # Re-read every payload after both archives were checked.  A result is
+        # valid only if neither earlier archive changed during the later pass.
+        require(verify_manifest(
+            q2_manifest, q2rtx_dir, Q2_MANIFEST_PREFIX,
+            q2_content, q2_fd) == q2_count,
+            "Q2RTX evidence inventory changed")
+        require(verify_manifest(
+            sync_manifest, sync_dir, content=sync_content,
+            root_fd=sync_fd) == sync_count,
+            "synchronization evidence inventory changed")
+        require(read_relative_unlinked_file(
+            q2_fd, Path("EVIDENCE.sha256"),
+            "Q2RTX evidence manifest") == q2_content,
+            "Q2RTX evidence manifest changed during verification")
+        require(read_relative_unlinked_file(
+            sync_fd, Path("EVIDENCE.sha256"),
+            "synchronization evidence manifest") == sync_content,
+            "synchronization evidence manifest changed during verification")
+        require_directory_identity(
+            q2rtx_dir, q2_identity, "Q2RTX evidence root")
+        require_directory_identity(
+            sync_dir, sync_identity, "synchronization evidence root")
+        return q2_count, sync_count
+    finally:
+        os.close(q2_fd)
+        os.close(sync_fd)
 
 
 def main() -> int:

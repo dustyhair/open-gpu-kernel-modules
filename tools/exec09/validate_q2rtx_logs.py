@@ -30,6 +30,9 @@ TIMEREFRESH = re.compile(
     TIMESTAMP +
     r"(?P<seconds>[0-9]+(?:\.[0-9]+)?) seconds "
     r"\((?P<fps>[0-9]+(?:\.[0-9]+)?) fps\)")
+COMPACT_TIMEREFRESH = re.compile(
+    r"[+-]?[0-9]+(?:\.[0-9]+)?seconds"
+    r"\([+-]?[0-9]+(?:\.[0-9]+)?fps\)", re.IGNORECASE)
 SYNC_SIGNAL = re.compile(
     r"(?:wineserver\s*:\s*using\s+.*synchronization\.?|"
     r"(?:e|f|nt)sync\s*:\s*.*up\s+and\s+running\.?)", re.IGNORECASE)
@@ -96,6 +99,9 @@ def validate(console: str, proton: str, process: str,
                     "vk_error_device_lost", "devicelost", "fatalerror"))):
             raise ValidationError(f"graphics fault in {name} log")
 
+    compact_measurements = COMPACT_TIMEREFRESH.findall(console_compact)
+    if len(compact_measurements) != 2:
+        raise ValidationError("expected exactly two semantic timerefresh measurements")
     candidate_lines = [
         (index, line) for index, line in enumerate(console_lines)
         if re.search(r"seconds|fps", line, re.IGNORECASE)]

@@ -38,10 +38,6 @@ run_id=$(printf '%02d-%s' "$ordinal" "$variant")
 [[ $(readlink -f -- "$game_dir") == "$game_dir" ]]
 [[ -d $logs_dir && ! -L $logs_dir ]]
 [[ $(cd "$logs_dir" && pwd -P) == "$logs_dir" ]]
-[[ $(sha256sum "$game" | awk '{print $1}') == 2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 ]]
-[[ $(sha256sum "$game_dll" | awk '{print $1}') == 53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48 ]]
-[[ $(sha256sum "$proton" | awk '{print $1}') == 6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97 ]]
-[[ $(sha256sum "$shim" | awk '{print $1}') == bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 ]]
 
 # Pin the actual directories used by the workload and collector.  Rechecking
 # path strings alone is insufficient if a directory is renamed and replaced
@@ -50,6 +46,12 @@ exec {game_fd}<"$game_dir"
 exec {logs_fd}<"$logs_dir"
 game_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$game_fd")
 logs_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$logs_fd")
+game=/proc/self/fd/$game_fd/q2rtx.exe
+game_dll=/proc/self/fd/$game_fd/baseq2/gamex86_64.dll
+[[ $(sha256sum "$game" | awk '{print $1}') == 2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 ]]
+[[ $(sha256sum "$game_dll" | awk '{print $1}') == 53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48 ]]
+[[ $(sha256sum "$proton" | awk '{print $1}') == 6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97 ]]
+[[ $(sha256sum "$shim" | awk '{print $1}') == bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 ]]
 
 source_directories_unchanged()
 {
@@ -256,7 +258,6 @@ source_directories_unchanged
 [[ -f $proton_log && ! -L $proton_log ]]
 [[ $(stat -c %h -- "$console_log") == 1 ]]
 [[ $(stat -c %h -- "$proton_log") == 1 ]]
-mv "$console_log" "$run_dir/q2rtx-console.log"
 for ((i = 0; i < 30; ++i)); do
     if ! live_after=$(live_q2_pids); then
         echo 'HOLD unable to inspect Q2RTX processes after run' >&2
@@ -270,6 +271,8 @@ if ! live_q2_pids >"$run_dir/live-pids.txt"; then
     exit 4
 fi
 [[ ! -s $run_dir/live-pids.txt ]] || { echo 'HOLD live process survived' >&2; exit 4; }
+source_directories_unchanged
+mv "$console_log" "$run_dir/q2rtx-console.log"
 [[ $rc == 0 ]]
 requested_sync=$([[ $variant == A ]] && echo server || echo esync)
 python3 "$script_dir/validate_q2rtx_logs.py" \
@@ -310,6 +313,8 @@ python3 "$script_dir/validate_q2rtx_logs.py" \
     --requested-sync "$requested_sync" >|"$revalidation"
 cmp -s -- "$run_dir/validation.json" "$revalidation"
 (cd / && sha256sum -c "$run_dir/SHA256SUMS")
+source_directories_unchanged
+[[ ! -e /proc/self/fd/$logs_fd/console.log ]]
 rm -f -- "$revalidation"
 trap - EXIT
 printf 'RUN_PASS=%s\n' "$run_id"
