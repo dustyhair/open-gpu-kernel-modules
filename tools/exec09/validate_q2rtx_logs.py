@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import ast
+from decimal import Decimal, InvalidOperation
 import json
-import math
 from pathlib import Path
 import re
 import sys
@@ -16,7 +17,9 @@ class ValidationError(RuntimeError):
 
 
 FAULT = re.compile(
-    r"VK_ERROR_DEVICE_\s*LOST|device\s+lost|fatal\s+error", re.IGNORECASE)
+    r"VK_ERROR_DEVICE_\s*LOST|device\s+lost|fatal\s+error|"
+    r"LD_PRELOAD.*cannot be preloaded|cannot be preloaded.*LD_PRELOAD",
+    re.IGNORECASE)
 TIMESTAMP_PREFIX = re.compile(
     r"^\[[0-9]{4}-[0-9]{2}-[0-9]{2} "
     r"[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\]\s+")
@@ -40,12 +43,25 @@ SERVER_SYNC = "wineserver: using server-side synchronization."
 LOW_FD_WARNING = re.compile(
     r"warning\s*:\s*low\s+file\s+descriptor\s+limit", re.IGNORECASE)
 MARKERS = (
+    "Engine version: q2rtx 1.8.1-master-2ab526ae, built on Dec 10 2025",
     "Using VK_KHR_ray_query",
     "FP16 support: yes",
     r"Loaded game library from .\baseq2\gamex86_64.dll",
+    "SpawnServer: demo1",
     "Outer Base",
+    "loading demo1",
     "==== ShutdownGame ====",
 )
+PROTON_VERSION = "Proton: 1796831738 experimental-11.0-20261209-x86_64"
+EXPECTED_COMMAND = [
+    "./q2rtx.exe", "+set", "vid_fullscreen", "0", "+set",
+    "vid_geometry", "1280x720+100+100", "+set", "vid_vsync", "0",
+    "+set", "drs_enable", "0", "+set", "cl_async", "1", "+set",
+    "cl_maxfps", "0", "+set", "r_maxfps", "0", "+set", "flt_enable",
+    "1", "+set", "pt_num_bounce_rays", "1", "+set", "scr_fps", "1",
+    "+map", "demo1",
+] + ["+wait"] * 120 + ["+timerefresh"] + ["+wait"] * 60 + [
+    "+timerefresh", "+quit"]
 
 
 def payload(line: str) -> str:
@@ -91,12 +107,28 @@ def validate(console: str, proton: str, process: str,
         marker_positions.append(matches[0])
     if marker_positions != sorted(marker_positions):
         raise ValidationError("console markers are out of order")
+    proton_lines = proton.splitlines()
+    if proton_lines.count(PROTON_VERSION) != 1:
+        raise ValidationError("unexpected Proton version")
+    if proton_lines.count("SteamGameId: 1089130") != 1:
+        raise ValidationError("unexpected Steam application ID")
+    command_lines = [line for line in proton_lines if line.startswith("Command: ")]
+    if len(command_lines) != 1:
+        raise ValidationError("expected one Proton command record")
+    try:
+        observed_command = ast.literal_eval(command_lines[0][len("Command: "):])
+    except (SyntaxError, ValueError) as error:
+        raise ValidationError("malformed Proton command record") from error
+    if observed_command != EXPECTED_COMMAND:
+        raise ValidationError("Proton workload command differs")
     for name, content in (
             ("console", console), ("proton", proton), ("process", process)):
         compact = compact_semantic(content)
         if (FAULT.search(semantic(content)) or
                 any(token in compact for token in (
-                    "vk_error_device_lost", "devicelost", "fatalerror"))):
+                    "vk_error_device_lost", "devicelost", "fatalerror",
+                    "ld_preloadcannotbepreloaded",
+                    "cannotbepreloadedld_preload"))):
             raise ValidationError(f"graphics fault in {name} log")
 
     compact_measurements = COMPACT_TIMEREFRESH.findall(console_compact)
@@ -118,15 +150,19 @@ def validate(console: str, proton: str, process: str,
         match = TIMEREFRESH.fullmatch(line)
         if match is None:
             raise ValidationError("malformed timerefresh measurement")
-        seconds = float(match.group("seconds"))
-        fps = float(match.group("fps"))
-        if (not math.isfinite(seconds) or not math.isfinite(fps) or
-                seconds <= 0 or fps <= 0):
+        try:
+            seconds = Decimal(match.group("seconds"))
+            fps = Decimal(match.group("fps"))
+        except InvalidOperation as error:
+            raise ValidationError("malformed timerefresh decimal") from error
+        if (not seconds.is_finite() or not fps.is_finite() or
+                seconds <= 0 or fps <= 0 or
+                seconds > Decimal("86400") or fps > Decimal("1000000")):
             raise ValidationError("timerefresh values must be finite and positive")
         measurement_positions.append(index)
-        measurements.append({"seconds": seconds, "fps": fps})
-    outer_base = marker_positions[3]
-    shutdown = marker_positions[4]
+        measurements.append({"seconds": str(seconds), "fps": str(fps)})
+    outer_base = marker_positions[MARKERS.index("Outer Base")]
+    shutdown = marker_positions[MARKERS.index("==== ShutdownGame ====")]
     if not all(outer_base < index < shutdown
                for index in measurement_positions):
         raise ValidationError("timerefresh measurements are out of order")

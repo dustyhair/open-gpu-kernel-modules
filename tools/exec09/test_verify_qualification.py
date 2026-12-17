@@ -158,6 +158,21 @@ class QualificationVerifier(unittest.TestCase):
                     VERIFY.VerificationError, "linked evidence path"):
                 VERIFY.verify_manifest(manifest, evidence)
 
+    def test_external_manifest_rejects_fifo_without_blocking(self):
+        import os
+        with tempfile.TemporaryDirectory() as temp:
+            evidence = Path(temp)
+            fifo = evidence / "payload"
+            os.mkfifo(fifo)
+            root_fd = os.open(evidence, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaisesRegex(
+                        VERIFY.VerificationError, "not regular"):
+                    VERIFY.read_relative_unlinked_file(
+                        root_fd, Path("payload"), "evidence payload")
+            finally:
+                os.close(root_fd)
+
     def test_checked_directory_rejects_symlink_root(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

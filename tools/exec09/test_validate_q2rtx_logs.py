@@ -13,15 +13,22 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(VALIDATE)
 
 CONSOLE = r"""
+Engine version: q2rtx 1.8.1-master-2ab526ae, built on Dec 10 2025
 Using VK_KHR_ray_query
 FP16 support: yes
 Loaded game library from .\baseq2\gamex86_64.dll
+SpawnServer: demo1
 Outer Base
+loading demo1
 0.728000 seconds (175.824158 fps)
 0.729000 seconds (175.582977 fps)
 ==== ShutdownGame ====
 """
-PROTON = "wineserver: using server-side synchronization.\n"
+PROTON = (
+    VALIDATE.PROTON_VERSION + "\n"
+    "SteamGameId: 1089130\n"
+    f"Command: {VALIDATE.EXPECTED_COMMAND!r}\n"
+    "wineserver: using server-side synchronization.\n")
 
 
 class Q2RtxLogValidator(unittest.TestCase):
@@ -29,6 +36,19 @@ class Q2RtxLogValidator(unittest.TestCase):
         result = VALIDATE.validate(CONSOLE, PROTON, "", "esync")
         self.assertEqual(result["observed_sync"], "server")
         self.assertEqual(len(result["timerefresh"]), 2)
+        self.assertEqual(result["timerefresh"][0]["fps"], "175.824158")
+
+    def test_workload_identity_changes_are_rejected(self):
+        cases = (
+            (CONSOLE.replace("q2rtx 1.8.1", "q2rtx 1.8.2"), PROTON),
+            (CONSOLE.replace("demo1", "demo2"), PROTON),
+            (CONSOLE, PROTON.replace("1280x720", "1920x1080")),
+            (CONSOLE, PROTON.replace("experimental-11.0", "experimental-12.0")),
+        )
+        for console, proton in cases:
+            with self.subTest(console=console[:60], proton=proton[:60]), \
+                    self.assertRaises(VALIDATE.ValidationError):
+                VALIDATE.validate(console, proton, "", "esync")
 
     def test_additional_ntsync_signal_is_rejected(self):
         with self.assertRaisesRegex(
@@ -167,7 +187,9 @@ class Q2RtxLogValidator(unittest.TestCase):
                 VALIDATE.ValidationError, "exact server synchronization"):
             VALIDATE.validate(
                 CONSOLE,
-                "wineserver: using server-side\n synchronization.\n",
+                PROTON.replace(
+                    "wineserver: using server-side synchronization.\n",
+                    "wineserver: using server-side\n synchronization.\n"),
                 "", "server")
 
     def test_obfuscated_low_fd_warning_is_rejected(self):
@@ -194,6 +216,14 @@ class Q2RtxLogValidator(unittest.TestCase):
     def test_process_fatal_error_is_rejected(self):
         with self.assertRaisesRegex(VALIDATE.ValidationError, "process log"):
             VALIDATE.validate(CONSOLE, PROTON, "fatal error", "server")
+
+    def test_preload_failure_is_rejected(self):
+        failure = (
+            "ERROR: ld.so: object '/path with spaces/memfd-shim.so' from "
+            "LD_PRELOAD cannot be preloaded (cannot open shared object file): "
+            "ignored.\n")
+        with self.assertRaisesRegex(VALIDATE.ValidationError, "process log"):
+            VALIDATE.validate(CONSOLE, PROTON, failure, "server")
 
     def test_whitespace_obfuscated_faults_are_rejected(self):
         for fault in ("fatal  error", "device\tlost"):

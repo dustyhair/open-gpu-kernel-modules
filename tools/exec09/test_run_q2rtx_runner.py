@@ -23,7 +23,7 @@ class Q2RtxRunner(unittest.TestCase):
         end = cls.source.index("\n}\n\n[[ -d $output_dir", start) + 2
         cls.source_directory_function = cls.source[start:end]
         start = cls.source.index("source_evidence_unchanged()\n{")
-        end = cls.source.index("\n}\nfor ((i = 0; i < 30", start) + 2
+        end = cls.source.index("\n}\nsource_directories_unchanged", start) + 2
         cls.source_evidence_function = cls.source[start:end]
 
     def run_inspection(self, *, pgrep_output="123456789", pgrep_rc=0,
@@ -159,6 +159,7 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertIn("for ((i = 0; i < 60; ++i))", self.source)
 
     def test_logs_and_manifest_reject_links(self):
+        self.assertIn('$(</proc/sys/fs/protected_hardlinks) == 1', self.source)
         self.assertIn("[[ -f $console_log && ! -L $console_log ]]", self.source)
         self.assertIn("[[ -f $proton_log && ! -L $proton_log ]]", self.source)
         self.assertIn("-type f -links +1", self.source)
@@ -195,13 +196,10 @@ source_directories_unchanged
         self.assertGreaterEqual(
             self.source.count('validate_q2rtx_logs.py"'), 2)
         self.assertIn('cmp -s -- "$run_dir/validation.json"', self.source)
-        self.assertIn('sha256sum -c "$run_dir/SHA256SUMS"', self.source)
+        self.assertIn('sha256sum -c "$manifest_pending"', self.source)
         self.assertIn('-print -quit >|"$linked_inventory"', self.source)
 
     def test_workload_and_console_paths_are_pinned(self):
-        self.assertLess(
-            self.source.index('exec {game_fd}<"$game_dir"'),
-            self.source.index('sha256sum "/proc/self/fd/$game_exe_fd"'))
         self.assertLess(
             self.source.index('exec {console_fd}<"$console_log"'),
             self.source.index('live_q2_pids >"$run_dir/live-pids.txt"'))
@@ -230,10 +228,44 @@ source_directories_unchanged
             self.source.index("set +e\n("):
             self.source.index(") >&\"$process_write_fd\" 2>&1")]
         self.assertIn('cd "/proc/self/fd/$snapshot_game_fd"', launch)
-        self.assertIn('LD_PRELOAD="$snapshot_shim"', launch)
+        self.assertIn('LD_PRELOAD="$shim_exec_path"', launch)
         self.assertIn('"$snapshot_proton"', launch)
         self.assertNotIn('/proc/self/fd/$proton_fd', launch)
         self.assertNotIn('/proc/self/fd/$shim_fd', launch)
+        self.assertIn('mkdir -m 0700 "$input_dir"', self.source)
+        self.assertIn('chmod 0555 "$input_dir"', self.source)
+        self.assertIn('input symlink reaches workload logs', self.source)
+        self.assertIn(
+            "if ! snapshot_inputs_unchanged; then", launch)
+
+    def test_logs_are_frozen_before_snapshot(self):
+        self.assertIn(
+            'install -o "$player" -g "$player" -m 0600 /dev/null '
+            '"$console_log"', self.source)
+        self.assertIn(
+            'chmod 0444 "$console_log" "$proton_log" "$process_log"',
+            self.source)
+        self.assertIn(
+            'chown root:root "$console_log" "$proton_log" "$process_log"',
+            self.source)
+        self.assertIn('HOLD workload log writer survived', self.source)
+        self.assertIn(
+            '[[ $(stat -Lc %h -- "/proc/self/fd/$process_log_fd") == 0 ]]',
+            self.source)
+
+    def test_manifest_is_relative_and_seals_decision(self):
+        self.assertIn("printf 'RUN_PASS=%s\\n' \"$run_id\" >\"$decision_pending\"",
+                      self.source)
+        self.assertIn("-printf '%P\\0'", self.source)
+        self.assertIn('(cd "$run_dir" && sha256sum -c "$manifest_pending")',
+                      self.source)
+        self.assertIn(
+            'install -o root -g root -m 0444 "$decision_pending" '
+            '"$run_dir/decision.txt"', self.source)
+
+    def test_descriptor_limit_lowers_soft_before_hard(self):
+        self.assertLess(self.source.index('ulimit -Sn "$nofile"'),
+                        self.source.index('ulimit -Hn "$nofile"'))
 
     def test_same_size_source_rewrite_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:

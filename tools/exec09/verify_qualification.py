@@ -231,7 +231,8 @@ def require_directory_identity(path: Path, identity: tuple[int, int],
 
 def read_unlinked_file(path: Path, label: str) -> bytes:
     """Read one regular, single-link file through a no-follow descriptor."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
+             getattr(os, "O_NONBLOCK", 0))
     descriptor = os.open(path, flags)
     try:
         metadata = os.fstat(descriptor)
@@ -261,7 +262,8 @@ def open_relative_unlinked_file(root_fd: int, relative: Path,
             child_fd = os.open(part, directory_flags, dir_fd=directory_fd)
             os.close(directory_fd)
             directory_fd = child_fd
-        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        file_flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
+                      getattr(os, "O_NONBLOCK", 0))
         descriptor = os.open(relative.parts[-1], file_flags,
                              dir_fd=directory_fd)
         try:
@@ -559,9 +561,9 @@ def verify_external(q2rtx_dir: Path,
         q2_inventory = manifest_inventory(
             q2_manifest["content"], Q2_MANIFEST_PREFIX)
         sync_inventory = manifest_inventory(sync_manifest["content"])
-        # Keep every payload descriptor open until both archives are fully
-        # acquired.  The final pass checks the same objects and their current
-        # paths, closing the sequential reread window between archives.
+        # Keep every stable double-read payload snapshot in memory until both
+        # archives are fully acquired.  The decision and combined seal refer
+        # to those exact captured bytes, not a later mutable-directory read.
         for root_fd, inventory, archive in (
                 (q2_fd, q2_inventory, "Q2RTX"),
                 (sync_fd, sync_inventory, "synchronization")):

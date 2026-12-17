@@ -35,10 +35,16 @@ are separate deployment and recovery responsibilities. The runner requires a
 fresh per-run directory and absent source logs, takes a host-wide workload
 lock, and never overwrites an earlier run. It executes root-controlled private
 copies of the game tree, Proton tree, and shim, then removes those copies after
-recording the exact four pinned inputs. Its log validator rejects ambiguous
-synchronization signals, faults in any of the three logs, and nonpositive or
-extra measurements. Host Xid review and the recovery checklist remain separate
-evidence.
+recording the exact four pinned inputs. All workload logs are precreated in
+root-controlled directories, frozen to root/0444 after execution, and accepted
+only after a complete `/proc` census finds no surviving writable descriptor.
+Its log validator pins the Proton version, application, complete command,
+Q2RTX version and map, and rejects ambiguous synchronization signals, preload
+failures, graphics faults, and nonpositive or extra measurements. A successful
+run publishes a portable relative `SHA256SUMS` containing `decision.txt`.
+Failure removes only the private input copies and never publishes either file;
+raw failure evidence stays in the fresh run directory. Host Xid review and the
+recovery checklist remain separate evidence.
 
 External verification captures every listed file twice with unchanged
 metadata, validates the captured bytes, and emits one combined
