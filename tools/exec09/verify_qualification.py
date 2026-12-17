@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 
@@ -178,13 +179,42 @@ def digest(path: Path) -> str:
 
 def checked_directory(path: Path, label: str) -> Path:
     """Return an absolute directory after rejecting every symlink component."""
-    absolute = Path(os.path.abspath(os.fspath(path)))
-    current = Path(absolute.anchor)
-    for part in absolute.parts[1:]:
+    raw = Path(path)
+    if raw.is_absolute():
+        current = Path(raw.anchor)
+        parts = raw.parts[1:]
+    else:
+        current = Path.cwd()
+        parts = raw.parts
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            current = current.parent
+            continue
         current /= part
         require(not current.is_symlink(), f"{label} contains a symlink: {current}")
-    require(absolute.is_dir(), f"{label} is not a directory")
-    return absolute
+    require(current.is_dir(), f"{label} is not a directory")
+    return current
+
+
+def read_unlinked_file(path: Path, label: str) -> bytes:
+    """Read one regular, single-link file through a no-follow descriptor."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        metadata = os.fstat(descriptor)
+        require(stat.S_ISREG(metadata.st_mode), f"{label} is not regular")
+        require(metadata.st_nlink == 1, f"{label} is multiply linked")
+        chunks = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
 
 
 def require_unlinked_path(base: Path, relative: Path, label: str) -> Path:
@@ -203,11 +233,14 @@ def committed_digest(repo: Path, commit: str, relative: str) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def verify_manifest(manifest: Path, base: Path, prefix: str = "") -> int:
+def verify_manifest(manifest: Path, base: Path, prefix: str = "",
+                    content: bytes | None = None) -> int:
+    if content is None:
+        content = read_unlinked_file(manifest, "evidence manifest")
     seen = set()
     count = 0
     for number, line in enumerate(
-            manifest.read_text(encoding="utf-8").splitlines(), 1):
+            content.decode("utf-8", errors="strict").splitlines(), 1):
         match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
         require(match is not None, f"malformed manifest line {number}")
         expected, name = match.groups()
@@ -346,20 +379,24 @@ def verify_external(q2rtx_dir: Path, sync_dir: Path) -> tuple[int, int]:
     sync_dir = checked_directory(sync_dir, "synchronization evidence root")
     q2_manifest = q2rtx_dir / "EVIDENCE.sha256"
     sync_manifest = sync_dir / "EVIDENCE.sha256"
-    require(q2_manifest.is_file() and not q2_manifest.is_symlink() and
-            q2_manifest.stat().st_nlink == 1,
-            "Q2RTX evidence manifest is linked")
-    require(sync_manifest.is_file() and not sync_manifest.is_symlink() and
-            sync_manifest.stat().st_nlink == 1,
-            "synchronization evidence manifest is linked")
-    require(digest(q2_manifest) ==
+    q2_content = read_unlinked_file(q2_manifest, "Q2RTX evidence manifest")
+    sync_content = read_unlinked_file(
+        sync_manifest, "synchronization evidence manifest")
+    require(hashlib.sha256(q2_content).hexdigest() ==
             EXPECTED_EVIDENCE["q2rtx_evidence_manifest_sha256"],
             "Q2RTX evidence manifest drift")
-    require(digest(sync_manifest) ==
+    require(hashlib.sha256(sync_content).hexdigest() ==
             EXPECTED_EVIDENCE["sync_evidence_manifest_sha256"],
             "synchronization evidence manifest drift")
-    q2_count = verify_manifest(q2_manifest, q2rtx_dir, Q2_MANIFEST_PREFIX)
-    sync_count = verify_manifest(sync_manifest, sync_dir)
+    q2_count = verify_manifest(
+        q2_manifest, q2rtx_dir, Q2_MANIFEST_PREFIX, q2_content)
+    sync_count = verify_manifest(
+        sync_manifest, sync_dir, content=sync_content)
+    require(read_unlinked_file(q2_manifest, "Q2RTX evidence manifest") ==
+            q2_content, "Q2RTX evidence manifest changed during verification")
+    require(read_unlinked_file(
+        sync_manifest, "synchronization evidence manifest") == sync_content,
+        "synchronization evidence manifest changed during verification")
     return q2_count, sync_count
 
 

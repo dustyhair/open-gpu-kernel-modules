@@ -57,6 +57,11 @@ def semantic(content: str) -> str:
     return normalized(TIMESTAMP_TOKEN.sub("", content))
 
 
+def compact_semantic(content: str) -> str:
+    """Remove trusted timestamps and all whitespace for split-token checks."""
+    return re.sub(r"\s+", "", TIMESTAMP_TOKEN.sub("", content)).casefold()
+
+
 def validate(console: str, proton: str, process: str,
              requested_sync: str) -> dict:
     if requested_sync not in {"server", "esync"}:
@@ -65,10 +70,13 @@ def validate(console: str, proton: str, process: str,
         raise ValidationError("NUL byte in workload evidence")
     console_lines = console.splitlines()
     console_semantic = semantic(console)
+    console_compact = compact_semantic(console)
     marker_positions = []
     for marker in MARKERS:
         marker_normalized = normalized(marker)
-        if console_semantic.count(marker_normalized) != 1:
+        marker_compact = compact_semantic(marker)
+        if (console_semantic.count(marker_normalized) != 1 or
+                console_compact.count(marker_compact) != 1):
             raise ValidationError(f"expected one semantic console marker: {marker}")
         candidates = [index for index, line in enumerate(console_lines)
                       if marker in payload(line) or
@@ -82,7 +90,10 @@ def validate(console: str, proton: str, process: str,
         raise ValidationError("console markers are out of order")
     for name, content in (
             ("console", console), ("proton", proton), ("process", process)):
-        if FAULT.search(semantic(content)):
+        compact = compact_semantic(content)
+        if (FAULT.search(semantic(content)) or
+                any(token in compact for token in (
+                    "vk_error_device_lost", "devicelost", "fatalerror"))):
             raise ValidationError(f"graphics fault in {name} log")
 
     candidate_lines = [
@@ -121,11 +132,24 @@ def validate(console: str, proton: str, process: str,
     if signals != [("proton", SERVER_SYNC)]:
         raise ValidationError(
             f"ambiguous synchronization evidence: {signals!r}")
+    compact_signals = []
+    compact_server = compact_semantic(SERVER_SYNC)
+    for source, content in (
+            ("console", console), ("proton", proton), ("process", process)):
+        compact = compact_semantic(content)
+        compact_signals.extend((source, match.group(0)) for match in re.finditer(
+            r"(?:wineserver:using.*?synchronization\.?|"
+            r"(?:e|f|nt)sync:.*?upandrunning\.?)", compact))
+    if compact_signals != [("proton", compact_server)]:
+        raise ValidationError(
+            f"ambiguous compact synchronization evidence: {compact_signals!r}")
     if requested_sync == "esync":
         for source, content in (
                 ("console", console), ("proton", proton),
                 ("process", process)):
-            if LOW_FD_WARNING.search(semantic(content)):
+            if (LOW_FD_WARNING.search(semantic(content)) or
+                    "warning:lowfiledescriptorlimit" in
+                    compact_semantic(content)):
                 raise ValidationError(
                     f"ESYNC request retained the low-FD warning in {source}")
 

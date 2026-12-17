@@ -160,6 +160,35 @@ class QualificationVerifier(unittest.TestCase):
                     VERIFY.VerificationError, "contains a symlink"):
                 VERIFY.checked_directory(linked, "evidence root")
 
+    def test_checked_directory_rejects_parent_traversal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "A" / "q").mkdir(parents=True)
+            (root / "B" / "child").mkdir(parents=True)
+            (root / "B" / "q").mkdir()
+            (root / "A" / "link").symlink_to(
+                root / "B" / "child", target_is_directory=True)
+            ambiguous = root / "A" / "link" / ".." / "q"
+            with self.assertRaisesRegex(
+                    VERIFY.VerificationError, "contains a symlink"):
+                VERIFY.checked_directory(ambiguous, "evidence root")
+
+    def test_manifest_content_is_a_single_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            evidence = Path(temp)
+            payload = evidence / "payload"
+            payload.write_bytes(b"payload")
+            manifest = evidence / "SHA256SUMS"
+            original = (
+                f"{VERIFY.digest(payload)}  payload\n".encode("utf-8"))
+            manifest.write_bytes(original)
+            payload.unlink()
+            manifest.write_bytes(b"")
+            with self.assertRaisesRegex(
+                    VERIFY.VerificationError, "missing"):
+                VERIFY.verify_manifest(
+                    manifest, evidence, content=original)
+
 
 if __name__ == "__main__":
     unittest.main()

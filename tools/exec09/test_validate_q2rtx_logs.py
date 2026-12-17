@@ -103,6 +103,31 @@ class Q2RtxLogValidator(unittest.TestCase):
                 VALIDATE.validate(logs["console"], logs["proton"],
                                   logs["process"], "esync")
 
+    def test_timestamp_wrapping_inside_keywords_is_rejected(self):
+        timestamp = "[2026-12-16 22:48:31] "
+        cases = (
+            ("console", "VK_ERROR_\n" + timestamp + "DEVICE_LOST"),
+            ("proton", "ntsync: up and run\n" + timestamp + "ning."),
+            ("proton", "WARNING: Low file descrip\n" + timestamp +
+             "tor limit"),
+        )
+        for source, message in cases:
+            logs = {"console": CONSOLE, "proton": PROTON, "process": ""}
+            logs[source] += message + "\n"
+            with self.subTest(source=source, message=message), \
+                    self.assertRaises(VALIDATE.ValidationError):
+                VALIDATE.validate(logs["console"], logs["proton"],
+                                  logs["process"], "esync")
+
+    def test_split_shutdown_keyword_is_rejected(self):
+        changed = CONSOLE.replace(
+            "Outer Base\n",
+            "Outer Base\n==== Shut\n"
+            "[2026-12-16 22:48:31] downGame ====\n")
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "semantic console marker"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
     def test_nul_evidence_is_rejected(self):
         for source in ("console", "proton", "process"):
             logs = {"console": CONSOLE, "proton": PROTON, "process": ""}

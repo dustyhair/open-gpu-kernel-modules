@@ -26,6 +26,7 @@ prefix=${EXEC09_PREFIX:-/home/player/q2rtx-proton-prefix}
 shim=${EXEC09_MEMFD_SHIM:-/opt/test/memfd-shim.so}
 game=$game_dir/q2rtx.exe
 game_dll=$game_dir/baseq2/gamex86_64.dll
+logs_dir=$game_dir/baseq2/logs
 script_dir=$(cd "$(dirname "$0")" && pwd -P)
 run_id=$(printf '%02d-%s' "$ordinal" "$variant")
 
@@ -35,12 +36,30 @@ run_id=$(printf '%02d-%s' "$ordinal" "$variant")
 [[ -d $prefix ]]
 [[ $game_dir == /* && -d $game_dir && ! -L $game_dir ]]
 [[ $(readlink -f -- "$game_dir") == "$game_dir" ]]
-[[ -d $game_dir/baseq2/logs && ! -L $game_dir/baseq2/logs ]]
-[[ $(cd "$game_dir/baseq2/logs" && pwd -P) == "$game_dir/baseq2/logs" ]]
+[[ -d $logs_dir && ! -L $logs_dir ]]
+[[ $(cd "$logs_dir" && pwd -P) == "$logs_dir" ]]
 [[ $(sha256sum "$game" | awk '{print $1}') == 2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 ]]
 [[ $(sha256sum "$game_dll" | awk '{print $1}') == 53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48 ]]
 [[ $(sha256sum "$proton" | awk '{print $1}') == 6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97 ]]
 [[ $(sha256sum "$shim" | awk '{print $1}') == bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 ]]
+
+# Pin the actual directories used by the workload and collector.  Rechecking
+# path strings alone is insufficient if a directory is renamed and replaced
+# with a symlink after preflight.
+exec {game_fd}<"$game_dir"
+exec {logs_fd}<"$logs_dir"
+game_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$game_fd")
+logs_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$logs_fd")
+
+source_directories_unchanged()
+{
+    [[ -d $game_dir && ! -L $game_dir ]] || return 1
+    [[ $(readlink -f -- "$game_dir") == "$game_dir" ]] || return 1
+    [[ -d $logs_dir && ! -L $logs_dir ]] || return 1
+    [[ $(cd "$logs_dir" && pwd -P) == "$logs_dir" ]] || return 1
+    [[ $(stat -Lc '%d:%i' -- "$game_dir") == "$game_identity" ]] || return 1
+    [[ $(stat -Lc '%d:%i' -- "$logs_dir") == "$logs_identity" ]] || return 1
+}
 
 [[ -d $output_dir ]]
 output_dir=$(cd "$output_dir" && pwd -P)
@@ -179,7 +198,7 @@ if ! live_before=$(live_q2_pids); then
 fi
 [[ -z $live_before ]] || { echo 'HOLD q2rtx already running' >&2; exit 3; }
 
-console_log=$game_dir/baseq2/logs/console.log
+console_log=/proc/self/fd/$logs_fd/console.log
 proton_log=$run_dir/steam-1089130.log
 [[ ! -e $console_log ]]
 [[ ! -e $proton_log ]]
@@ -206,7 +225,11 @@ game_args+=(+timerefresh +quit)
 
 set +e
 (
-    cd "$game_dir"
+    if ! source_directories_unchanged; then
+        echo 'HOLD workload source directories changed before launch' >&2
+        exit 125
+    fi
+    cd "/proc/self/fd/$game_fd"
     exec timeout --signal=TERM --kill-after=15s 180s \
         setpriv --reuid="$player_uid" --regid="$player_gid" --init-groups \
         env -u PROTON_NO_ESYNC \
@@ -228,6 +251,7 @@ rc=$?
 set -e
 printf 'PROCESS_RC=%s\n' "$rc"
 
+source_directories_unchanged
 [[ -f $console_log && ! -L $console_log ]]
 [[ -f $proton_log && ! -L $proton_log ]]
 [[ $(stat -c %h -- "$console_log") == 1 ]]
@@ -260,7 +284,7 @@ grep -F 'wineserver: using server-side synchronization.' \
 
 linked_inventory=$(mktemp "$run_dir/.links.XXXXXX")
 if ! find "$run_dir" -maxdepth 1 \( -type l -o -type f -links +1 \) \
-        -print -quit >"$linked_inventory"; then
+        -print -quit >|"$linked_inventory"; then
     echo 'HOLD unable to inspect evidence links' >&2
     exit 5
 fi
@@ -273,4 +297,19 @@ rm -f -- "$linked_inventory"
 find "$run_dir" -maxdepth 1 -type f \
     ! -name harness.log ! -name SHA256SUMS -print0 | sort -z | \
     xargs -0 sha256sum >"$run_dir/SHA256SUMS"
+
+# Re-read the sealed logs after all extraction and manifest work.  A late
+# workload flush must invalidate the first decision rather than become part of
+# a newly hashed, unvalidated evidence set.
+revalidation=$(mktemp "$output_dir/.${run_id}.validation.XXXXXX")
+trap 'rm -f -- "${revalidation:-}"' EXIT
+python3 "$script_dir/validate_q2rtx_logs.py" \
+    --console "$run_dir/q2rtx-console.log" \
+    --proton "$run_dir/steam-1089130.log" \
+    --process "$run_dir/process.log" \
+    --requested-sync "$requested_sync" >|"$revalidation"
+cmp -s -- "$run_dir/validation.json" "$revalidation"
+(cd / && sha256sum -c "$run_dir/SHA256SUMS")
+rm -f -- "$revalidation"
+trap - EXIT
 printf 'RUN_PASS=%s\n' "$run_id"

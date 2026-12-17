@@ -19,6 +19,9 @@ class Q2RtxRunner(unittest.TestCase):
         start = cls.source.index("live_q2_pids()\n{")
         end = cls.source.index("\n}\n\nif ! live_before", start) + 2
         cls.inspect_function = cls.source[start:end]
+        start = cls.source.index("source_directories_unchanged()\n{")
+        end = cls.source.index("\n}\n\n[[ -d $output_dir", start) + 2
+        cls.source_directory_function = cls.source[start:end]
 
     def run_inspection(self, *, pgrep_output="123456789", pgrep_rc=0,
                        ps_output="Z", ps_rc=0, redirect_full=False,
@@ -143,7 +146,39 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertIn("-type f -links +1", self.source)
         self.assertIn('stat -c %h -- "$console_log"', self.source)
         self.assertIn("if ! find \"$run_dir\"", self.source)
-        self.assertIn("! -L $game_dir/baseq2/logs", self.source)
+        self.assertIn("! -L $logs_dir", self.source)
+
+    def test_replaced_source_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            game = root / "game"
+            logs = game / "baseq2" / "logs"
+            logs.mkdir(parents=True)
+            moved = game / "baseq2" / "logs.moved"
+            command = f"""
+set -e
+game_dir={shlex.quote(str(game))}
+logs_dir={shlex.quote(str(logs))}
+exec {{game_fd}}<"$game_dir"
+exec {{logs_fd}}<"$logs_dir"
+game_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$game_fd")
+logs_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$logs_fd")
+{self.source_directory_function}
+mv -- "$logs_dir" {shlex.quote(str(moved))}
+ln -s -- {shlex.quote(str(moved))} "$logs_dir"
+source_directories_unchanged
+"""
+            result = subprocess.run(
+                ["bash", "-c", command], text=True, capture_output=True,
+                check=False)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_final_decision_revalidates_sealed_logs(self):
+        self.assertGreaterEqual(
+            self.source.count('validate_q2rtx_logs.py"'), 2)
+        self.assertIn('cmp -s -- "$run_dir/validation.json"', self.source)
+        self.assertIn('sha256sum -c "$run_dir/SHA256SUMS"', self.source)
+        self.assertIn('-print -quit >|"$linked_inventory"', self.source)
 
 
 if __name__ == "__main__":
