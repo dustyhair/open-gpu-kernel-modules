@@ -185,6 +185,19 @@ intermapRegisterDmaMapping
 
     pDmaMapping->gpuMask = gpuMask;
 
+#if defined(NV_SUNOS)
+    /* SmartOS publishes the ordinary owner before the first GPU update.  A
+     * later registration call is therefore a verification step, not another
+     * insertion.  Require the exact mapping and exact mask so a range match
+     * or an older transaction cannot authorize it. */
+    if (pDmaMapping->pRegistrationNode == NULL)
+    {
+        return intermapGetDmaMappingExact(pVirtualMemory, dmaOffset,
+                                          gpuMask) == pDmaMapping ?
+               NV_OK : NV_ERR_INVALID_STATE;
+    }
+#endif
+
     if (FLD_TEST_DRF(OS46, _FLAGS, _DMA_UNICAST_REUSE_ALLOC, _TRUE, pDmaMapping->Flags))
     {
         CLI_DMA_MAPPING_INFO *pDmaMappingFirst;

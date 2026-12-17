@@ -64,11 +64,23 @@ class FourPageWriteCombinedShape(unittest.TestCase):
             self.allocator_source, "dmaUpdateVASpace_GF100\n(")
         release = function_body(
             self.allocator_source, "dmaFreeMapping_GM107\n(")
+        gvas_map = function_body(
+            self.gvaspace_source, "gvaspaceMap_IMPL\n(")
 
-        self.assertIn("checkedDmaRetireRequired = NV_TRUE", allocate)
+        self.assertIn("gvaspaceBeginMapChecked(", allocate)
+        self.assertIn("gvaspaceEndMapChecked(", allocate)
+        self.assertIn("intermapRegisterDmaMapping(", allocate)
         self.assertLess(
-            allocate.index("checkedDmaRetireRequired = NV_TRUE"),
+            allocate.index("intermapRegisterDmaMapping("),
+            allocate.index("gvaspaceBeginMapChecked("))
+        self.assertLess(
+            allocate.index("gvaspaceBeginMapChecked("),
             allocate.index("status = dmaUpdateVASpace_HAL("))
+        self.assertIn("checkedVasLedgerPublished = NV_TRUE", gvas_map)
+        self.assertIn("checkedDmaRetireRequired = NV_TRUE", gvas_map)
+        self.assertLess(
+            gvas_map.index("checkedVasLedgerPublished = NV_TRUE"),
+            gvas_map.index("gvaspaceWalkUserCtxAcquire("))
         self.assertIn(
             "pCliMapInfo->pDmaMappingInfo->checkedDmaRetireRequired)\n"
             "        {", allocate)
@@ -76,8 +88,57 @@ class FourPageWriteCombinedShape(unittest.TestCase):
             "status = tlbStatus == NV_OK ? NV_OK : "
             "NV_ERR_STATE_IN_USE", update)
         self.assertIn("!pMapping->checkedVaReleased", release)
-        self.assertIn("status = vaspaceFree(pVAS, vaLo)", release)
-        self.assertIn("pMapping->checkedVaReleased = NV_TRUE", release)
+        self.assertIn("status = gvaspaceReleaseVaChecked(", release)
+        self.assertIn("&pMapping->checkedVaReleased", release)
+
+    def test_checked_map_owns_exact_ledger_before_retirement(self):
+        gvas_map = function_body(
+            self.gvaspace_source, "gvaspaceMap_IMPL\n(")
+        begin = function_body(
+            self.gvaspace_source, "gvaspaceBeginMapChecked\n(")
+        release = function_body(
+            self.gvaspace_source, "gvaspaceReleaseVaChecked\n(")
+        allocator_release = function_body(
+            self.allocator_source, "dmaFreeMapping_GM107\n(")
+
+        self.assertIn("pGVAS->pCheckedMapTransaction = pMap", begin)
+        self.assertIn("checkedVasLedgerPublished = NV_FALSE", begin)
+        self.assertIn("checkedDmaRetireRequired = NV_FALSE", begin)
+        self.assertLess(
+            gvas_map.index("checkedVasLedgerPublished = NV_TRUE"),
+            gvas_map.index("gvaspaceWalkUserCtxAcquire("))
+        self.assertIn("&& pCheckedMap == NULL", gvas_map)
+        unmap = function_body(
+            self.gvaspace_source, "gvaspaceUnmapLeafChecked\n(")
+        self.assertIn("! *pLedgerPublished".replace(" ", ""),
+                      unmap.replace(" ", ""))
+        self.assertIn("*pLedgerPublished = NV_FALSE", unmap)
+        self.assertIn("pVASBlock->pMapTree != NULL", release)
+        self.assertIn("&pMapping->checkedVaPtReleaseMask", allocator_release)
+        self.assertIn("gvaspaceInvalidateTlbChecked(", release)
+        self.assertIn("*pUncertain = NV_TRUE", release)
+
+    def test_checked_use_gate_scans_every_registration(self):
+        use_gate = function_body(self.source, "virtmemCheckUseChecked(")
+
+        self.assertIn("btreeEnumStart(", use_gate)
+        self.assertIn("btreeEnumNext(", use_gate)
+        self.assertIn("while (map != NULL)", use_gate)
+        self.assertIn("map->checkedPhase != VMM_PHASE_MAPPED", use_gate)
+        self.assertIn("map->checkedGenericTeardown", use_gate)
+
+    def test_generic_owner_rolls_back_before_release(self):
+        map_body = function_body(self.source, "virtmemMapTo_IMPL\n(")
+        rollback = function_body(
+            self.source, "static NV_STATUS _virtmemRollbackGenericChecked(")
+        unmap = function_body(self.source, "virtmemUnmapFrom_IMPL\n(")
+
+        self.assertEqual(
+            map_body.count("_virtmemRollbackGenericChecked("), 2)
+        self.assertIn("return dmaFreeMap(", rollback)
+        self.assertIn("checkedVasLedgerPublished", rollback)
+        self.assertIn("checkedPteWriteUncertain", rollback)
+        self.assertIn("!checked->checkedGenericTeardown", unmap)
 
     def test_final_offset_prefers_exact_registered_owner(self):
         lookup = function_body(
@@ -243,6 +304,8 @@ int main(void)
         generic_unmap = function_body(self.source, "virtmemUnmapFrom_IMPL\n(")
         allocate = function_body(
             self.allocator_source, "dmaAllocMapping_GM107\n(")
+        gvas_map = function_body(
+            self.gvaspace_source, "gvaspaceMap_IMPL\n(")
 
         self.assertIn("map->checkedKey = map->DmaOffset", fb_map)
         self.assertIn("map->checkedKey = map->DmaOffset", fixed_map)
@@ -250,14 +313,13 @@ int main(void)
         self.assertIn("map->checkedAddressSpace = ADDR_FBMEM", fb_map)
         self.assertIn("map->checkedAddressSpace = ADDR_SYSMEM", fixed_map)
         self.assertIn("map->checkedAddressSpace = ADDR_SYSMEM", local_map)
-        self.assertIn(
-            "pCliMapInfo->pDmaMappingInfo->checkedDmaRetireRequired = "
-            "NV_TRUE", allocate)
+        self.assertIn("gvaspaceBeginMapChecked(", allocate)
+        self.assertIn("checkedDmaRetireRequired = NV_TRUE", gvas_map)
         self.assertIn(
             "phase == VMM_PHASE_MAP_SENT || phase == VMM_PHASE_MAPPED ||\n"
             "        phase == VMM_PHASE_UNMAP_SENT", fb_unmap)
-        self.assertIn(
-            "map->checkedPhase == VMM_PHASE_MAPPED ?", use_gate)
+        self.assertIn("btreeEnumStart(", use_gate)
+        self.assertIn("map->checkedPhase != VMM_PHASE_MAPPED", use_gate)
         self.assertIn(
             "pDmaMappingInfo->checkedPhase = VMM_PHASE_UNMAP_SENT",
             generic_unmap)
@@ -413,6 +475,7 @@ typedef struct {
     NvU32 checkedPhase;
     NvU32 checkedAddressSpace;
     NvBool map40Experimental;
+    NvBool checkedGenericTeardown;
 } CLI_DMA_MAPPING_INFO;
 
 #define NV_FALSE 0
@@ -443,7 +506,7 @@ static void expect(const char *name, int actual, int wanted)
 int main(void)
 {
     MEMORY_DESCRIPTOR desc = {0x2000, NV_MEMORY_CACHED};
-    CLI_DMA_MAPPING_INFO map = {0, 0, 0x2000, 0, 0, NV_FALSE};
+    CLI_DMA_MAPPING_INFO map = {0, 0, 0x2000, 0, 0, NV_FALSE, NV_FALSE};
 
     expect("ordinary map", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 0);
@@ -474,6 +537,10 @@ int main(void)
     map.checkedAddressSpace = 0;
     expect("selected unknown address space", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 0);
+    map.checkedGenericTeardown = NV_TRUE;
+    expect("generic SmartOS owner", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 1);
+    map.checkedGenericTeardown = NV_FALSE;
     map.map40Experimental = NV_TRUE;
     expect("experimental", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 1);

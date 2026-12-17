@@ -182,7 +182,8 @@ _dmaCheckedPteTeardownShape(CLI_DMA_MAPPING_INFO *pMapping,
         pMapping->checkedLength == pMemDesc->Size &&
         (pMapping->checkedAddressSpace == ADDR_SYSMEM ||
          pMapping->checkedAddressSpace == ADDR_FBMEM);
-    return pMapping->map40Experimental || selectedMapping ||
+    return pMapping->checkedGenericTeardown ||
+        pMapping->map40Experimental || selectedMapping ||
         wcMapping || page4kMapping ||
         _dmaLocalSysFourPageWcTeardownShape(
             pMapping->Flags, pMapping->Flags2, pMapping->checkedLength,
@@ -1480,25 +1481,47 @@ dmaAllocMapping_GM107
         pDma = GPU_GET_DMA(pGpu);
 
 #if defined(NV_SUNOS)
+        NvBool bCheckedTransaction = NV_FALSE;
+        OBJGVASPACE *pCheckedGVAS = NULL;
         if (pCliMapInfo != NULL &&
             _dmaCheckedPteTeardownShape(
                 pCliMapInfo->pDmaMappingInfo, pLocals->pTempMemDesc,
                 pLocals->pageSize))
         {
-            OBJGVASPACE *pCheckedGVAS = dynamicCast(pVAS, OBJGVASPACE);
+            CLI_DMA_MAPPING_INFO *pCheckedMap =
+                pCliMapInfo->pDmaMappingInfo;
+
+            pCheckedGVAS = dynamicCast(pVAS, OBJGVASPACE);
 
             status = gvaspaceAdmitLeafChecked(pCheckedGVAS, pGpu,
                 pLocals->vaLo, pLocals->vaHi, pLocals->pageSize);
             if (status != NV_OK)
                 SLI_LOOP_BREAK;
-            pCliMapInfo->pDmaMappingInfo->DmaOffset =
-                pLocals->vaLo + pLocals->pageOffset;
-            pCliMapInfo->pDmaMappingInfo->mapPageSize = pLocals->pageSize;
-            pCliMapInfo->pDmaMappingInfo->checkedPteTeardown = NV_TRUE;
-            /* From this point onward any mapper error may follow a partial
-             * leaf publication.  Preserve ownership until checked teardown
-             * proves both PTE and VAS-ledger retirement. */
-            pCliMapInfo->pDmaMappingInfo->checkedDmaRetireRequired = NV_TRUE;
+            pCheckedMap->DmaOffset = pLocals->vaLo + pLocals->pageOffset;
+            pCheckedMap->mapPageSize = pLocals->pageSize;
+            pCheckedMap->checkedKey = pCheckedMap->DmaOffset;
+            pCheckedMap->checkedPteTeardown = NV_TRUE;
+
+            /* Ordinary SmartOS mappings reserve their exact CLI owner before
+             * gvaspaceMap can publish a ledger entry or a PTE.  Registration
+             * conflict therefore fails without touching GPU state, while any
+             * later map failure remains reachable for checked retirement. */
+            if (pCheckedMap->checkedGenericTeardown &&
+                !pCheckedMap->checkedCliRegistered)
+            {
+                status = intermapRegisterDmaMapping(
+                    RES_GET_CLIENT(pCliMapInfo->pVirtualMemory),
+                    pCliMapInfo->pVirtualMemory, pCheckedMap,
+                    pCheckedMap->DmaOffset, pCheckedMap->gpuMask);
+                if (status != NV_OK)
+                    SLI_LOOP_BREAK;
+                pCheckedMap->checkedCliRegistered = NV_TRUE;
+            }
+            status = gvaspaceBeginMapChecked(
+                pCheckedGVAS, pCheckedMap);
+            if (status != NV_OK)
+                SLI_LOOP_BREAK;
+            bCheckedTransaction = NV_TRUE;
         }
 #endif
 
@@ -1520,6 +1543,15 @@ dmaAllocMapping_GM107
                                       pLocals->deferInvalidate,
                                       NV_FALSE,
                                       pLocals->pageSize);
+#if defined(NV_SUNOS)
+        if (bCheckedTransaction)
+        {
+            NV_STATUS endStatus = gvaspaceEndMapChecked(
+                pCheckedGVAS, pCliMapInfo->pDmaMappingInfo);
+            if (status == NV_OK && endStatus != NV_OK)
+                status = endStatus;
+        }
+#endif
         if (NV_OK != status)
         {
             NV_PRINTF(LEVEL_ERROR,
@@ -1782,6 +1814,7 @@ dmaFreeMapping_GM107
                 {
                     status = gvaspaceUnmapLeafChecked(pGVAS, pGpu,
                         vaLo, vaHi, pageSize,
+                        &pMapping->checkedVasLedgerPublished,
                         &pMapping->checkedPteWriteComplete,
                         &pMapping->checkedVasLedgerRemoved,
                         &pMapping->checkedPteWriteUncertain);
@@ -1816,10 +1849,13 @@ dmaFreeMapping_GM107
                 if (!pVirtualMemory->bReserveVaOnAlloc &&
                     !pMapping->checkedVaReleased)
                 {
-                    status = vaspaceFree(pVAS, vaLo);
+                    status = gvaspaceReleaseVaChecked(pGVAS, pGpu, vaLo,
+                        &pMapping->checkedVaPtReleaseMask,
+                        &pMapping->checkedVaReleaseTlbInvalidated,
+                        &pMapping->checkedVaReleased,
+                        &pMapping->checkedVaReleaseUncertain);
                     if (status != NV_OK)
                         return status;
-                    pMapping->checkedVaReleased = NV_TRUE;
                 }
                 pMapping->checkedDmaRetireRequired = NV_FALSE;
             }

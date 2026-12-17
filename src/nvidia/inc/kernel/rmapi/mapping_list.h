@@ -71,10 +71,16 @@ struct _def_client_dma_mapping_info
     NvBool checkedPteTeardown;
     NvBool checkedPteWriteComplete;
     NvBool checkedPteWriteUncertain;
+    NvBool checkedVasLedgerPublished;
     NvBool checkedVasLedgerRemoved;
     NvBool checkedTlbInvalidated;
     NvBool checkedDmaRetireRequired;
+    NvU64 checkedVaPtReleaseMask;
+    NvBool checkedVaReleaseTlbInvalidated;
+    NvBool checkedVaReleaseUncertain;
     NvBool checkedVaReleased;
+    NvBool checkedGenericTeardown;
+    NvBool checkedCliRegistered;
     void *checkedOwnerToken;
 #endif
     NvU64                 DmaOffset;

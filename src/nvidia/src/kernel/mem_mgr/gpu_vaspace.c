@@ -486,6 +486,7 @@ gvaspaceConstruct__IMPL
     pGVAS->flags = flags;
 #if defined(NV_SUNOS)
     pGVAS->uvmRevoked = 0;
+    pGVAS->pCheckedMapTransaction = NULL;
 #endif
 
     if (flags & VASPACE_FLAGS_ENABLE_FAULTING)
@@ -2011,6 +2012,10 @@ gvaspaceMap_IMPL
     GVAS_BLOCK       *pVASBlock = NULL;
     NvU64             pageSize  = mmuFmtLevelPageSize(pTarget->pLevelFmt);
     MMU_WALK_USER_CTX userCtx   = {0};
+#if defined(NV_SUNOS)
+    CLI_DMA_MAPPING_INFO *pCheckedMap =
+        (CLI_DMA_MAPPING_INFO *)pGVAS->pCheckedMapTransaction;
+#endif
 
     // Enforce unicast.
     NV_ASSERT_OR_RETURN(!gpumgrGetBcEnabledStatus(pGpu), NV_ERR_INVALID_STATE);
@@ -2038,6 +2043,13 @@ gvaspaceMap_IMPL
         // Insert range into VAS block mapping tree.
         NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, _gvaspaceMappingInsert(pGVAS,
                               pGpu, pVASBlock, vaLo, vaHi, flags));
+#if defined(NV_SUNOS)
+        if (pCheckedMap != NULL)
+        {
+            pCheckedMap->checkedVasLedgerPublished = NV_TRUE;
+            pCheckedMap->checkedDmaRetireRequired = NV_TRUE;
+        }
+#endif
     }
 
     // Call MMU walker to map.
@@ -2050,7 +2062,11 @@ gvaspaceMap_IMPL
     NV_ASSERT_OR_GOTO(NV_OK == status, catch);
 
 catch:
-    if (NV_OK != status && (!flags.bRemap))
+    if (NV_OK != status && (!flags.bRemap)
+#if defined(NV_SUNOS)
+        && pCheckedMap == NULL
+#endif
+       )
     {
         _gvaspaceMappingRemove(pGVAS, pGpu, pVASBlock, vaLo, vaHi);
     }
@@ -2101,6 +2117,47 @@ gvaspaceUnmap_IMPL
 }
 
 #if defined(NV_SUNOS)
+NV_STATUS
+gvaspaceBeginMapChecked
+(
+    OBJGVASPACE *pGVAS,
+    void        *pTransaction
+)
+{
+    CLI_DMA_MAPPING_INFO *pMap = pTransaction;
+
+    if (pGVAS == NULL || pMap == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    if (!rmapiLockIsWriteOwner() || !rmGpuLockIsOwner())
+        return NV_ERR_INVALID_LOCK_STATE;
+    if (pGVAS->pCheckedMapTransaction != NULL)
+        return NV_ERR_STATE_IN_USE;
+
+    pMap->checkedVasLedgerPublished = NV_FALSE;
+    pMap->checkedVasLedgerRemoved = NV_FALSE;
+    pMap->checkedDmaRetireRequired = NV_FALSE;
+    pGVAS->pCheckedMapTransaction = pMap;
+    return NV_OK;
+}
+
+NV_STATUS
+gvaspaceEndMapChecked
+(
+    OBJGVASPACE *pGVAS,
+    void        *pTransaction
+)
+{
+    if (pGVAS == NULL || pTransaction == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    if (!rmapiLockIsWriteOwner() || !rmGpuLockIsOwner())
+        return NV_ERR_INVALID_LOCK_STATE;
+    if (pGVAS->pCheckedMapTransaction != pTransaction)
+        return NV_ERR_INVALID_STATE;
+
+    pGVAS->pCheckedMapTransaction = NULL;
+    return NV_OK;
+}
+
 /* Prove that one reserved range can later use the checked leaf teardown
  * before the first PTE is published. Allocation-level sparse state is
  * independent of the global VAS flag and must be rejected here. */
@@ -2151,6 +2208,7 @@ gvaspaceUnmapLeafChecked
     NvU64        vaLo,
     NvU64        vaHi,
     NvU64        pageSize,
+    NvBool      *pLedgerPublished,
     NvBool      *pPteComplete,
     NvBool      *pLedgerRemoved,
     NvBool      *pUncertain
@@ -2166,7 +2224,8 @@ gvaspaceUnmapLeafChecked
     NvU32 gpuMask;
     NV_STATUS status;
 
-    if (pGVAS == NULL || pGpu == NULL || pPteComplete == NULL ||
+    if (pGVAS == NULL || pGpu == NULL || pLedgerPublished == NULL ||
+        pPteComplete == NULL ||
         pLedgerRemoved == NULL || pUncertain == NULL || vaLo > vaHi ||
         vaHi == NV_U64_MAX || pageSize == 0 ||
         (pageSize & (pageSize - 1)) != 0 ||
@@ -2175,6 +2234,8 @@ gvaspaceUnmapLeafChecked
         return NV_ERR_INVALID_ARGUMENT;
     if (*pUncertain)
         return NV_ERR_STATE_IN_USE;
+    if (!*pLedgerPublished && !*pLedgerRemoved)
+        return NV_ERR_INVALID_STATE;
     if (!rmapiLockIsWriteOwner() || !rmGpuLockIsOwner())
         return NV_ERR_INVALID_LOCK_STATE;
     if (gpumgrGetBcEnabledStatus(pGpu) ||
@@ -2280,8 +2341,103 @@ gvaspaceUnmapLeafChecked
                                         vaLo, vaHi);
         if (status != NV_OK)
             return status;
+        *pLedgerPublished = NV_FALSE;
         *pLedgerRemoved = NV_TRUE;
     }
+    return NV_OK;
+}
+
+/* Release the dynamically allocated VA only after each destructive subphase
+ * has positively completed.  The ordinary vaspaceFree() path intentionally
+ * asserts rather than propagating several lower-layer failures; checked DMA
+ * retirement cannot use that convention because its owner must survive and
+ * retry (or fail closed) whenever hardware or heap state is uncertain. */
+NV_STATUS
+gvaspaceReleaseVaChecked
+(
+    OBJGVASPACE *pGVAS,
+    OBJGPU      *pGpu,
+    NvU64        vaLo,
+    NvU64       *pReleasedPageMask,
+    NvBool      *pTlbInvalidated,
+    NvBool      *pHeapFreed,
+    NvBool      *pUncertain
+)
+{
+    OBJVASPACE *pVAS;
+    EMEMBLOCK *pMemBlock;
+    GVAS_BLOCK *pVASBlock;
+    GVAS_GPU_STATE *pGpuState;
+    NvU64 pendingMask;
+    NvU32 pageShift;
+    NV_STATUS status;
+
+    if (pGVAS == NULL || pGpu == NULL || pReleasedPageMask == NULL ||
+        pTlbInvalidated == NULL || pHeapFreed == NULL || pUncertain == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    if (*pUncertain)
+        return NV_ERR_STATE_IN_USE;
+    if (*pHeapFreed)
+        return NV_OK;
+    if (!rmapiLockIsWriteOwner() || !rmGpuLockIsOwner())
+        return NV_ERR_INVALID_LOCK_STATE;
+
+    pVAS = staticCast(pGVAS, OBJVASPACE);
+    if (gpumgrGetBcEnabledStatus(pGpu) ||
+        pVAS->gpuMask != NVBIT(pGpu->gpuInstance))
+        return NV_ERR_NOT_SUPPORTED;
+    pMemBlock = pGVAS->pHeap->eheapGetBlock(pGVAS->pHeap, vaLo, 0);
+    if (pMemBlock == NULL || pMemBlock->begin != vaLo ||
+        pMemBlock->refCount != 1 || pMemBlock->pData == NULL)
+        return NV_ERR_INVALID_STATE;
+    pVASBlock = (GVAS_BLOCK *)pMemBlock->pData;
+    if (pVASBlock->pMapTree != NULL)
+        return NV_ERR_STATE_IN_USE;
+    pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
+    if (pGpuState == NULL || pGpuState->pFmt == NULL)
+        return NV_ERR_INVALID_STATE;
+
+    pendingMask = pVASBlock->pageSizeLockMask & ~*pReleasedPageMask;
+    FOR_EACH_INDEX_IN_MASK(64, pageShift, pendingMask)
+    {
+        const MMU_FMT_LEVEL *pLevelFmt =
+            mmuFmtFindLevelWithPageShift(pGpuState->pFmt->pRoot, pageShift);
+
+        if (pLevelFmt == NULL)
+            return NV_ERR_INVALID_STATE;
+        status = _gvaspaceReleaseUnreservedPTEs(pGVAS, pGpu,
+                                                pMemBlock->begin,
+                                                pMemBlock->end,
+                                                pLevelFmt);
+        if (status != NV_OK)
+            return status;
+        *pReleasedPageMask |= NVBIT64(pageShift);
+    }
+    FOR_EACH_INDEX_IN_MASK_END
+
+    if (!*pTlbInvalidated && !pVASBlock->flags.bSkipTlbInvalidateOnFree)
+    {
+        KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
+
+        kbusFlush_HAL(pGpu, pKernelBus,
+                      BUS_FLUSH_VIDEO_MEMORY | BUS_FLUSH_SYSTEM_MEMORY);
+        status = gvaspaceInvalidateTlbChecked(pGVAS, pGpu, PTE_DOWNGRADE);
+        if (status != NV_OK)
+            return status;
+        *pTlbInvalidated = NV_TRUE;
+    }
+    else if (pVASBlock->flags.bSkipTlbInvalidateOnFree)
+    {
+        *pTlbInvalidated = NV_TRUE;
+    }
+
+    status = pGVAS->pHeap->eheapFree(pGVAS->pHeap, pMemBlock->begin);
+    if (status != NV_OK)
+    {
+        *pUncertain = NV_TRUE;
+        return status;
+    }
+    *pHeapFreed = NV_TRUE;
     return NV_OK;
 }
 
@@ -5108,6 +5264,11 @@ _gvaspaceReleaseUnreservedPTEs
                 status = mmuWalkUnmap(userCtx.pGpuState->pWalk,
                                       piecewiseStart, piecewiseEnd);
                 NV_ASSERT(NV_OK == status);
+                if (status != NV_OK)
+                {
+                    gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
+                    return status;
+                }
             }
 
             // Release page level instances in the VA range.
@@ -5116,6 +5277,11 @@ _gvaspaceReleaseUnreservedPTEs
                                            piecewiseStart,
                                            piecewiseEnd);
             NV_ASSERT(NV_OK == status);
+            if (status != NV_OK)
+            {
+                gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
+                return status;
+            }
 
             piecewiseStart = piecewiseEnd + 1;
         }

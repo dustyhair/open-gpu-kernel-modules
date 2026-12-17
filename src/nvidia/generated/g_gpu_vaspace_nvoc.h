@@ -258,6 +258,7 @@ struct OBJGVASPACE {
     NvBool bIsExternallyOwned;
 #if defined(NV_SUNOS)
     volatile NvU32 uvmRevoked;
+    void *pCheckedMapTransaction;
 #endif
     MEMORY_DESCRIPTOR *pExternalPDB;
     NvBool bIsAtsEnabled;
