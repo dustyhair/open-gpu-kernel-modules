@@ -61,9 +61,21 @@ live_q2_pids()
     local -A seen=()
     pgrep_file=$(mktemp "$run_dir/.pgrep.XXXXXX") || return 70
     set +e
-    pgrep -f '[q]2rtx.exe' >"$pgrep_file" 2>&1
+    pgrep -f '[q]2rtx.exe' >|"$pgrep_file" 2>&1
     rc=$?
     set -e
+    if ! python3 - "$pgrep_file" <<'PY'
+from pathlib import Path
+import sys
+data = Path(sys.argv[1]).read_bytes()
+if b"\0" in data:
+    raise SystemExit(1)
+data.decode("ascii", errors="strict")
+PY
+    then
+        echo 'HOLD pgrep emitted non-text bytes' >&2
+        return 70
+    fi
     mapfile -t pids <"$pgrep_file"
     if (( rc == 1 )); then
         if (( ${#pids[@]} != 0 )); then
@@ -91,9 +103,21 @@ live_q2_pids()
         seen[$pid]=1
         ps_file=$(mktemp "$run_dir/.ps.$pid.XXXXXX") || return 70
         set +e
-        ps -p "$pid" -o stat= >"$ps_file" 2>&1
+        ps -p "$pid" -o stat= >|"$ps_file" 2>&1
         rc=$?
         set -e
+        if ! python3 - "$ps_file" <<'PY'
+from pathlib import Path
+import sys
+data = Path(sys.argv[1]).read_bytes()
+if b"\0" in data:
+    raise SystemExit(1)
+data.decode("ascii", errors="strict")
+PY
+        then
+            echo "HOLD ps emitted non-text bytes for pid $pid" >&2
+            return 70
+        fi
         mapfile -t states <"$ps_file"
         if (( rc != 0 )); then
             if (( rc == 1 )) && [[ ! -d /proc/$pid ]] &&
@@ -184,8 +208,8 @@ rc=$?
 set -e
 printf 'PROCESS_RC=%s\n' "$rc"
 
-[[ -f $console_log ]]
-[[ -f $proton_log ]]
+[[ -f $console_log && ! -L $console_log ]]
+[[ -f $proton_log && ! -L $proton_log ]]
 mv "$console_log" "$run_dir/q2rtx-console.log"
 for ((i = 0; i < 30; ++i)); do
     if ! live_after=$(live_q2_pids); then
@@ -211,6 +235,12 @@ grep -E '[0-9.]+ seconds \([0-9.]+ fps\)' \
     "$run_dir/q2rtx-console.log" >"$run_dir/timerefresh.txt"
 grep -F 'wineserver: using server-side synchronization.' \
     "$run_dir/steam-1089130.log" >"$run_dir/sync-proof.txt"
+
+if find "$run_dir" -maxdepth 1 \( -type l -o -type f -links +1 \) \
+        -print -quit | grep -q .; then
+    echo 'HOLD linked evidence entry' >&2
+    exit 5
+fi
 
 find "$run_dir" -maxdepth 1 -type f \
     ! -name harness.log ! -name SHA256SUMS -print0 | sort -z | \

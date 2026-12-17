@@ -19,6 +19,8 @@ FAULT = re.compile(
     r"VK_ERROR_DEVICE_LOST|device lost|fatal error", re.IGNORECASE)
 TIMESTAMP_PREFIX = re.compile(
     r"^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\]\s+")
+TIMESTAMP_TOKEN = re.compile(
+    r"\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\]\s*")
 TIMESTAMP = r"(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\]\s+)?"
 TIMEREFRESH = re.compile(
     TIMESTAMP +
@@ -47,14 +49,21 @@ def normalized(line: str) -> str:
     return re.sub(r"\s+", " ", line.strip())
 
 
+def semantic(content: str) -> str:
+    return normalized(TIMESTAMP_TOKEN.sub("", content))
+
+
 def validate(console: str, proton: str, process: str,
              requested_sync: str) -> dict:
     if requested_sync not in {"server", "esync"}:
         raise ValidationError("invalid requested synchronization")
     console_lines = console.splitlines()
+    console_semantic = semantic(console)
     marker_positions = []
     for marker in MARKERS:
         marker_normalized = normalized(marker)
+        if console_semantic.count(marker_normalized) != 1:
+            raise ValidationError(f"expected one semantic console marker: {marker}")
         candidates = [index for index, line in enumerate(console_lines)
                       if marker in payload(line) or
                       normalized(payload(line)) == marker_normalized]
@@ -67,7 +76,7 @@ def validate(console: str, proton: str, process: str,
         raise ValidationError("console markers are out of order")
     for name, content in (
             ("console", console), ("proton", proton), ("process", process)):
-        if FAULT.search(normalized(content)):
+        if FAULT.search(semantic(content)):
             raise ValidationError(f"graphics fault in {name} log")
 
     candidate_lines = [
@@ -101,7 +110,7 @@ def validate(console: str, proton: str, process: str,
     signals = []
     for source, content in (
             ("console", console), ("proton", proton), ("process", process)):
-        for match in SYNC_SIGNAL.finditer(normalized(content)):
+        for match in SYNC_SIGNAL.finditer(semantic(content)):
             signals.append((source, normalized(match.group(0))))
     if signals != [("proton", SERVER_SYNC)]:
         raise ValidationError(
@@ -110,7 +119,7 @@ def validate(console: str, proton: str, process: str,
         for source, content in (
                 ("console", console), ("proton", proton),
                 ("process", process)):
-            if LOW_FD_WARNING.search(normalized(content)):
+            if LOW_FD_WARNING.search(semantic(content)):
                 raise ValidationError(
                     f"ESYNC request retained the low-FD warning in {source}")
 

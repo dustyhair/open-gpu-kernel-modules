@@ -21,7 +21,8 @@ class Q2RtxRunner(unittest.TestCase):
         cls.inspect_function = cls.source[start:end]
 
     def run_inspection(self, *, pgrep_output="123456789", pgrep_rc=0,
-                       ps_output="Z", ps_rc=0, redirect_full=False):
+                       ps_output="Z", ps_rc=0, redirect_full=False,
+                       noclobber=False):
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)
             pgrep = temp_path / "pgrep"
@@ -35,6 +36,8 @@ class Q2RtxRunner(unittest.TestCase):
             pgrep.chmod(0o755)
             ps.chmod(0o755)
             command = f"run_dir={shlex.quote(str(temp_path))}\n"
+            if noclobber:
+                command += "set -o noclobber\n"
             command += self.inspect_function + "\n"
             command += "live_q2_pids"
             if redirect_full:
@@ -86,6 +89,21 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no-match with output", result.stderr)
 
+    def test_noclobber_does_not_bypass_inspection(self):
+        result = self.run_inspection(ps_output="S", noclobber=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "123456789\n")
+
+    def test_nul_suffix_in_pid_is_rejected(self):
+        result = self.run_inspection(pgrep_output=r"123456789\0bad")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pgrep emitted non-text bytes", result.stderr)
+
+    def test_nul_suffix_in_state_is_rejected(self):
+        result = self.run_inspection(ps_output=r"Z\0bad")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ps emitted non-text bytes", result.stderr)
+
     def test_explicit_ps_error_is_rejected_for_absent_pid(self):
         result = self.run_inspection(ps_output="inspection failed", ps_rc=2)
         self.assertNotEqual(result.returncode, 0)
@@ -105,6 +123,11 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertNotIn("$(seq", self.source)
         self.assertIn("for ((i = 0; i < 120; ++i))", self.source)
         self.assertIn("for ((i = 0; i < 60; ++i))", self.source)
+
+    def test_logs_and_manifest_reject_links(self):
+        self.assertIn("[[ -f $console_log && ! -L $console_log ]]", self.source)
+        self.assertIn("[[ -f $proton_log && ! -L $proton_log ]]", self.source)
+        self.assertIn("-type f -links +1", self.source)
 
 
 if __name__ == "__main__":

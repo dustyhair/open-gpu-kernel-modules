@@ -5,6 +5,7 @@ from copy import deepcopy
 import importlib.util
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
 
@@ -113,6 +114,22 @@ class QualificationVerifier(unittest.TestCase):
         with self.assertRaisesRegex(
                 VERIFY.VerificationError, "invalid JSON constant"):
             VERIFY.loads_strict('{"mean":NaN}')
+
+    def test_external_manifest_rejects_symlink_payload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            outside = root / "outside"
+            outside.write_bytes(b"payload")
+            evidence = root / "evidence"
+            evidence.mkdir()
+            (evidence / "payload").symlink_to(outside)
+            expected = VERIFY.digest(outside)
+            manifest = evidence / "SHA256SUMS"
+            manifest.write_text(
+                f"{expected}  payload\n", encoding="utf-8")
+            with self.assertRaisesRegex(
+                    VERIFY.VerificationError, "linked evidence"):
+                VERIFY.verify_manifest(manifest, evidence)
 
 
 if __name__ == "__main__":

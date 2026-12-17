@@ -69,6 +69,23 @@ class Q2RtxLogValidator(unittest.TestCase):
             VALIDATE.validate(
                 CONSOLE, PROTON, "ntsync:\n up and running.\n", "esync")
 
+    def test_timestamp_wrapped_signals_and_faults_are_rejected(self):
+        timestamp = "[2026-12-16 22:48] "
+        cases = (
+            ("proton", "ntsync:\n" + timestamp + "up and running."),
+            ("proton", "WARNING:\n" + timestamp +
+             "Low file descriptor limit"),
+            ("process", "fatal\n" + timestamp + "error"),
+            ("console", "device\n" + timestamp + "lost"),
+        )
+        for source, message in cases:
+            logs = {"console": CONSOLE, "proton": PROTON, "process": ""}
+            logs[source] += message + "\n"
+            with self.subTest(source=source, message=message), \
+                    self.assertRaises(VALIDATE.ValidationError):
+                VALIDATE.validate(logs["console"], logs["proton"],
+                                  logs["process"], "esync")
+
     def test_cross_line_required_server_signal_is_rejected(self):
         with self.assertRaisesRegex(
                 VALIDATE.ValidationError, "exact server synchronization"):
@@ -191,6 +208,13 @@ class Q2RtxLogValidator(unittest.TestCase):
     def test_extra_shutdown_with_internal_space_is_rejected(self):
         changed = CONSOLE.replace(
             "Outer Base\n", "Outer Base\n====  ShutdownGame ====\n")
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "ShutdownGame"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_extra_shutdown_split_across_lines_is_rejected(self):
+        changed = CONSOLE.replace(
+            "Outer Base\n", "Outer Base\n====\nShutdownGame ====\n")
         with self.assertRaisesRegex(
                 VALIDATE.ValidationError, "ShutdownGame"):
             VALIDATE.validate(changed, PROTON, "", "server")

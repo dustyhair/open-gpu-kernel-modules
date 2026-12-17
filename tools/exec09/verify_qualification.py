@@ -202,7 +202,10 @@ def verify_manifest(manifest: Path, base: Path, prefix: str = "") -> int:
         require(name not in seen, f"duplicate manifest path: {name}")
         seen.add(name)
         path = base / relative
-        require(path.is_file(), f"missing evidence file: {name}")
+        require(path.is_file() and not path.is_symlink(),
+                f"missing or linked evidence file: {name}")
+        require(path.stat().st_nlink == 1,
+                f"multiply linked evidence file: {name}")
         require(digest(path) == expected, f"evidence drift: {name}")
         count += 1
     require(count > 0, "empty evidence manifest")
@@ -325,6 +328,12 @@ def verify(repo: Path, contract: dict) -> None:
 def verify_external(q2rtx_dir: Path, sync_dir: Path) -> tuple[int, int]:
     q2_manifest = q2rtx_dir / "EVIDENCE.sha256"
     sync_manifest = sync_dir / "EVIDENCE.sha256"
+    require(q2_manifest.is_file() and not q2_manifest.is_symlink() and
+            q2_manifest.stat().st_nlink == 1,
+            "Q2RTX evidence manifest is linked")
+    require(sync_manifest.is_file() and not sync_manifest.is_symlink() and
+            sync_manifest.stat().st_nlink == 1,
+            "synchronization evidence manifest is linked")
     require(digest(q2_manifest) ==
             EXPECTED_EVIDENCE["q2rtx_evidence_manifest_sha256"],
             "Q2RTX evidence manifest drift")
