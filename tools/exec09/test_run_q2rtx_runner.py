@@ -73,6 +73,21 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertNotIn("exec > >(tee", self.source)
         self.assertIn('exec >"$run_dir/harness.log" 2>&1', self.source)
 
+    def test_process_log_inode_is_pinned_before_launch(self):
+        create = self.source.index('exec {process_write_fd}>"$process_log"')
+        launch = self.source.index("set +e\n(")
+        close = self.source.index('exec {process_write_fd}>&-')
+        inspect = self.source.index('[[ -f $process_log && ! -L $process_log ]]')
+        self.assertLess(create, launch)
+        self.assertLess(launch, close)
+        self.assertLess(close, inspect)
+        self.assertIn(') >&"$process_write_fd" 2>&1', self.source)
+        self.assertIn(
+            '[[ $(stat -c %h -- "$process_log") == 1 ]]', self.source)
+        self.assertIn(
+            '[[ $(stat -Lc \'%d:%i\' -- "$process_log") == '
+            '"$process_created_identity" ]]', self.source)
+
     def test_zombie_is_accepted_without_output(self):
         result = self.run_inspection(ps_output="  Z+  ")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -213,7 +228,7 @@ source_directories_unchanged
         self.assertIn('>"$run_dir/input-pins.sha256"', self.source)
         launch = self.source[
             self.source.index("set +e\n("):
-            self.source.index(") >\"$process_log\" 2>&1")]
+            self.source.index(") >&\"$process_write_fd\" 2>&1")]
         self.assertIn('cd "/proc/self/fd/$snapshot_game_fd"', launch)
         self.assertIn('LD_PRELOAD="$snapshot_shim"', launch)
         self.assertIn('"$snapshot_proton"', launch)
@@ -236,15 +251,47 @@ process_log={shlex.quote(str(process))}
 exec {{console_fd}}<"$console_log"
 exec {{proton_log_fd}}<"$proton_log"
 exec {{process_log_fd}}<"$process_log"
-console_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$console_fd")
-proton_log_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$proton_log_fd")
-process_log_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$process_log_fd")
+console_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$console_fd")
+proton_log_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$proton_log_fd")
+process_log_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$process_log_fd")
 console_digest=$(sha256sum "/proc/self/fd/$console_fd" | awk '{{print $1}}')
 proton_log_digest=$(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{{print $1}}')
 process_log_digest=$(sha256sum "/proc/self/fd/$process_log_fd" | awk '{{print $1}}')
 {self.source_evidence_function}
 source_evidence_unchanged
 printf fatalerror >"$console_log"
+source_evidence_unchanged
+"""
+            result = subprocess.run(
+                ["bash", "-c", command], text=True, capture_output=True,
+                check=False)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_new_source_hardlink_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            console = root / "console.log"
+            proton = root / "proton.log"
+            process = root / "process.log"
+            for path in (console, proton, process):
+                path.write_text("clean-data", encoding="ascii")
+            command = f"""
+set -e
+console_log={shlex.quote(str(console))}
+proton_log={shlex.quote(str(proton))}
+process_log={shlex.quote(str(process))}
+exec {{console_fd}}<"$console_log"
+exec {{proton_log_fd}}<"$proton_log"
+exec {{process_log_fd}}<"$process_log"
+console_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$console_fd")
+proton_log_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$proton_log_fd")
+process_log_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$process_log_fd")
+console_digest=$(sha256sum "/proc/self/fd/$console_fd" | awk '{{print $1}}')
+proton_log_digest=$(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{{print $1}}')
+process_log_digest=$(sha256sum "/proc/self/fd/$process_log_fd" | awk '{{print $1}}')
+{self.source_evidence_function}
+source_evidence_unchanged
+ln "$process_log" {shlex.quote(str(root / 'retained-process.log'))}
 source_evidence_unchanged
 """
             result = subprocess.run(

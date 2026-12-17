@@ -312,6 +312,12 @@ process_log=$raw_dir/process.log
 [[ ! -e $console_log ]]
 [[ ! -e $proton_log ]]
 [[ ! -e $process_log ]]
+# Create the process log as root before launch and keep the workload on this
+# exact inode.  Opening the pathname only after the workload exits would let a
+# player-owned directory rotation substitute a different log.
+umask 077
+exec {process_write_fd}>"$process_log"
+process_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$process_write_fd")
 if [[ $variant == A ]]; then
     nofile=65536
     sync_env=(PROTON_NO_ESYNC=1 PROTON_NO_FSYNC=1 WINEESYNC=0 WINEFSYNC=0)
@@ -358,8 +364,9 @@ set +e
         LD_LIBRARY_PATH=/opt/test/q2rtx-compat:/opt/test/nvidia-615.71.09-cuda:/opt/test/glx-force-direct/64:/opt/test/glx-force-direct/32:/opt/test/nvidia-615.71.09-compat32:/opt/custom/gfxzone/releases/1.0.0/gl:/usr/lib/x86_64-linux-gnu:/usr/lib/i386-linux-gnu:/opt/custom/gfxzone/releases/1.0.0/driver \
         "${sync_env[@]}" "$snapshot_proton" \
         waitforexitandrun "${game_args[@]}"
-) >"$process_log" 2>&1
+) >&"$process_write_fd" 2>&1
 rc=$?
+exec {process_write_fd}>&-
 set -e
 printf 'PROCESS_RC=%s\n' "$rc"
 
@@ -367,31 +374,34 @@ source_directories_unchanged
 snapshot_inputs_unchanged
 [[ -f $console_log && ! -L $console_log ]]
 [[ -f $proton_log && ! -L $proton_log ]]
+[[ -f $process_log && ! -L $process_log ]]
 [[ $(stat -c %h -- "$console_log") == 1 ]]
 [[ $(stat -c %h -- "$proton_log") == 1 ]]
+[[ $(stat -c %h -- "$process_log") == 1 ]]
+[[ $(stat -Lc '%d:%i' -- "$process_log") == "$process_created_identity" ]]
 exec {console_fd}<"$console_log"
 exec {proton_log_fd}<"$proton_log"
 exec {process_log_fd}<"$process_log"
-console_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$console_fd")
-proton_log_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$proton_log_fd")
-process_log_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$process_log_fd")
+console_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$console_fd")
+proton_log_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$proton_log_fd")
+process_log_identity=$(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$process_log_fd")
 console_digest=$(sha256sum "/proc/self/fd/$console_fd" | awk '{print $1}')
 proton_log_digest=$(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{print $1}')
 process_log_digest=$(sha256sum "/proc/self/fd/$process_log_fd" | awk '{print $1}')
 source_evidence_unchanged()
 {
     [[ -f $console_log && ! -L $console_log &&
-       $(stat -Lc '%d:%i:%s' -- "$console_log") == "$console_identity" &&
-       $(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$console_fd") == \
+       $(stat -Lc '%d:%i:%s:%h' -- "$console_log") == "$console_identity" &&
+       $(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$console_fd") == \
        "$console_identity" ]] || return 1
     [[ -f $proton_log && ! -L $proton_log &&
-       $(stat -Lc '%d:%i:%s' -- "$proton_log") == "$proton_log_identity" &&
-       $(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$proton_log_fd") == \
+       $(stat -Lc '%d:%i:%s:%h' -- "$proton_log") == "$proton_log_identity" &&
+       $(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$proton_log_fd") == \
        "$proton_log_identity" ]] || return 1
     [[ -f $process_log && ! -L $process_log &&
-       $(stat -Lc '%d:%i:%s' -- "$process_log") == \
+       $(stat -Lc '%d:%i:%s:%h' -- "$process_log") == \
        "$process_log_identity" &&
-       $(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$process_log_fd") == \
+       $(stat -Lc '%d:%i:%s:%h' -- "/proc/self/fd/$process_log_fd") == \
        "$process_log_identity" ]] || return 1
     [[ $(sha256sum "/proc/self/fd/$console_fd" | awk '{print $1}') == \
        "$console_digest" ]] || return 1
