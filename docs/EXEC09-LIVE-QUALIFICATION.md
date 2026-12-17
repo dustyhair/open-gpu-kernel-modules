@@ -2,7 +2,7 @@
 
 ## Productized milestone
 
-Commit `7ceeaacfa4240557cd875b9f223761a920603c47` contains the final exact
+Commit `a3171dcd386cea8ee2fe9e34bef5ead228fba236` contains the final exact
 four-page WC mapping admission. The retained live evidence proves that a
 SmartOS candidate on the physical RTX 2080 Ti ran the Windows x86-64 Quake II
 RTX 1.8.1 workload through the custom Proton 11 tool in an LX zone. It does
@@ -34,6 +34,8 @@ Run the offline release checks from the repository root:
 make -C kernel-illumos/tests/dma check
 python3 tools/exec09/verify_qualification.py
 python3 tools/exec09/test_verify_qualification.py
+python3 tools/exec09/test_validate_q2rtx_logs.py
+python3 tools/exec09/test_run_q2rtx_runner.py
 bash -n tools/exec09/run_q2rtx_sync_ab.sh
 ```
 
@@ -77,8 +79,10 @@ After evidence collection, a release operator must reconcile exited Wine and
 Q2RTX tasks, restore all six experimental LX gates to zero, stop the task Xorg,
 Openbox and session D-Bus processes, unmount and remove the synthetic PCI LOFS
 view, reboot the LX zone, verify normal `sysfs`, verify no Steam/Proton/Q2RTX
-process remains, and review host NVIDIA Xid evidence. The workload runner does
-not perform or attest those actions.
+process remains, and review host NVIDIA Xid evidence. If the session modified
+the Steam runtime, restore all three pinned originals; if it created a
+temporary `/dev/shm` mount, remove it. The workload runner does not perform or
+attest those recovery actions.
 
 ## Release discipline
 

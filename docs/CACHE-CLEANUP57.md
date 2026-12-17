@@ -16,6 +16,11 @@ leaves the teardown flag clear so an identical retry repeats the barrier. The
 exact four-page shape is also rejected for sparse VASes, where the allocator's
 ordinary sparse path does not implement this checked leaf teardown.
 
+Allocation-level sparse reservations are checked independently of the global
+VAS flag before publication. An unfinished checked leaf teardown also repeats
+channel admission on every `UNMAP_SENT` retry until its PTE write is complete;
+completed PTE and ledger phases remain durable and are not replayed.
+
 The regression test compiles the production predicates and rejects changed
 flags, lengths, cache types, offsets, descriptor sizes, page sizes, alignment,
 and overflow. The DMA failure-path helper was moved into a private

@@ -26,8 +26,8 @@ prefix=${EXEC09_PREFIX:-/home/player/q2rtx-proton-prefix}
 shim=${EXEC09_MEMFD_SHIM:-/opt/test/memfd-shim.so}
 game=$game_dir/q2rtx.exe
 game_dll=$game_dir/baseq2/gamex86_64.dll
+script_dir=$(cd "$(dirname "$0")" && pwd -P)
 run_id=$(printf '%02d-%s' "$ordinal" "$variant")
-run_dir=$output_dir/$run_id
 
 [[ $(id -u) == 0 ]]
 [[ -S /tmp/.X11-unix/X1 ]]
@@ -39,22 +39,101 @@ run_dir=$output_dir/$run_id
 [[ $(sha256sum "$shim" | awk '{print $1}') == bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 ]]
 
 [[ -d $output_dir ]]
+output_dir=$(cd "$output_dir" && pwd -P)
+run_dir=$output_dir/$run_id
 [[ ! -e $run_dir ]]
 mkdir -m 0755 "$run_dir"
 chown "$player:$player" "$run_dir"
-exec > >(tee "$run_dir/harness.log") 2>&1
+# Keep harness evidence on the synchronous write path.  An asynchronous tee
+# can fail after the shell has already printed RUN_PASS.
+exec >"$run_dir/harness.log" 2>&1
+
+exec 9>/run/exec09-q2rtx.lock
+if ! flock -n 9; then
+    echo 'HOLD another Q2RTX qualification owns the lock' >&2
+    exit 3
+fi
 
 live_q2_pids()
 {
-    local pid stat
-    while read -r pid; do
-        [[ -n $pid ]] || continue
-        stat=$(ps -p "$pid" -o stat= 2>/dev/null || true)
-        [[ $stat == Z* || -z $stat ]] || printf '%s\n' "$pid"
-    done < <(pgrep -f '[q]2rtx.exe' || true)
+    local pid stat rc pgrep_file ps_file diagnostic
+    local -a pids=() states=()
+    local -A seen=()
+    pgrep_file=$(mktemp "$run_dir/.pgrep.XXXXXX") || return 70
+    set +e
+    pgrep -f '[q]2rtx.exe' >"$pgrep_file" 2>&1
+    rc=$?
+    set -e
+    mapfile -t pids <"$pgrep_file"
+    if (( rc == 1 )); then
+        if (( ${#pids[@]} != 0 )); then
+            diagnostic=$(tr '\n' ' ' <"$pgrep_file")
+            echo "HOLD pgrep returned no-match with output: $diagnostic" >&2
+            return 70
+        fi
+        rm -f -- "$pgrep_file"
+        return 0
+    fi
+    if (( rc != 0 )); then
+        diagnostic=$(tr '\n' ' ' <"$pgrep_file")
+        echo "HOLD pgrep failed with $rc: $diagnostic" >&2
+        return 70
+    fi
+    if (( ${#pids[@]} == 0 )); then
+        echo 'HOLD pgrep returned success without a pid' >&2
+        return 70
+    fi
+    for pid in "${pids[@]}"; do
+        if [[ ! $pid =~ ^[1-9][0-9]*$ ]] || [[ -n ${seen[$pid]:-} ]]; then
+            echo "HOLD malformed or duplicate pgrep pid: $pid" >&2
+            return 70
+        fi
+        seen[$pid]=1
+        ps_file=$(mktemp "$run_dir/.ps.$pid.XXXXXX") || return 70
+        set +e
+        ps -p "$pid" -o stat= >"$ps_file" 2>&1
+        rc=$?
+        set -e
+        mapfile -t states <"$ps_file"
+        if (( rc != 0 )); then
+            if (( rc == 1 )) && [[ ! -d /proc/$pid ]] &&
+                (( ${#states[@]} == 0 )); then
+                rm -f -- "$ps_file"
+                continue
+            fi
+            diagnostic=$(tr '\n' ' ' <"$ps_file")
+            echo "HOLD ps failed for live pid $pid with $rc: $diagnostic" >&2
+            return 70
+        fi
+        if (( ${#states[@]} != 1 )); then
+            echo "HOLD multiline ps state for pid $pid" >&2
+            return 70
+        fi
+        stat=${states[0]}
+        stat=${stat#"${stat%%[![:space:]]*}"}
+        stat=${stat%"${stat##*[![:space:]]}"}
+        if [[ -z $stat || $stat == *[[:space:]]* ]]; then
+            echo "HOLD whitespace in ps state for pid $pid: $stat" >&2
+            return 70
+        fi
+        if [[ ! $stat =~ ^[DIRSTWXZIt](\<|N)?L?s?l?\+?$ ]]; then
+            echo "HOLD malformed ps state for pid $pid: $stat" >&2
+            return 70
+        fi
+        rm -f -- "$ps_file"
+        if [[ $stat != Z* ]] && ! printf '%s\n' "$pid"; then
+            echo "HOLD failed to record live pid $pid" >&2
+            return 70
+        fi
+    done
+    rm -f -- "$pgrep_file"
 }
 
-[[ -z $(live_q2_pids) ]] || { echo 'HOLD q2rtx already running' >&2; exit 3; }
+if ! live_before=$(live_q2_pids); then
+    echo 'HOLD unable to inspect Q2RTX processes' >&2
+    exit 3
+fi
+[[ -z $live_before ]] || { echo 'HOLD q2rtx already running' >&2; exit 3; }
 
 console_log=$game_dir/baseq2/logs/console.log
 proton_log=$run_dir/steam-1089130.log
@@ -76,9 +155,9 @@ game_args=(
     +set r_maxfps 0 +set flt_enable 1 +set pt_num_bounce_rays 1
     +set scr_fps 1 +map demo1
 )
-for _ in $(seq 1 120); do game_args+=(+wait); done
+for ((i = 0; i < 120; ++i)); do game_args+=(+wait); done
 game_args+=(+timerefresh)
-for _ in $(seq 1 60); do game_args+=(+wait); done
+for ((i = 0; i < 60; ++i)); do game_args+=(+wait); done
 game_args+=(+timerefresh +quit)
 
 set +e
@@ -103,47 +182,35 @@ set +e
 ) >"$run_dir/process.log" 2>&1
 rc=$?
 set -e
+printf 'PROCESS_RC=%s\n' "$rc"
 
 [[ -f $console_log ]]
 [[ -f $proton_log ]]
 mv "$console_log" "$run_dir/q2rtx-console.log"
-for _ in $(seq 1 30); do
-    [[ -z $(live_q2_pids) ]] && break
+for ((i = 0; i < 30; ++i)); do
+    if ! live_after=$(live_q2_pids); then
+        echo 'HOLD unable to inspect Q2RTX processes after run' >&2
+        exit 4
+    fi
+    [[ -z $live_after ]] && break
     sleep 1
 done
-live_q2_pids >"$run_dir/live-pids.txt"
+if ! live_q2_pids >"$run_dir/live-pids.txt"; then
+    echo 'HOLD final Q2RTX process inspection failed' >&2
+    exit 4
+fi
 [[ ! -s $run_dir/live-pids.txt ]] || { echo 'HOLD live process survived' >&2; exit 4; }
 [[ $rc == 0 ]]
-grep -F 'Using VK_KHR_ray_query' "$run_dir/q2rtx-console.log"
-grep -F 'FP16 support: yes' "$run_dir/q2rtx-console.log"
-grep -F 'Loaded game library from .\baseq2\gamex86_64.dll' \
-    "$run_dir/q2rtx-console.log"
-grep -F 'Outer Base' "$run_dir/q2rtx-console.log"
-grep -F '==== ShutdownGame ====' "$run_dir/q2rtx-console.log"
-if grep -Eqi 'VK_ERROR_DEVICE_LOST|device lost|fatal error' \
-        "$run_dir/q2rtx-console.log" "$run_dir/process.log"; then
-    echo 'HOLD graphics fault in run output' >&2
-    exit 5
-fi
-grep -E 'frames, +[0-9.]+ seconds: +[0-9.]+ fps|[0-9.]+ seconds \([0-9.]+ fps\)' \
+requested_sync=$([[ $variant == A ]] && echo server || echo esync)
+python3 "$script_dir/validate_q2rtx_logs.py" \
+    --console "$run_dir/q2rtx-console.log" \
+    --proton "$run_dir/steam-1089130.log" \
+    --process "$run_dir/process.log" \
+    --requested-sync "$requested_sync" >"$run_dir/validation.json"
+grep -E '[0-9.]+ seconds \([0-9.]+ fps\)' \
     "$run_dir/q2rtx-console.log" >"$run_dir/timerefresh.txt"
-[[ $(wc -l <"$run_dir/timerefresh.txt") -ge 2 ]]
-
-if [[ $variant == A ]]; then
-    grep -F 'wineserver: using server-side synchronization.' \
-        "$run_dir/steam-1089130.log"
-else
-    if grep -F 'WARNING: Low file descriptor limit' \
-            "$run_dir/steam-1089130.log"; then
-        echo 'HOLD ESYNC request retained the low-FD warning' >&2
-        exit 6
-    fi
-fi
 grep -F 'wineserver: using server-side synchronization.' \
     "$run_dir/steam-1089130.log" >"$run_dir/sync-proof.txt"
-printf 'REQUESTED_SYNC=%s\n' "$([[ $variant == A ]] && echo server || echo esync)"
-printf 'OBSERVED_SYNC=server\n'
-printf 'HOST_XID_CHECK=OUTSTANDING\n'
 
 find "$run_dir" -maxdepth 1 -type f \
     ! -name harness.log ! -name SHA256SUMS -print0 | sort -z | \

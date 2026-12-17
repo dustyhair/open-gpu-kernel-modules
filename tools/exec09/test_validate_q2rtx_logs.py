@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Adversarial tests for fresh Q2RTX observation validation."""
+
+import importlib.util
+from pathlib import Path
+import unittest
+
+
+MODULE_PATH = Path(__file__).with_name("validate_q2rtx_logs.py")
+SPEC = importlib.util.spec_from_file_location("validate_q2rtx_logs", MODULE_PATH)
+VALIDATE = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader is not None
+SPEC.loader.exec_module(VALIDATE)
+
+CONSOLE = r"""
+Using VK_KHR_ray_query
+FP16 support: yes
+Loaded game library from .\baseq2\gamex86_64.dll
+Outer Base
+0.728000 seconds (175.824158 fps)
+0.729000 seconds (175.582977 fps)
+==== ShutdownGame ====
+"""
+PROTON = "wineserver: using server-side synchronization.\n"
+
+
+class Q2RtxLogValidator(unittest.TestCase):
+    def test_exact_observation(self):
+        result = VALIDATE.validate(CONSOLE, PROTON, "", "esync")
+        self.assertEqual(result["observed_sync"], "server")
+        self.assertEqual(len(result["timerefresh"]), 2)
+
+    def test_additional_ntsync_signal_is_rejected(self):
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "ambiguous synchronization"):
+            VALIDATE.validate(
+                CONSOLE, PROTON + "ntsync: up and running.\n", "", "esync")
+
+    def test_trailing_space_ntsync_signal_is_rejected(self):
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "ambiguous synchronization"):
+            VALIDATE.validate(
+                CONSOLE, PROTON + "ntsync: up and running.   \n", "", "esync")
+
+    def test_fsync_signal_is_rejected(self):
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "ambiguous synchronization"):
+            VALIDATE.validate(
+                CONSOLE, PROTON + "fsync: up and running.\n", "", "esync")
+
+    def test_whitespace_obfuscated_sync_signals_are_rejected(self):
+        for signal in (
+                "fsync: up  and running.",
+                "esync : up and running.",
+                "ntsync:\tup\tand\trunning."):
+            with self.subTest(signal=signal), self.assertRaisesRegex(
+                    VALIDATE.ValidationError, "ambiguous synchronization"):
+                VALIDATE.validate(CONSOLE, PROTON + signal + "\n", "", "esync")
+
+    def test_process_ntsync_signal_is_rejected(self):
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "ambiguous synchronization"):
+            VALIDATE.validate(
+                CONSOLE, PROTON, "ntsync: up and running.\n", "esync")
+
+    def test_cross_line_ntsync_signal_is_rejected(self):
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "ambiguous synchronization"):
+            VALIDATE.validate(
+                CONSOLE, PROTON, "ntsync:\n up and running.\n", "esync")
+
+    def test_cross_line_required_server_signal_is_rejected(self):
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "exact server synchronization"):
+            VALIDATE.validate(
+                CONSOLE,
+                "wineserver: using server-side\n synchronization.\n",
+                "", "server")
+
+    def test_obfuscated_low_fd_warning_is_rejected(self):
+        warnings = (
+            "WARNING: Low  file descriptor limit",
+            "WARNING : Low file descriptor limit",
+            "WARNING:Low file descriptor limit",
+        )
+        for source in ("console", "proton", "process"):
+            for warning in warnings:
+                logs = {"console": CONSOLE, "proton": PROTON, "process": ""}
+                logs[source] += warning + "\n"
+                with self.subTest(source=source, warning=warning), \
+                        self.assertRaisesRegex(
+                            VALIDATE.ValidationError, "low-FD warning"):
+                    VALIDATE.validate(logs["console"], logs["proton"],
+                                      logs["process"], "esync")
+
+    def test_proton_device_loss_is_rejected(self):
+        with self.assertRaisesRegex(VALIDATE.ValidationError, "proton log"):
+            VALIDATE.validate(CONSOLE, PROTON + "VK_ERROR_DEVICE_LOST\n",
+                              "", "server")
+
+    def test_process_fatal_error_is_rejected(self):
+        with self.assertRaisesRegex(VALIDATE.ValidationError, "process log"):
+            VALIDATE.validate(CONSOLE, PROTON, "fatal error", "server")
+
+    def test_whitespace_obfuscated_faults_are_rejected(self):
+        for fault in ("fatal  error", "device\tlost"):
+            with self.subTest(fault=fault), self.assertRaisesRegex(
+                    VALIDATE.ValidationError, "process log"):
+                VALIDATE.validate(CONSOLE, PROTON, fault, "server")
+
+    def test_zero_fps_is_rejected(self):
+        changed = CONSOLE.replace("175.824158 fps", "0.000000 fps")
+        with self.assertRaisesRegex(VALIDATE.ValidationError, "positive"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_overflowing_fps_is_rejected(self):
+        huge = "9" * 400
+        changed = CONSOLE.replace("175.824158 fps", f"{huge} fps")
+        with self.assertRaisesRegex(VALIDATE.ValidationError, "finite"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_negative_elapsed_record_is_rejected(self):
+        changed = CONSOLE.replace("0.728000 seconds", "-0.728000 seconds")
+        with self.assertRaisesRegex(VALIDATE.ValidationError, "malformed"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_extra_negative_fps_record_is_rejected(self):
+        changed = CONSOLE.replace(
+            "==== ShutdownGame ====",
+            "0.500000 seconds (-1.000000 fps)\n==== ShutdownGame ====")
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "exactly two"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_extra_measurement_is_rejected(self):
+        changed = CONSOLE.replace(
+            "==== ShutdownGame ====",
+            "0.700000 seconds (180.000000 fps)\n==== ShutdownGame ====")
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "exactly two"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_truncated_measurement_is_rejected(self):
+        changed = CONSOLE.replace(
+            "==== ShutdownGame ====",
+            "0.900000 seconds (\n==== ShutdownGame ====")
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "exactly two"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_compact_malformed_measurement_is_rejected(self):
+        changed = CONSOLE.replace(
+            "==== ShutdownGame ====",
+            "0.500000seconds (-1.000000fps)\n==== ShutdownGame ====")
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "exactly two"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_arbitrary_bracket_prefix_is_rejected(self):
+        changed = CONSOLE.replace(
+            "0.728000 seconds", "[unrelated] 0.728000 seconds")
+        with self.assertRaisesRegex(VALIDATE.ValidationError, "malformed"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_missing_dll_marker_is_rejected(self):
+        changed = CONSOLE.replace(
+            r"Loaded game library from .\baseq2\gamex86_64.dll", "")
+        with self.assertRaisesRegex(VALIDATE.ValidationError, "game library"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_dll_backup_marker_is_rejected(self):
+        changed = CONSOLE.replace("gamex86_64.dll", "gamex86_64.dll.bak")
+        with self.assertRaisesRegex(VALIDATE.ValidationError, "game library"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_shutdown_before_measurements_is_rejected(self):
+        changed = CONSOLE.replace("==== ShutdownGame ====\n", "")
+        changed = changed.replace(
+            "0.728000 seconds (175.824158 fps)\n",
+            "==== ShutdownGame ====\n0.728000 seconds (175.824158 fps)\n")
+        with self.assertRaisesRegex(VALIDATE.ValidationError, "out of order"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_extra_shutdown_with_trailing_space_is_rejected(self):
+        changed = CONSOLE.replace(
+            "Outer Base\n", "Outer Base\n==== ShutdownGame ====   \n")
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "ShutdownGame"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+    def test_extra_shutdown_with_internal_space_is_rejected(self):
+        changed = CONSOLE.replace(
+            "Outer Base\n", "Outer Base\n====  ShutdownGame ====\n")
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "ShutdownGame"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
+
+if __name__ == "__main__":
+    unittest.main()

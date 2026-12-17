@@ -15,6 +15,8 @@ Verify the contract from the repository root:
 ```sh
 python3 tools/exec09/verify_qualification.py
 python3 tools/exec09/test_verify_qualification.py
+python3 tools/exec09/test_validate_q2rtx_logs.py
+python3 tools/exec09/test_run_q2rtx_runner.py
 ```
 
 That first command validates the immutable offline contract and reports
@@ -30,5 +32,8 @@ python3 tools/exec09/verify_qualification.py \
 enough for a qualified successor zone. It deliberately does not create or
 alter zones, LX gates, PCI views, Xorg, driver files, or game content. Those
 are separate deployment and recovery responsibilities. The runner requires a
-fresh per-run directory and absent source logs; it never overwrites an earlier
-run. Host Xid review and the recovery checklist remain separate evidence.
+fresh per-run directory and absent source logs, takes a host-wide workload
+lock, and never overwrites an earlier run. Its log validator rejects ambiguous
+synchronization signals, faults in any of the three logs, and nonpositive or
+extra measurements. Host Xid review and the recovery checklist remain
+separate evidence.

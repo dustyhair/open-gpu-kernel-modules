@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Validate one fresh Q2RTX/Proton observation without ambiguous matches."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+import re
+import sys
+
+
+class ValidationError(RuntimeError):
+    pass
+
+
+FAULT = re.compile(
+    r"VK_ERROR_DEVICE_LOST|device lost|fatal error", re.IGNORECASE)
+TIMESTAMP_PREFIX = re.compile(
+    r"^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\]\s+")
+TIMESTAMP = r"(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\]\s+)?"
+TIMEREFRESH = re.compile(
+    TIMESTAMP +
+    r"(?P<seconds>[0-9]+(?:\.[0-9]+)?) seconds "
+    r"\((?P<fps>[0-9]+(?:\.[0-9]+)?) fps\)")
+SYNC_SIGNAL = re.compile(
+    r"(?:wineserver\s*:\s*using\s+.*synchronization\.?|"
+    r"(?:e|f|nt)sync\s*:\s*.*up\s+and\s+running\.?)", re.IGNORECASE)
+SERVER_SYNC = "wineserver: using server-side synchronization."
+LOW_FD_WARNING = re.compile(
+    r"warning\s*:\s*low\s+file\s+descriptor\s+limit", re.IGNORECASE)
+MARKERS = (
+    "Using VK_KHR_ray_query",
+    "FP16 support: yes",
+    r"Loaded game library from .\baseq2\gamex86_64.dll",
+    "Outer Base",
+    "==== ShutdownGame ====",
+)
+
+
+def payload(line: str) -> str:
+    return TIMESTAMP_PREFIX.sub("", line)
+
+
+def normalized(line: str) -> str:
+    return re.sub(r"\s+", " ", line.strip())
+
+
+def validate(console: str, proton: str, process: str,
+             requested_sync: str) -> dict:
+    if requested_sync not in {"server", "esync"}:
+        raise ValidationError("invalid requested synchronization")
+    console_lines = console.splitlines()
+    marker_positions = []
+    for marker in MARKERS:
+        marker_normalized = normalized(marker)
+        candidates = [index for index, line in enumerate(console_lines)
+                      if marker in payload(line) or
+                      normalized(payload(line)) == marker_normalized]
+        matches = [index for index in candidates
+                   if payload(console_lines[index]) == marker]
+        if len(candidates) != 1 or len(matches) != 1:
+            raise ValidationError(f"expected one exact console marker: {marker}")
+        marker_positions.append(matches[0])
+    if marker_positions != sorted(marker_positions):
+        raise ValidationError("console markers are out of order")
+    for name, content in (
+            ("console", console), ("proton", proton), ("process", process)):
+        if FAULT.search(normalized(content)):
+            raise ValidationError(f"graphics fault in {name} log")
+
+    candidate_lines = [
+        (index, line) for index, line in enumerate(console_lines)
+        if re.search(r"seconds|fps", line, re.IGNORECASE)]
+    if len(candidate_lines) != 2:
+        raise ValidationError("expected exactly two timerefresh measurements")
+    measurements = []
+    measurement_positions = []
+    for index, line in candidate_lines:
+        match = TIMEREFRESH.fullmatch(line)
+        if match is None:
+            raise ValidationError("malformed timerefresh measurement")
+        seconds = float(match.group("seconds"))
+        fps = float(match.group("fps"))
+        if (not math.isfinite(seconds) or not math.isfinite(fps) or
+                seconds <= 0 or fps <= 0):
+            raise ValidationError("timerefresh values must be finite and positive")
+        measurement_positions.append(index)
+        measurements.append({"seconds": seconds, "fps": fps})
+    outer_base = marker_positions[3]
+    shutdown = marker_positions[4]
+    if not all(outer_base < index < shutdown
+               for index in measurement_positions):
+        raise ValidationError("timerefresh measurements are out of order")
+
+    exact_server_lines = [line for line in proton.splitlines()
+                          if line == SERVER_SYNC]
+    if len(exact_server_lines) != 1:
+        raise ValidationError("expected one exact server synchronization line")
+    signals = []
+    for source, content in (
+            ("console", console), ("proton", proton), ("process", process)):
+        for match in SYNC_SIGNAL.finditer(normalized(content)):
+            signals.append((source, normalized(match.group(0))))
+    if signals != [("proton", SERVER_SYNC)]:
+        raise ValidationError(
+            f"ambiguous synchronization evidence: {signals!r}")
+    if requested_sync == "esync":
+        for source, content in (
+                ("console", console), ("proton", proton),
+                ("process", process)):
+            if LOW_FD_WARNING.search(normalized(content)):
+                raise ValidationError(
+                    f"ESYNC request retained the low-FD warning in {source}")
+
+    return {
+        "requested_sync": requested_sync,
+        "observed_sync": "server",
+        "timerefresh": measurements,
+        "host_xid_check": "OUTSTANDING",
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--console", type=Path, required=True)
+    parser.add_argument("--proton", type=Path, required=True)
+    parser.add_argument("--process", type=Path, required=True)
+    parser.add_argument("--requested-sync", choices=("server", "esync"),
+                        required=True)
+    args = parser.parse_args()
+    try:
+        result = validate(
+            args.console.read_text(encoding="utf-8", errors="strict"),
+            args.proton.read_text(encoding="utf-8", errors="strict"),
+            args.process.read_text(encoding="utf-8", errors="strict"),
+            args.requested_sync)
+    except (OSError, UnicodeError, ValidationError) as error:
+        print(f"Q2RTX_EVIDENCE_HOLD: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

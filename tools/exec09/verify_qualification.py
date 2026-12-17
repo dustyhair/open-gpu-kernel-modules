@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -15,18 +16,34 @@ import sys
 
 SHA256 = re.compile(r"[0-9a-f]{64}")
 SCHEMA = "exec09-live-qualification/v1"
-EXPECTED_COMMIT = "7ceeaacfa4240557cd875b9f223761a920603c47"
+EXPECTED_COMMIT = "a3171dcd386cea8ee2fe9e34bef5ead228fba236"
 EXPECTED_SOURCE_FILES = {
     "kernel-illumos/nvidia/nvidia_dma.c":
         "177156efd33c337869c0f5874b0a19015ff5a03399153f99b4f75c5e00a74ede",
     "kernel-illumos/nvidia/nvidia_dma_abort_impl.h":
         "1670601219876b6e61e64dc2520f4770294388a039c16f0f8a5a817c03bdee58",
+    "kernel-illumos/tests/dma/Makefile":
+        "4b1de6983c756b2c764c04074115e6df2a81f44414ee51c129933f09f0fc65f8",
+    "kernel-illumos/tests/dma/test_unmap_alloc.c":
+        "8ee730598259861934159045b1f8d97ba7094d11d37b46a8302a426b2133f271",
     "kernel-illumos/tests/dma/test_vmm_four_page_wc.py":
-        "81c643d6013c5b4bb40e556e4f4947f7df1915cbb5c2b2c465177adde16cdf60",
+        "8b27db42806b5c5ac51c50f9ba8c022812ea1e25d1c1720ef95585a246359ab4",
+    "src/nvidia/inc/kernel/gpu/mem_mgr/gpu_vaspace.h":
+        "38852459ec07e775c5862659b88af9af2f4e99f82cdf01677ceaafade30e381c",
+    "src/nvidia/inc/kernel/gpu/mem_mgr/gpu_vaspace_checked.h":
+        "7008609c1e7464aee3d614c6c59bdf69fa5b52f28bf78ad096ceeabd01653a39",
+    "src/nvidia/inc/kernel/mem_mgr/gpu_vaspace.h":
+        "3085856e6e6fb971df0124a9a9de1c8de436eb79cfd97bc2f587cad1933de5d9",
+    "src/nvidia/inc/kernel/rmapi/mapping_list.h":
+        "adfafd7111fd009bb908eff3a5c855d62f07ce4c7734d459915b006cf89ea37a",
     "src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c":
-        "b4dff0335828083ceccf21014ca907dda1d752fd55d8aa3070a0b2578c7867a0",
+        "9d13b5b82f95c0685c71b3fb885fec0d7cc048797768cadd0891fb12643bfc67",
+    "src/nvidia/src/kernel/mem_mgr/gpu_vaspace.c":
+        "a2a84295f07956abf9c32afc89718d6f2bbe5d144c0625ea5df9f5c3ff22515f",
     "src/nvidia/src/kernel/mem_mgr/virtual_mem.c":
-        "a242a128ab779c749778d39373a63dabe2a4c19a22f13d93e31147edb77ab180",
+        "0af2fe1c92a8053a46d238afc75e90999be12c87a5ed7f6e617c9afb896fa61c",
+    "src/nvidia/src/libraries/resserv/src/rs_server.c":
+        "46199a1fd65bfd7a5c73d6a136cd880374b3f4a596fb861f1192701b8a9dacf1",
 }
 EXPECTED_ARTIFACTS = {
     "q2rtx.exe":
@@ -60,6 +77,45 @@ EXPECTED_RUNS = [
         "mean_fps": 175.7035675,
     },
 ]
+EXPECTED_MEASUREMENT_WINDOW = {
+    "start": "2026-12-16T22:46:37Z",
+    "final_reconciliation": "2026-12-16T22:49:38Z",
+}
+EXPECTED_PLATFORM = {
+    "host": "SmartOS",
+    "zone_brand": "lx",
+    "gpu": "NVIDIA GeForce RTX 2080 Ti",
+    "driver": "615.71.09",
+    "display": "Xorg :1",
+    "workload_resolution": "1280x720",
+}
+EXPECTED_MILESTONES = {
+    "windows_x86_64_game": True,
+    "proton_11": True,
+    "vulkan_ray_query": True,
+    "fp16": True,
+    "q2rtx_demo1_outer_base": True,
+    "manual_zombie_reconciliation": True,
+    "recovery_completed": True,
+    "nvidia_xid": False,
+    "vulkan_device_loss": False,
+}
+EXPECTED_RECOVERY = [
+    "Reconcile exited Wine and Q2RTX tasks; the 04-A harness initially reported HOLD before both game processes became zombies.",
+    "Restore all six experimental LX gates to zero.",
+    "Stop the task Xorg, Openbox, and session D-Bus processes.",
+    "Unmount the synthetic PCI LOFS view and remove its transient source.",
+    "Reboot the LX zone and verify that its normal sysfs mount returns.",
+    "Verify that no Steam, Proton, or Q2RTX process remains and review host NVIDIA Xid evidence.",
+    "If the Steam runtime files were modified, restore all three pinned originals and verify their hashes.",
+    "Remove the temporary /dev/shm mount when the workload session created one.",
+]
+EXPECTED_LIMITATIONS = [
+    "The result does not qualify PE32 Vulkan or OpenGL workloads.",
+    "The run did not qualify physical audio or persistent input handling.",
+    "ESYNC was not available and NTSYNC cannot run without a reviewed /dev/ntsync implementation.",
+    "The live evidence archives remain external to Git and must be retained by their recorded SHA-256 manifests.",
+]
 Q2_MANIFEST_PREFIX = (
     "open615-integration/steam-proton-20261213/"
     "exec09-proton-q2rtx-live-20261216/")
@@ -74,6 +130,44 @@ def require(condition: bool, message: str) -> None:
         raise VerificationError(message)
 
 
+def exact(actual, expected) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return (actual.keys() == expected.keys() and
+                all(exact(actual[key], value)
+                    for key, value in expected.items()))
+    if isinstance(expected, list):
+        return (len(actual) == len(expected) and
+                all(exact(left, right)
+                    for left, right in zip(actual, expected)))
+    return actual == expected
+
+
+def reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise VerificationError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def reject_json_constant(value: str):
+    raise VerificationError(f"invalid JSON constant: {value}")
+
+
+def loads_strict(content: str):
+    return json.loads(content, object_pairs_hook=reject_duplicate_keys,
+                      parse_constant=reject_json_constant)
+
+
+def git_environment() -> dict:
+    environment = os.environ.copy()
+    environment["GIT_NO_LAZY_FETCH"] = "1"
+    return environment
+
+
 def digest(path: Path) -> str:
     hasher = hashlib.sha256()
     with path.open("rb") as stream:
@@ -85,7 +179,8 @@ def digest(path: Path) -> str:
 def committed_digest(repo: Path, commit: str, relative: str) -> str:
     content = subprocess.run(
         ["git", "show", f"{commit}:{relative}"], cwd=repo, check=True,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=git_environment()).stdout
     return hashlib.sha256(content).hexdigest()
 
 
@@ -115,22 +210,45 @@ def verify_manifest(manifest: Path, base: Path, prefix: str = "") -> int:
 
 
 def verify(repo: Path, contract: dict) -> None:
+    require(set(contract) == {
+        "schema", "decision", "qualification_date",
+        "measurement_window_utc", "implementation", "platform",
+        "artifacts", "milestones", "performance", "evidence",
+        "recovery_obligations", "limitations"},
+        "top-level contract inventory differs from v1")
     require(contract.get("schema") == SCHEMA, "unknown schema")
     require(contract.get("decision") ==
             "OBSERVED_PASS_SOURCE_BINDING_UNPROVEN",
             "unexpected decision")
+    require(contract.get("qualification_date") == "2026-12-16",
+            "unexpected qualification date")
+    require(exact(contract.get("measurement_window_utc"),
+                  EXPECTED_MEASUREMENT_WINDOW),
+            "measurement window differs from v1")
 
     implementation = contract.get("implementation")
     require(isinstance(implementation, dict), "missing implementation")
     commit = implementation.get("commit", "")
     require(commit == EXPECTED_COMMIT, "unexpected implementation commit")
+    require(set(implementation) == {
+        "commit", "branch", "vendor_version",
+        "live_module_source_binding", "files"},
+        "implementation fields differ from v1")
+    require(implementation.get("branch") ==
+            "nvidia/rtx615-cache56-visibility",
+            "unexpected implementation branch")
+    require(implementation.get("vendor_version") == "615.71.09",
+            "unexpected vendor version")
+    require(implementation.get("live_module_source_binding") ==
+            "NOT_INDEPENDENTLY_PROVEN",
+            "source binding limitation is missing")
     subprocess.run(
         ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
         cwd=repo, check=True, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL)
+        stderr=subprocess.DEVNULL, env=git_environment())
 
     files = implementation.get("files")
-    require(files == EXPECTED_SOURCE_FILES,
+    require(exact(files, EXPECTED_SOURCE_FILES),
             "implementation inventory differs from v1")
     for relative, expected in sorted(files.items()):
         require(bool(SHA256.fullmatch(expected)),
@@ -142,26 +260,21 @@ def verify(repo: Path, contract: dict) -> None:
                 f"committed source drift: {relative}")
 
     artifacts = contract.get("artifacts")
-    require(artifacts == EXPECTED_ARTIFACTS,
+    require(exact(artifacts, EXPECTED_ARTIFACTS),
             "artifact inventory differs from v1")
     for name, expected in sorted(artifacts.items()):
         require(bool(SHA256.fullmatch(expected)),
                 f"invalid artifact digest: {name}")
 
-    milestones = contract.get("milestones", {})
-    for name in (
-            "windows_x86_64_game", "proton_11", "vulkan_ray_query",
-            "fp16", "q2rtx_demo1_outer_base",
-            "manual_zombie_reconciliation", "recovery_completed"):
-        require(milestones.get(name) is True, f"missing milestone: {name}")
-    require(milestones.get("nvidia_xid") is False,
-            "NVIDIA Xid must be absent")
-    require(milestones.get("vulkan_device_loss") is False,
-            "device loss must be absent")
+    require(exact(contract.get("platform"), EXPECTED_PLATFORM),
+            "platform observations differ from v1")
+    require(exact(contract.get("milestones"), EXPECTED_MILESTONES),
+            "milestone observations differ from v1")
 
     performance = contract.get("performance", {})
     runs = performance.get("runs")
-    require(runs == EXPECTED_RUNS, "performance observations differ from v1")
+    require(exact(runs, EXPECTED_RUNS),
+            "performance observations differ from v1")
     ids = set()
     for run in runs:
         run_id = run.get("id")
@@ -186,20 +299,27 @@ def verify(repo: Path, contract: dict) -> None:
             "contract must not claim an unobserved sync path")
     require(performance.get("esync_comparison_valid") is False,
             "ESYNC comparison must remain invalid")
+    require(set(performance) == {
+        "workload", "runs", "esync_comparison_valid", "reason"},
+        "performance fields differ from v1")
+    require(performance.get("workload") ==
+            "Quake II RTX 1.8.1 demo1, one bounce, ray queries, FP16, no DRS, vsync off",
+            "workload description differs from v1")
+    require(performance.get("reason") ==
+            "The installed Proton/Wine has no ESYNC path; both runs used server-side synchronization.",
+            "synchronization conclusion differs from v1")
 
     evidence = contract.get("evidence")
-    require(evidence == EXPECTED_EVIDENCE,
+    require(exact(evidence, EXPECTED_EVIDENCE),
             "evidence inventory differs from v1")
     for name, expected in sorted(evidence.items()):
         require(bool(SHA256.fullmatch(expected)),
                 f"invalid evidence digest: {name}")
 
-    limitations = contract.get("limitations")
-    require(isinstance(limitations, list) and len(limitations) >= 4,
-            "qualification limitations are incomplete")
-    recovery = contract.get("recovery_obligations")
-    require(isinstance(recovery, list) and len(recovery) == 6,
-            "recovery obligations are incomplete")
+    require(exact(contract.get("limitations"), EXPECTED_LIMITATIONS),
+            "qualification limitations differ from v1")
+    require(exact(contract.get("recovery_obligations"), EXPECTED_RECOVERY),
+            "recovery obligations differ from v1")
 
 
 def verify_external(q2rtx_dir: Path, sync_dir: Path) -> tuple[int, int]:
@@ -227,7 +347,7 @@ def main() -> int:
     parser.add_argument("--sync-evidence-dir", type=Path)
     args = parser.parse_args()
     try:
-        contract = json.loads(args.contract.read_text(encoding="utf-8"))
+        contract = loads_strict(args.contract.read_text(encoding="utf-8"))
         verify(args.repo.resolve(), contract)
         require((args.q2rtx_evidence_dir is None) ==
                 (args.sync_evidence_dir is None),

@@ -42,7 +42,7 @@ class QualificationVerifier(unittest.TestCase):
     def test_parent_commit_is_rejected(self):
         changed = deepcopy(CONTRACT)
         changed["implementation"]["commit"] = (
-            "6b64162ed094cb72847d7687b9c74362437240b1")
+            "ef0169d823eb60762838e6058efaf47a28406f80")
         with self.assertRaisesRegex(
                 VERIFY.VerificationError, "unexpected implementation commit"):
             VERIFY.verify(ROOT, changed)
@@ -74,6 +74,45 @@ class QualificationVerifier(unittest.TestCase):
         with self.assertRaisesRegex(
                 VERIFY.VerificationError, "inventory differs"):
             VERIFY.verify(ROOT, changed)
+
+    def test_false_source_binding_is_rejected(self):
+        changed = deepcopy(CONTRACT)
+        changed["implementation"]["live_module_source_binding"] = "PROVEN"
+        with self.assertRaisesRegex(
+                VERIFY.VerificationError, "binding limitation"):
+            VERIFY.verify(ROOT, changed)
+
+    def test_empty_recovery_obligations_are_rejected(self):
+        changed = deepcopy(CONTRACT)
+        changed["recovery_obligations"] = [""] * 8
+        with self.assertRaisesRegex(
+                VERIFY.VerificationError, "obligations differ"):
+            VERIFY.verify(ROOT, changed)
+
+    def test_empty_limitations_are_rejected(self):
+        changed = deepcopy(CONTRACT)
+        changed["limitations"] = [""] * 4
+        with self.assertRaisesRegex(
+                VERIFY.VerificationError, "limitations differ"):
+            VERIFY.verify(ROOT, changed)
+
+    def test_integer_milestones_are_rejected(self):
+        changed = deepcopy(CONTRACT)
+        changed["milestones"]["windows_x86_64_game"] = 1
+        changed["milestones"]["nvidia_xid"] = 0
+        with self.assertRaisesRegex(
+                VERIFY.VerificationError, "milestone observations"):
+            VERIFY.verify(ROOT, changed)
+
+    def test_duplicate_json_keys_are_rejected(self):
+        with self.assertRaisesRegex(
+                VERIFY.VerificationError, "duplicate JSON key"):
+            VERIFY.loads_strict('{"schema":"first","schema":"second"}')
+
+    def test_nonfinite_json_constants_are_rejected(self):
+        with self.assertRaisesRegex(
+                VERIFY.VerificationError, "invalid JSON constant"):
+            VERIFY.loads_strict('{"mean":NaN}')
 
 
 if __name__ == "__main__":
