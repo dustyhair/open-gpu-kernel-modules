@@ -454,9 +454,16 @@ process_collector_pid=$!
 kill -0 "$console_collector_pid"
 kill -0 "$proton_collector_pid"
 kill -0 "$process_collector_pid"
-exec {process_write_fd}>&"$process_guard_fd"
+# Reopen the already pinned FIFO inode with write-only access. Duplicating the
+# O_RDWR guard would let an untrusted workload consume its own diagnostics
+# before the trusted collector records them.
+exec {process_write_fd}>"/proc/self/fd/$process_guard_fd"
 [[ $(stat -Lc '%d:%i:%f:%h' -- "/proc/self/fd/$process_write_fd") == \
    "$process_endpoint_identity" ]]
+process_write_flags=$(awk '$1 == "flags:" { print $2 }' \
+    "/proc/self/fdinfo/$process_write_fd")
+[[ $process_write_flags =~ ^[0-7]+$ ]]
+(( (8#$process_write_flags & 3) == 1 ))
 exec {console_read_fd}<&- {proton_read_fd}<&- {process_read_fd}<&-
 exec {console_capture_fd}>&- {proton_capture_fd}>&- {process_capture_fd}>&-
 console_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$console_fd")

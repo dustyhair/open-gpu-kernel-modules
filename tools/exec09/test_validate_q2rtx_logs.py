@@ -149,6 +149,13 @@ class Q2RtxLogValidator(unittest.TestCase):
                 VALIDATE.ValidationError, "finite and positive"):
             VALIDATE.validate(changed, PROTON, "", "server")
 
+    def test_adjacent_split_map_record_is_rejected(self):
+        changed = CONSOLE.replace(
+            "loading demo1", "loading demo1\nload\ning demo2")
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "ambiguous split"):
+            VALIDATE.validate(changed, PROTON, "", "server")
+
     def test_conflicting_fp16_and_library_records_are_rejected(self):
         for record in (
                 "FP16 support: no",

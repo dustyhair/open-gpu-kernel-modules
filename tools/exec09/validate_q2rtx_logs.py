@@ -204,7 +204,10 @@ def validate(console: str, proton: str, process: str,
     identity_keys = {
         "engine version": r"engineversion:",
         "map spawn": r"spawnserver:",
-        "map loading": r"loading[a-z0-9_.-]+",
+        # Match the key without consuming its value. Otherwise adjacent
+        # `loading demo1` and split `load\ning demo2` records collapse into
+        # one greedy match after whitespace removal.
+        "map loading": r"loading(?=[a-z0-9_.-])",
         "Proton version": r"proton:",
         "Steam application ID": r"steamgameid:",
         "Proton command": r"command:",

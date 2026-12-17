@@ -84,7 +84,7 @@ class Q2RtxRunner(unittest.TestCase):
 
     def test_process_log_inode_is_pinned_before_launch(self):
         create = self.source.index(
-            'exec {process_write_fd}>&"$process_guard_fd"')
+            'exec {process_write_fd}>"/proc/self/fd/$process_guard_fd"')
         launch = self.source.index("set +e\n(")
         close = self.source.index('exec {process_write_fd}>&-')
         inspect = self.source.index('[[ -f $process_log && ! -L $process_log ]]')
@@ -326,7 +326,7 @@ exec {{guard}}<>{shlex.quote(str(endpoint))}
 exec {{reader}}<{shlex.quote(str(endpoint))}
 ( exec {{guard}}>&-; exec cat <&$reader >{shlex.quote(str(capture))} ) &
 collector=$!
-exec {{writer}}>&$guard
+exec {{writer}}>/proc/self/fd/$guard
 rm -- {shlex.quote(str(endpoint))}
 printf clean >{shlex.quote(str(endpoint))}
 printf 'fatal error\n' >&$writer
@@ -334,6 +334,42 @@ exec {{writer}}>&- {{guard}}>&- {{reader}}<&-
 wait "$collector"
 [[ $(cat {shlex.quote(str(capture))}) == 'fatal error' ]]
 [[ $(cat {shlex.quote(str(endpoint))}) == clean ]]
+"""
+            result = subprocess.run(
+                ["bash", "-c", command], text=True, capture_output=True,
+                timeout=2, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_process_fifo_writer_cannot_read_back_diagnostics(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            endpoint = root / "process.pipe"
+            capture = root / "capture"
+            command = f"""
+set -euo pipefail
+mkfifo {shlex.quote(str(endpoint))}
+exec {{guard}}<>{shlex.quote(str(endpoint))}
+exec {{reader}}<{shlex.quote(str(endpoint))}
+( exec {{guard}}>&-; exec cat <&$reader >{shlex.quote(str(capture))} ) &
+collector=$!
+exec {{writer}}>/proc/self/fd/$guard
+flags=$(awk '$1 == "flags:" {{ print $2 }}' /proc/self/fdinfo/$writer)
+(( (8#$flags & 3) == 1 ))
+WRITER_FD=$writer python3 - <<'PY'
+import errno
+import os
+fd = int(os.environ["WRITER_FD"])
+os.write(fd, b"VK_ERROR_DEVICE_LOST\\n")
+try:
+    os.read(fd, 1)
+except OSError as error:
+    assert error.errno == errno.EBADF
+else:
+    raise SystemExit("write-only FIFO was readable")
+PY
+exec {{writer}}>&- {{guard}}>&- {{reader}}<&-
+wait "$collector"
+[[ $(cat {shlex.quote(str(capture))}) == VK_ERROR_DEVICE_LOST ]]
 """
             result = subprocess.run(
                 ["bash", "-c", command], text=True, capture_output=True,
