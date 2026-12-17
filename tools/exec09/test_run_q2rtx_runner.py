@@ -427,6 +427,14 @@ wait "$collector"
             'mkfifo -m 0600 "$console_endpoint" "$proton_endpoint" '
             '"$process_endpoint"', self.source)
         self.assertIn(
+            'chown root:root "$console_endpoint" "$proton_endpoint" '
+            '"$process_endpoint"', self.source)
+        self.assertIn(
+            'chmod 0622 "$console_endpoint" "$proton_endpoint"',
+            self.source)
+        self.assertNotIn(
+            'chown "$player:$player" "$console_endpoint"', self.source)
+        self.assertIn(
             'chmod 0444 "$console_log" "$proton_log" "$process_log"',
             self.source)
         self.assertIn('check_log_writers.py', self.source)

@@ -391,17 +391,26 @@ for capture in "$console_log" "$proton_log" "$process_log"; do
     install -o root -g root -m 0600 /dev/null "$capture"
 done
 mkfifo -m 0600 "$console_endpoint" "$proton_endpoint" "$process_endpoint"
-chown "$player:$player" "$console_endpoint" "$proton_endpoint"
-console_endpoint_identity=$(stat -Lc '%d:%i:%f:%h' -- "$console_endpoint")
-proton_endpoint_identity=$(stat -Lc '%d:%i:%f:%h' -- "$proton_endpoint")
-process_endpoint_identity=$(stat -Lc '%d:%i:%f:%h' -- "$process_endpoint")
+chown root:root "$console_endpoint" "$proton_endpoint" "$process_endpoint"
+# Q2RTX and Proton may open their endpoints by pathname, but must never gain a
+# readable handle that can drain diagnostics before the trusted collectors.
+# Root retains read access; the player receives write-only access through the
+# non-owner permission bits.
+chmod 0622 "$console_endpoint" "$proton_endpoint"
+chmod 0600 "$process_endpoint"
+[[ $(stat -Lc '%u:%g:%a' -- "$console_endpoint") == 0:0:622 ]]
+[[ $(stat -Lc '%u:%g:%a' -- "$proton_endpoint") == 0:0:622 ]]
+[[ $(stat -Lc '%u:%g:%a' -- "$process_endpoint") == 0:0:600 ]]
+console_endpoint_identity=$(stat -Lc '%d:%i:%f:%h:%u:%g' -- "$console_endpoint")
+proton_endpoint_identity=$(stat -Lc '%d:%i:%f:%h:%u:%g' -- "$proton_endpoint")
+process_endpoint_identity=$(stat -Lc '%d:%i:%f:%h:%u:%g' -- "$process_endpoint")
 endpoints_unchanged()
 {
-    [[ $(stat -Lc '%d:%i:%f:%h' -- "$console_endpoint") == \
+    [[ $(stat -Lc '%d:%i:%f:%h:%u:%g' -- "$console_endpoint") == \
        "$console_endpoint_identity" ]] || return 1
-    [[ $(stat -Lc '%d:%i:%f:%h' -- "$proton_endpoint") == \
+    [[ $(stat -Lc '%d:%i:%f:%h:%u:%g' -- "$proton_endpoint") == \
        "$proton_endpoint_identity" ]] || return 1
-    [[ $(stat -Lc '%d:%i:%f:%h' -- "$process_endpoint") == \
+    [[ $(stat -Lc '%d:%i:%f:%h:%u:%g' -- "$process_endpoint") == \
        "$process_endpoint_identity" ]] || return 1
 }
 
@@ -415,11 +424,11 @@ exec {process_guard_fd}<>"$process_endpoint"
 exec {console_read_fd}<"$console_endpoint"
 exec {proton_read_fd}<"$proton_endpoint"
 exec {process_read_fd}<"$process_endpoint"
-[[ $(stat -Lc '%d:%i:%f:%h' -- "/proc/self/fd/$console_read_fd") == \
+[[ $(stat -Lc '%d:%i:%f:%h:%u:%g' -- "/proc/self/fd/$console_read_fd") == \
    "$console_endpoint_identity" ]]
-[[ $(stat -Lc '%d:%i:%f:%h' -- "/proc/self/fd/$proton_read_fd") == \
+[[ $(stat -Lc '%d:%i:%f:%h:%u:%g' -- "/proc/self/fd/$proton_read_fd") == \
    "$proton_endpoint_identity" ]]
-[[ $(stat -Lc '%d:%i:%f:%h' -- "/proc/self/fd/$process_read_fd") == \
+[[ $(stat -Lc '%d:%i:%f:%h:%u:%g' -- "/proc/self/fd/$process_read_fd") == \
    "$process_endpoint_identity" ]]
 exec {console_capture_fd}>"$console_log"
 exec {proton_capture_fd}>"$proton_log"
@@ -458,7 +467,7 @@ kill -0 "$process_collector_pid"
 # O_RDWR guard would let an untrusted workload consume its own diagnostics
 # before the trusted collector records them.
 exec {process_write_fd}>"/proc/self/fd/$process_guard_fd"
-[[ $(stat -Lc '%d:%i:%f:%h' -- "/proc/self/fd/$process_write_fd") == \
+[[ $(stat -Lc '%d:%i:%f:%h:%u:%g' -- "/proc/self/fd/$process_write_fd") == \
    "$process_endpoint_identity" ]]
 process_write_flags=$(awk '$1 == "flags:" { print $2 }' \
     "/proc/self/fdinfo/$process_write_fd")

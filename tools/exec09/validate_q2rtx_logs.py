@@ -207,7 +207,7 @@ def validate(console: str, proton: str, process: str,
         # Match the key without consuming its value. Otherwise adjacent
         # `loading demo1` and split `load\ning demo2` records collapse into
         # one greedy match after whitespace removal.
-        "map loading": r"loading(?=[a-z0-9_.-])",
+        "map loading": r"loading",
         "Proton version": r"proton:",
         "Steam application ID": r"steamgameid:",
         "Proton command": r"command:",

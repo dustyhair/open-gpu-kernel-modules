@@ -150,11 +150,16 @@ class Q2RtxLogValidator(unittest.TestCase):
             VALIDATE.validate(changed, PROTON, "", "server")
 
     def test_adjacent_split_map_record_is_rejected(self):
-        changed = CONSOLE.replace(
-            "loading demo1", "loading demo1\nload\ning demo2")
-        with self.assertRaisesRegex(
-                VALIDATE.ValidationError, "ambiguous split"):
-            VALIDATE.validate(changed, PROTON, "", "server")
+        for conflict in (
+                "load\ning demo2",
+                'load\ning "demo2"',
+                "load\ning /maps/demo2.bsp",
+                "load\ning *demo2"):
+            changed = CONSOLE.replace(
+                "loading demo1", f"loading demo1\n{conflict}")
+            with self.subTest(conflict=conflict), self.assertRaisesRegex(
+                    VALIDATE.ValidationError, "ambiguous split"):
+                VALIDATE.validate(changed, PROTON, "", "server")
 
     def test_conflicting_fp16_and_library_records_are_rejected(self):
         for record in (
