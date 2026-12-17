@@ -57,10 +57,16 @@ _mmuWalkPdeAcquire(const MMU_WALK *pWalk, const MMU_WALK_OP_PARAMS *pOpParams,
                    const NvU32 entryIndex, const NvU32 subLevel,
                    const NvU64 vaLo, const NvU64 vaHi,
                    MMU_WALK_LEVEL_INST *pSubLevelInsts[]);
-static void NV_NOINLINE
+static NV_STATUS NV_NOINLINE
 _mmuWalkPdeRelease(const MMU_WALK *pWalk, const MMU_WALK_OP_PARAMS *pOpParams,
                    MMU_WALK_LEVEL *pLevel, MMU_WALK_LEVEL_INST *pLevelInst,
                    const NvU32 entryIndex, const NvU64 entryVaLo);
+static NV_STATUS
+_mmuWalkCommitReleasedPde(const MMU_WALK *pWalk,
+                          MMU_WALK_LEVEL *pLevel,
+                          MMU_WALK_LEVEL_INST *pLevelInst,
+                          NvU32 entryIndex, MMU_ENTRY_STATE state,
+                          const MMU_WALK_MEMDESC *pSubMemDescs[]);
 static NV_STATUS NV_NOINLINE
 _mmuWalkResolveSubLevelConflicts(const MMU_WALK *pWalk, const MMU_WALK_OP_PARAMS *pOpParams,
                                  MMU_WALK_LEVEL *pLevel, MMU_WALK_LEVEL_INST *pSubLevelInsts[],
@@ -275,6 +281,7 @@ NV_STATUS mmuWalkProcessPdes
 {
     // Iterative MMU Walk
     NV_STATUS status = NV_OK;
+    NV_STATUS releaseStatus = NV_OK;
     const MMU_WALK_LEVEL *pLevelOrig = pLevel;
     NV_ASSERT_OR_RETURN(pOpParams != NULL, NV_ERR_INVALID_ARGUMENT);
 
@@ -552,12 +559,17 @@ cleanupIter:
                 // gcc is falsely reporting entryVaLo; entryVaLo is definitely initialized
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #endif
-                _mmuWalkPdeRelease(pWalk,
-                                   pOpParams,
-                                   pLevel,
-                                   pLevelInst,
-                                   entryIndex,
-                                   entryVaLo);
+                releaseStatus = _mmuWalkPdeRelease(pWalk,
+                                                   pOpParams,
+                                                   pLevel,
+                                                   pLevelInst,
+                                                   entryIndex,
+                                                   entryVaLo);
+                if (releaseStatus != NV_OK)
+                {
+                    status = releaseStatus;
+                    goto done;
+                }
 
 check_last_entry:
                 //
@@ -612,12 +624,14 @@ check_last_entry:
                     entryIndexFillEnd   = pLevel->iterInfo.entryIndexFillEnd;
                     pendingFillCount    = pLevel->iterInfo.pendingFillCount;
 
-                    _mmuWalkPdeRelease(pWalk,
-                                       pOpParams,
-                                       pLevel,
-                                       pLevelInst,
-                                       entryIndex,
-                                       pLevel->iterInfo.entryVaLo);
+                    releaseStatus = _mmuWalkPdeRelease(
+                        pWalk, pOpParams, pLevel, pLevelInst, entryIndex,
+                        pLevel->iterInfo.entryVaLo);
+                    if (releaseStatus != NV_OK)
+                    {
+                        status = releaseStatus;
+                        goto done;
+                    }
 
                     //
                     // If we're at the original level and entryIndex = entryIndexHi,
@@ -1415,7 +1429,41 @@ _mmuWalkPdeAcquire
  * Frees the sub levels of the PDE passed in if thier refcount is 0. It
  * also clears the PDE if both sublevels are released.
  */
-static void NV_NOINLINE
+static NV_STATUS
+_mmuWalkCommitReleasedPde
+(
+    const MMU_WALK       *pWalk,
+    MMU_WALK_LEVEL       *pLevel,
+    MMU_WALK_LEVEL_INST  *pLevelInst,
+    NvU32                 entryIndex,
+    MMU_ENTRY_STATE       state,
+    const MMU_WALK_MEMDESC *pSubMemDescs[]
+)
+{
+    NvU32 progress = 0;
+
+    switch (state)
+    {
+    case MMU_ENTRY_STATE_SPARSE:
+    case MMU_ENTRY_STATE_INVALID:
+        pWalk->pCb->FillEntries(pWalk->pUserCtx, pLevel->pFmt,
+                                pLevelInst->pMemDesc, entryIndex,
+                                entryIndex,
+                                state == MMU_ENTRY_STATE_SPARSE ?
+                                    MMU_WALK_FILL_SPARSE :
+                                    MMU_WALK_FILL_INVALID,
+                                &progress);
+        return progress == 1 ? NV_OK : NV_ERR_INVALID_STATE;
+    case MMU_ENTRY_STATE_IS_PDE:
+        return pWalk->pCb->UpdatePde(
+            pWalk->pUserCtx, pLevel->pFmt, pLevelInst->pMemDesc,
+            entryIndex, pSubMemDescs) ? NV_OK : NV_ERR_INVALID_STATE;
+    default:
+        return NV_ERR_INVALID_STATE;
+    }
+}
+
+static NV_STATUS NV_NOINLINE
 _mmuWalkPdeRelease
 (
     const MMU_WALK           *pWalk,
@@ -1503,36 +1551,18 @@ _mmuWalkPdeRelease
     //
     if (bChanged)
     {
-        NvBool bDone;
-        NvU32  progress = 0;
+        NV_STATUS status = _mmuWalkCommitReleasedPde(
+            pWalk, pLevel, pLevelInst, entryIndex, state, pSubMemDescs);
+        NV_ASSERT_OR_RETURN(status == NV_OK, status);
 
-        // Init the PDE attribs with the temp PDE which has the cleared sublevel
-        switch (state)
+        if (state == MMU_ENTRY_STATE_SPARSE ||
+            state == MMU_ENTRY_STATE_INVALID)
         {
-        case MMU_ENTRY_STATE_SPARSE:
-        case MMU_ENTRY_STATE_INVALID:
-            pWalk->pCb->FillEntries(pWalk->pUserCtx,
-                                    pLevel->pFmt,
-                                    pLevelInst->pMemDesc,
-                                    entryIndex,
-                                    entryIndex,
-                                    MMU_ENTRY_STATE_SPARSE == state ?
-                                        MMU_WALK_FILL_SPARSE : MMU_WALK_FILL_INVALID,
-                                    &progress);
-            NV_ASSERT_OR_RETURN_VOID(progress == 1);
             // Clear the hybrid flag since all sub-levels are now released.
             if (pLevelInst->pStateTracker[entryIndex].bHybrid)
             {
                 mmuWalkSetEntryHybrid(pLevelInst, entryIndex, NV_FALSE);
             }
-            break;
-        case MMU_ENTRY_STATE_IS_PDE:
-            bDone = pWalk->pCb->UpdatePde(pWalk->pUserCtx, pLevel->pFmt, pLevelInst->pMemDesc,
-                                          entryIndex, pSubMemDescs);
-            NV_ASSERT_OR_RETURN_VOID(bDone);
-            break;
-        default:
-            NV_ASSERT_OR_RETURN_VOID(0);
         }
 
         // Track new state of entry.
@@ -1550,6 +1580,8 @@ _mmuWalkPdeRelease
                                       pSubLevelInst);
         }
     }
+
+    return NV_OK;
 }
 
 static void

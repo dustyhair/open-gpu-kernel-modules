@@ -2779,7 +2779,7 @@ serverInterUnmapMapping
     status = clientInterUnmap(pClient, pMapperRef, pParams);
 
 done:
-    if (bPartialUnmap && status != NV_OK)
+    if (status != NV_OK)
     {
         if (pNewMappingLeft != NULL)
         {
@@ -2799,7 +2799,8 @@ done:
             refDestroyInterMapping(pMapperRef, pNewMappingRight);
         }
 
-        // Add the original mapping back if we couldn't split it up
+        /* Failed full and partial unmaps retain the same RS owner.  The CLI
+         * and GPU state remain reachable for an exact retry. */
         NV_ASSERT_OK_OR_RETURN(refAddInterMapping(pMapping->pMapperRef,
                                                   pMapping->pMappableRef,
                                                   pMapping->dmaOffset,

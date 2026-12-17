@@ -1470,11 +1470,7 @@ NV_STATUS virtmemCheckUseChecked(RsResourceRef *ref)
             if ((map->checkedPhase != 0 &&
                  map->checkedPhase != VMM_PHASE_MAPPED) ||
                 (map->checkedGenericTeardown &&
-                 map->checkedDmaRetireRequired &&
-                 (map->checkedPteWriteComplete ||
-                  map->checkedVasLedgerRemoved ||
-                  map->checkedPteWriteUncertain ||
-                  map->checkedTlbInvalidated)))
+                 map->checkedDmaRetireRequired))
                 return NV_ERR_STATE_IN_USE;
             map = map->pNext;
         }
@@ -3067,25 +3063,31 @@ static NV_STATUS _virtmemMap40PublishFinal(VirtualMemory *vm,
     return NV_OK;
 }
 
-static NV_STATUS _virtmemRollbackGenericChecked(
+static NV_STATUS _virtmemRollbackMap40KernelFailure(
     OBJGPU *gpu, VirtMemAllocator *dma, OBJVASPACE *vas,
-    VirtualMemory *vm, CLI_DMA_MAPPING_INFO *map)
+    VirtualMemory *vm, CLI_DMA_MAPPING_INFO *map, NV_STATUS mapStatus)
 {
-    if (map == NULL || !map->checkedGenericTeardown ||
-        !map->checkedCliRegistered)
-        return NV_OK;
+    NV_STATUS rollbackStatus;
 
-    /* Registration precedes GPU publication.  A failure before the VAS
-     * ledger exists has nothing to retire; every later failure must complete
-     * the same checked PTE, ledger, TLB and VA phases as ordinary unmap. */
-    if (!map->checkedDmaRetireRequired &&
-        !map->checkedVasLedgerPublished &&
-        !map->checkedPteWriteComplete &&
-        !map->checkedPteWriteUncertain)
-        return NV_OK;
-
-    return dmaFreeMap(gpu, dma, vas, vm, map,
+    if (map == NULL || !map->map40Experimental ||
+        map->checkedPhase != VMM_PHASE_MAPPED)
+        return NV_ERR_INVALID_STATE;
+    map->checkedPhase = VMM_PHASE_UNMAP_SENT;
+    rollbackStatus = dmaFreeMap(gpu, dma, vas, vm, map,
         DRF_DEF(OS47, _FLAGS, _DEFER_TLB_INVALIDATION, _FALSE));
+    if (rollbackStatus != NV_OK)
+        return rollbackStatus;
+    map->checkedDmaRetireRequired = NV_FALSE;
+    map->checkedPhase = VMM_PHASE_REMOTE_UNMAPPED;
+    return mapStatus;
+}
+
+static NvBool _virtmemRejectCheckedPartialUnmap(
+    CLI_DMA_MAPPING_INFO *map, NvBool partial)
+{
+    return partial && map != NULL &&
+        (map->checkedPteTeardown || map->checkedPhase != 0 ||
+         map->checkedGenericTeardown);
 }
 
 static NV_STATUS _virtmemMap40DetachOwned(RsClient *client,
@@ -3274,16 +3276,10 @@ virtmemMapTo_IMPL
 
 #if defined(NV_SUNOS)
     pDmaMappingInfo->gpuMask = gpuMask;
-    if (!bMap40Experimental && !pMemory->bRpcAlloc)
-    {
-        /* Use the checked leaf retirement machinery for every native SmartOS
-         * mapping, without opting ordinary mappings into the specialized
-         * Map40/50a0 RS state machine. */
-        pDmaMappingInfo->checkedGenericTeardown = NV_TRUE;
-        pDmaMappingInfo->checkedLength = length;
-        pDmaMappingInfo->checkedMemory = pMemoryRef->hResource;
-        pDmaMappingInfo->checkedAddressSpace = tgtAddressSpace;
-    }
+    /* Generic mappings are deliberately not enrolled in checked teardown.
+     * The durable RS owner is prelinked only for the selected Map40/50a0
+     * transaction.  Enrolling an ordinary map here could preserve a CLI node
+     * after a failed GPU update without any RS record capable of retrying it. */
 #endif
 
     SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY | SLI_LOOP_FLAGS_IGNORE_REENTRANCY)
@@ -3441,17 +3437,6 @@ virtmemMapTo_IMPL
                     pDmaMappingInfo->checkedPhase =
                         pDmaMappingInfo->checkedDmaRetireRequired ?
                         VMM_PHASE_MAP_SENT : VMM_PHASE_PREPARED;
-                else if (pDmaMappingInfo->checkedCliRegistered)
-                {
-                    NV_STATUS rollbackStatus =
-                        _virtmemRollbackGenericChecked(pGpu, pDma, pVas,
-                            pVirtualMemory, pDmaMappingInfo);
-                    if (rollbackStatus != NV_OK)
-                    {
-                        *pDmaOffset = pDmaMappingInfo->DmaOffset;
-                        return rollbackStatus;
-                    }
-                }
 #endif
                 goto done;
             }
@@ -3501,7 +3486,15 @@ virtmemMapTo_IMPL
                                        &pDmaMappingInfo->KernelPriv);
 
                 if (status != NV_OK)
+                {
+#if defined(NV_SUNOS)
+                    if (bMap40Experimental && bDmaMappingRegistered)
+                        return _virtmemRollbackMap40KernelFailure(
+                            pGpu, pDma, pVas, pVirtualMemory,
+                            pDmaMappingInfo, status);
+#endif
                     goto done;
+                }
             }
 
             *pDmaOffset = pDmaMappingInfo->DmaOffset;
@@ -3541,17 +3534,6 @@ virtmemMapTo_IMPL
                     pDmaMappingInfo->checkedPhase =
                         pDmaMappingInfo->checkedDmaRetireRequired ?
                         VMM_PHASE_MAP_SENT : VMM_PHASE_PREPARED;
-                else if (pDmaMappingInfo->checkedCliRegistered)
-                {
-                    NV_STATUS rollbackStatus =
-                        _virtmemRollbackGenericChecked(pGpu, pDma, pVas,
-                            pVirtualMemory, pDmaMappingInfo);
-                    if (rollbackStatus != NV_OK)
-                    {
-                        *pDmaOffset = pDmaMappingInfo->DmaOffset;
-                        return rollbackStatus;
-                    }
-                }
 #endif
                 goto done;
             }
@@ -3592,7 +3574,15 @@ virtmemMapTo_IMPL
             {
                 status = _virtmemAllocKernelMapping(pGpu, pVas, pDmaMappingInfo, offset, length, pSrcMemory);
                 if (status != NV_OK)
+                {
+#if defined(NV_SUNOS)
+                    if (bMap40Experimental && bDmaMappingRegistered)
+                        return _virtmemRollbackMap40KernelFailure(
+                            pGpu, pDma, pVas, pVirtualMemory,
+                            pDmaMappingInfo, status);
+#endif
                     goto done;
+                }
             }
 
             *pDmaOffset = pDmaMappingInfo->DmaOffset;
@@ -3870,6 +3860,12 @@ virtmemUnmapFrom_IMPL
     NvBool bPartialUnmap = !bMap40ExperimentalUnmap &&
         (dmaOffset != pDmaMappingInfo->DmaOffset ||
          pParams->size != pDmaMappingInfo->pMemDesc->Size);
+#if defined(NV_SUNOS)
+    /* Checked records are transaction owners, not fragment templates.  A
+     * split would discard their exact key, descriptor and retirement state. */
+    if (_virtmemRejectCheckedPartialUnmap(pDmaMappingInfo, bPartialUnmap))
+        return NV_ERR_NOT_SUPPORTED;
+#endif
     NV_ASSERT_OR_RETURN(!bPartialUnmap || (gpuMask & (gpuMask - 1)) == 0, NV_ERR_INVALID_ARGUMENT);
     NV_ASSERT_OR_RETURN(!bPartialUnmap || !bIsIndirectPeer, NV_ERR_INVALID_ARGUMENT);
 

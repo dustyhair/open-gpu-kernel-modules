@@ -16,6 +16,8 @@ ALLOCATOR_SOURCE = ROOT / (
     "virt_mem_allocator_gm107.c")
 GVASPACE_SOURCE = ROOT / "src/nvidia/src/kernel/mem_mgr/gpu_vaspace.c"
 MAPPING_SOURCE = ROOT / "src/nvidia/src/kernel/rmapi/mapping_list.c"
+MMU_WALK_SOURCE = ROOT / "src/nvidia/src/libraries/mmu/mmu_walk.c"
+RS_SERVER_SOURCE = ROOT / "src/nvidia/src/libraries/resserv/src/rs_server.c"
 
 
 def function_body(source: str, signature: str) -> str:
@@ -39,6 +41,8 @@ class FourPageWriteCombinedShape(unittest.TestCase):
         cls.allocator_source = ALLOCATOR_SOURCE.read_text()
         cls.gvaspace_source = GVASPACE_SOURCE.read_text()
         cls.mapping_source = MAPPING_SOURCE.read_text()
+        cls.mmu_walk_source = MMU_WALK_SOURCE.read_text()
+        cls.rs_server_source = RS_SERVER_SOURCE.read_text()
 
     def test_tracking_node_precedes_gpu_publication(self):
         create = function_body(
@@ -69,10 +73,7 @@ class FourPageWriteCombinedShape(unittest.TestCase):
 
         self.assertIn("gvaspaceBeginMapChecked(", allocate)
         self.assertIn("gvaspaceEndMapChecked(", allocate)
-        self.assertIn("intermapRegisterDmaMapping(", allocate)
-        self.assertLess(
-            allocate.index("intermapRegisterDmaMapping("),
-            allocate.index("gvaspaceBeginMapChecked("))
+        self.assertNotIn("intermapRegisterDmaMapping(", allocate)
         self.assertLess(
             allocate.index("gvaspaceBeginMapChecked("),
             allocate.index("status = dmaUpdateVASpace_HAL("))
@@ -127,18 +128,14 @@ class FourPageWriteCombinedShape(unittest.TestCase):
         self.assertIn("map->checkedPhase != VMM_PHASE_MAPPED", use_gate)
         self.assertIn("map->checkedGenericTeardown", use_gate)
 
-    def test_generic_owner_rolls_back_before_release(self):
+    def test_generic_checked_state_is_not_created_without_rs_owner(self):
         map_body = function_body(self.source, "virtmemMapTo_IMPL\n(")
-        rollback = function_body(
-            self.source, "static NV_STATUS _virtmemRollbackGenericChecked(")
-        unmap = function_body(self.source, "virtmemUnmapFrom_IMPL\n(")
+        allocate = function_body(
+            self.allocator_source, "dmaAllocMapping_GM107\n(")
 
-        self.assertEqual(
-            map_body.count("_virtmemRollbackGenericChecked("), 2)
-        self.assertIn("return dmaFreeMap(", rollback)
-        self.assertIn("checkedVasLedgerPublished", rollback)
-        self.assertIn("checkedPteWriteUncertain", rollback)
-        self.assertIn("!checked->checkedGenericTeardown", unmap)
+        self.assertNotIn("checkedGenericTeardown = NV_TRUE", map_body)
+        self.assertNotIn("checkedCliRegistered = NV_TRUE", allocate)
+        self.assertNotIn("_virtmemRollbackGenericChecked(", self.source)
 
     def test_final_offset_prefers_exact_registered_owner(self):
         lookup = function_body(
@@ -450,9 +447,6 @@ int main(void)
             subprocess.run([str(binary)], check=True)
 
     def test_checked_teardown_is_limited_to_supported_shapes(self):
-        four_page = function_body(
-            self.allocator_source,
-            "static NvBool\n_dmaLocalSysFourPageWcTeardownShape(")
         checked = function_body(
             self.allocator_source,
             "static NvBool\n_dmaCheckedPteTeardownShape(")
@@ -490,10 +484,8 @@ typedef struct {
 #define _KERNEL_MAPPING 2U
 #define _PAGE_SIZE 4U
 #define DRF_DEF(domain, field, selector, value) (selector)
-static NvU32 memdescGetCpuCacheAttrib(MEMORY_DESCRIPTOR *desc)
-{ return desc->cpuCache; }
 
-''' + four_page + '\n' + checked + r'''
+''' + checked + r'''
 
 static void expect(const char *name, int actual, int wanted)
 {
@@ -513,17 +505,17 @@ int main(void)
     map.checkedLength = desc.Size = 0x40000;
     desc.cpuCache = NV_MEMORY_WRITECOMBINED;
     expect("wc 256k", _dmaCheckedPteTeardownShape(
-        &map, &desc, RM_PAGE_SIZE), 1);
+        &map, &desc, RM_PAGE_SIZE), 0);
     map.Flags = _CACHE_SNOOP | _KERNEL_MAPPING | _PAGE_SIZE;
     map.checkedLength = desc.Size = RM_PAGE_SIZE;
     desc.cpuCache = NV_MEMORY_CACHED;
     expect("cached page", _dmaCheckedPteTeardownShape(
-        &map, &desc, RM_PAGE_SIZE), 1);
+        &map, &desc, RM_PAGE_SIZE), 0);
     map.Flags = _KERNEL_MAPPING | _PAGE_SIZE;
     map.checkedLength = desc.Size = DMA_LOCAL_SYS_FOUR_PAGE_WC_LENGTH;
     desc.cpuCache = NV_MEMORY_WRITECOMBINED;
     expect("four page wc", _dmaCheckedPteTeardownShape(
-        &map, &desc, RM_PAGE_SIZE), 1);
+        &map, &desc, RM_PAGE_SIZE), 0);
     map.Flags = 0x8000;
     expect("unsupported checked phase", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 0);
@@ -539,7 +531,7 @@ int main(void)
         &map, &desc, RM_PAGE_SIZE), 0);
     map.checkedGenericTeardown = NV_TRUE;
     expect("generic SmartOS owner", _dmaCheckedPteTeardownShape(
-        &map, &desc, RM_PAGE_SIZE), 1);
+        &map, &desc, RM_PAGE_SIZE), 0);
     map.checkedGenericTeardown = NV_FALSE;
     map.map40Experimental = NV_TRUE;
     expect("experimental", _dmaCheckedPteTeardownShape(
@@ -1210,6 +1202,8 @@ int main(void)
             map_body.count("VMM_PHASE_MAP_SENT : VMM_PHASE_PREPARED"), 2)
         self.assertEqual(
             map_body.count("NV_STATUS rollbackStatus = dmaFreeMap("), 2)
+        self.assertEqual(
+            map_body.count("_virtmemRollbackMap40KernelFailure("), 2)
         self.assertIn(
             "bMap40Experimental && bDmaMappingRegistered", map_body)
         self.assertIn(
@@ -1438,6 +1432,354 @@ int main(void)
             c_file.write_text(harness)
             subprocess.run(
                 ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_kernel_map_failure_uses_checked_retirement(self):
+        rollback = function_body(
+            self.source,
+            "static NV_STATUS _virtmemRollbackMap40KernelFailure(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef int NV_STATUS;
+typedef int NvBool;
+typedef struct { int unused; } OBJGPU;
+typedef struct { int unused; } VirtMemAllocator;
+typedef struct { int unused; } OBJVASPACE;
+typedef struct { int unused; } VirtualMemory;
+typedef struct {
+    NvBool map40Experimental;
+    uint32_t checkedPhase;
+    NvBool checkedDmaRetireRequired;
+} CLI_DMA_MAPPING_INFO;
+
+#define NV_OK 0
+#define NV_ERR_INVALID_STATE 7
+#define NV_ERR_TIMEOUT 8
+#define NV_FALSE 0
+#define NV_TRUE 1
+#define VMM_PHASE_MAPPED 4
+#define VMM_PHASE_UNMAP_SENT 5
+#define VMM_PHASE_REMOTE_UNMAPPED 6
+#define _FLAGS 0
+#define _DEFER_TLB_INVALIDATION 0
+#define _FALSE 0
+#define DRF_DEF(a, b, c, d) 0
+
+static NV_STATUS free_status;
+static unsigned free_calls;
+static NV_STATUS dmaFreeMap(OBJGPU *gpu, VirtMemAllocator *dma,
+    OBJVASPACE *vas, VirtualMemory *vm, CLI_DMA_MAPPING_INFO *map,
+    uint32_t flags)
+{
+    (void)gpu; (void)dma; (void)vas; (void)vm; (void)map; (void)flags;
+    ++free_calls;
+    return free_status;
+}
+
+''' + rollback + r'''
+
+static void expect(const char *name, unsigned long long got,
+    unsigned long long wanted)
+{
+    if (got != wanted) {
+        fprintf(stderr, "%s: got %llu wanted %llu\n", name, got, wanted);
+        exit(1);
+    }
+}
+
+int main(void)
+{
+    OBJGPU gpu = {0}; VirtMemAllocator dma = {0};
+    OBJVASPACE vas = {0}; VirtualMemory vm = {0};
+    CLI_DMA_MAPPING_INFO map = {NV_TRUE, VMM_PHASE_MAPPED, NV_TRUE};
+
+    free_status = NV_ERR_TIMEOUT;
+    expect("failed rollback", _virtmemRollbackMap40KernelFailure(
+        &gpu, &dma, &vas, &vm, &map, 99), NV_ERR_TIMEOUT);
+    expect("owner enters teardown", map.checkedPhase, VMM_PHASE_UNMAP_SENT);
+    expect("retirement retained", map.checkedDmaRetireRequired, NV_TRUE);
+    expect("one free", free_calls, 1);
+
+    map.checkedPhase = VMM_PHASE_MAPPED;
+    free_status = NV_OK;
+    expect("successful rollback reports map error",
+        _virtmemRollbackMap40KernelFailure(
+            &gpu, &dma, &vas, &vm, &map, 99), 99);
+    expect("retired phase", map.checkedPhase, VMM_PHASE_REMOTE_UNMAPPED);
+    expect("retirement cleared", map.checkedDmaRetireRequired, NV_FALSE);
+    expect("two frees", free_calls, 2);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "kernel_map_rollback.c"
+            binary = Path(temp) / "kernel_map_rollback"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+        map_body = function_body(self.source, "virtmemMapTo_IMPL\n(")
+        self.assertEqual(
+            map_body.count("_virtmemRollbackMap40KernelFailure("), 2)
+
+    def test_checked_partial_unmap_is_rejected_before_fragmentation(self):
+        reject = function_body(
+            self.source,
+            "static NvBool _virtmemRejectCheckedPartialUnmap(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef int NvBool;
+typedef struct {
+    NvBool checkedPteTeardown;
+    uint32_t checkedPhase;
+    NvBool checkedGenericTeardown;
+} CLI_DMA_MAPPING_INFO;
+''' + reject + r'''
+static void expect(const char *name, int got, int wanted)
+{
+    if (!!got != !!wanted) {
+        fprintf(stderr, "%s: got %d wanted %d\n", name, !!got, !!wanted);
+        exit(1);
+    }
+}
+int main(void)
+{
+    CLI_DMA_MAPPING_INFO map = {0};
+    expect("ordinary partial", _virtmemRejectCheckedPartialUnmap(&map, 1), 0);
+    map.checkedPteTeardown = 1;
+    expect("pte partial", _virtmemRejectCheckedPartialUnmap(&map, 1), 1);
+    expect("full checked", _virtmemRejectCheckedPartialUnmap(&map, 0), 0);
+    map.checkedPteTeardown = 0; map.checkedPhase = 4;
+    expect("phase partial", _virtmemRejectCheckedPartialUnmap(&map, 1), 1);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "checked_partial.c"
+            binary = Path(temp) / "checked_partial"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+        unmap = function_body(self.source, "virtmemUnmapFrom_IMPL\n(")
+        self.assertLess(
+            unmap.index("_virtmemRejectCheckedPartialUnmap("),
+            unmap.index("intermapCreateDmaMapping("))
+
+    def test_parent_pde_release_failure_is_propagated(self):
+        commit = function_body(
+            self.mmu_walk_source,
+            "static NV_STATUS\n_mmuWalkCommitReleasedPde\n(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef uint32_t NvU32;
+typedef int NV_STATUS;
+typedef int NvBool;
+typedef int MMU_ENTRY_STATE;
+typedef struct { int unused; } MMU_FMT_LEVEL;
+typedef struct { int unused; } MMU_WALK_MEMDESC;
+typedef struct { MMU_FMT_LEVEL *pFmt; } MMU_WALK_LEVEL;
+typedef struct { MMU_WALK_MEMDESC *pMemDesc; } MMU_WALK_LEVEL_INST;
+typedef struct {
+    void (*FillEntries)(void *, MMU_FMT_LEVEL *, MMU_WALK_MEMDESC *,
+        NvU32, NvU32, int, NvU32 *);
+    NvBool (*UpdatePde)(void *, MMU_FMT_LEVEL *, MMU_WALK_MEMDESC *,
+        NvU32, const MMU_WALK_MEMDESC **);
+} MMU_WALK_CALLBACKS;
+typedef struct { MMU_WALK_CALLBACKS *pCb; void *pUserCtx; } MMU_WALK;
+#define NV_OK 0
+#define NV_ERR_INVALID_STATE 9
+#define MMU_ENTRY_STATE_SPARSE 1
+#define MMU_ENTRY_STATE_INVALID 2
+#define MMU_ENTRY_STATE_IS_PDE 3
+#define MMU_WALK_FILL_SPARSE 4
+#define MMU_WALK_FILL_INVALID 5
+static NvU32 fill_progress;
+static NvBool update_done;
+static void fill(void *ctx, MMU_FMT_LEVEL *fmt, MMU_WALK_MEMDESC *desc,
+    NvU32 lo, NvU32 hi, int state, NvU32 *progress)
+{
+    (void)ctx; (void)fmt; (void)desc; (void)lo; (void)hi; (void)state;
+    *progress = fill_progress;
+}
+static NvBool update(void *ctx, MMU_FMT_LEVEL *fmt,
+    MMU_WALK_MEMDESC *desc, NvU32 index,
+    const MMU_WALK_MEMDESC **children)
+{
+    (void)ctx; (void)fmt; (void)desc; (void)index; (void)children;
+    return update_done;
+}
+''' + commit + r'''
+static void expect(const char *name, int got, int wanted)
+{
+    if (got != wanted) {
+        fprintf(stderr, "%s: got %d wanted %d\n", name, got, wanted);
+        exit(1);
+    }
+}
+int main(void)
+{
+    MMU_FMT_LEVEL fmt = {0}; MMU_WALK_MEMDESC desc = {0};
+    MMU_WALK_LEVEL level = {&fmt}; MMU_WALK_LEVEL_INST inst = {&desc};
+    MMU_WALK_CALLBACKS cb = {fill, update}; MMU_WALK walk = {&cb, NULL};
+    const MMU_WALK_MEMDESC *children[2] = {NULL, NULL};
+    fill_progress = 0;
+    expect("zero fill progress", _mmuWalkCommitReleasedPde(
+        &walk, &level, &inst, 0, MMU_ENTRY_STATE_INVALID, children),
+        NV_ERR_INVALID_STATE);
+    fill_progress = 1;
+    expect("fill complete", _mmuWalkCommitReleasedPde(
+        &walk, &level, &inst, 0, MMU_ENTRY_STATE_INVALID, children), NV_OK);
+    update_done = 0;
+    expect("PDE update refusal", _mmuWalkCommitReleasedPde(
+        &walk, &level, &inst, 0, MMU_ENTRY_STATE_IS_PDE, children),
+        NV_ERR_INVALID_STATE);
+    update_done = 1;
+    expect("PDE update complete", _mmuWalkCommitReleasedPde(
+        &walk, &level, &inst, 0, MMU_ENTRY_STATE_IS_PDE, children), NV_OK);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "checked_pde_release.c"
+            binary = Path(temp) / "checked_pde_release"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+        process = function_body(
+            self.mmu_walk_source, "NV_STATUS mmuWalkProcessPdes\n(")
+        self.assertEqual(process.count("releaseStatus = _mmuWalkPdeRelease"), 2)
+
+    def test_failed_full_rs_unmap_restores_original_owner(self):
+        unmap = function_body(
+            self.rs_server_source,
+            "static NV_STATUS\nserverInterUnmapMapping\n(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef uint64_t NvU64;
+typedef uint32_t NvU32;
+typedef int NvBool;
+typedef int NV_STATUS;
+typedef struct RsResourceRef RsResourceRef;
+typedef struct RsInterMapping RsInterMapping;
+typedef struct { NvU32 hClient; } RsClient;
+typedef struct { int count; } RsInterMappingMap;
+struct RsResourceRef {
+    NvU32 hResource;
+    int interMappingContextMap;
+};
+struct RsInterMapping {
+    RsResourceRef *pMapperRef;
+    RsResourceRef *pMappableRef;
+    RsResourceRef *pContextRef;
+    NvU64 dmaOffset;
+    NvU64 size;
+    NvU32 flags;
+    NvU32 flags2;
+    void *pMemDesc;
+};
+typedef struct {
+    NvU64 dmaOffset;
+    NvU64 size;
+    NvU32 hMappable;
+    void *pMemDesc;
+} RS_INTER_UNMAP_PARAMS;
+#define NV_OK 0
+#define NV_ERR_INVALID_STATE 7
+#define NV_TRUE 1
+#define NV_FALSE 0
+#define NV_ASSERT(x) do { if (!(x)) abort(); } while (0)
+#define NV_ASSERT_OK_OR_GOTO(st, expr, label) \
+    do { (st) = (expr); if ((st) != NV_OK) goto label; } while (0)
+#define NV_ASSERT_OK_OR_RETURN(expr) \
+    do { NV_STATUS s_ = (expr); if (s_ != NV_OK) return s_; } while (0)
+static NvBool owner_present;
+static unsigned destroy_calls;
+static NV_STATUS unmap_status;
+static RsInterMappingMap context_map = {1};
+static void refRemoveInterMapping(RsResourceRef *mapper,
+    RsInterMapping *mapping, NvBool keep)
+{ (void)mapper; (void)mapping; (void)keep; owner_present = NV_FALSE; }
+static NV_STATUS refCreateInterMapping(RsResourceRef *mapper,
+    RsInterMapping **mapping)
+{ (void)mapper; *mapping = NULL; return NV_ERR_INVALID_STATE; }
+static NV_STATUS refAddInterMapping(RsResourceRef *mapper,
+    RsResourceRef *mappable, NvU64 offset, RsResourceRef *context,
+    RsInterMapping *mapping)
+{
+    (void)mapper; (void)mappable; (void)offset; (void)context; (void)mapping;
+    owner_present = NV_TRUE; return NV_OK;
+}
+static void refDestroyInterMapping(RsResourceRef *mapper,
+    RsInterMapping *mapping)
+{ (void)mapper; (void)mapping; ++destroy_calls; }
+static NV_STATUS clientInterUnmap(RsClient *client, RsResourceRef *mapper,
+    RS_INTER_UNMAP_PARAMS *params)
+{ (void)client; (void)mapper; (void)params; return unmap_status; }
+static RsInterMappingMap *mapFind(void *map, NvU32 key)
+{ (void)map; (void)key; return &context_map; }
+static unsigned mapCount(RsInterMappingMap *map) { return map->count; }
+static void mapDestroy(RsInterMappingMap *map) { map->count = 0; }
+static void mapRemove(void *map, RsInterMappingMap *entry)
+{ (void)map; (void)entry; }
+''' + unmap + r'''
+static void expect(const char *name, int got, int wanted)
+{
+    if (got != wanted) {
+        fprintf(stderr, "%s: got %d wanted %d\n", name, got, wanted);
+        exit(1);
+    }
+}
+int main(void)
+{
+    RsClient client = {1};
+    RsResourceRef mapper = {2, 0};
+    RsResourceRef memory = {3, 0};
+    RsResourceRef context = {4, 0};
+    RsInterMapping mapping = {
+        &mapper, &memory, &context, 0x8000, 0x1000, 0, 0, (void *)1
+    };
+    RS_INTER_UNMAP_PARAMS params = {0x8000, 0x1000, 0, NULL};
+
+    owner_present = NV_TRUE; unmap_status = NV_ERR_INVALID_STATE;
+    expect("failed unmap", serverInterUnmapMapping(
+        &client, &mapper, &mapping, &params, NV_FALSE),
+        NV_ERR_INVALID_STATE);
+    expect("owner restored", owner_present, NV_TRUE);
+    expect("owner not destroyed", destroy_calls, 0);
+
+    context_map.count = 0; unmap_status = NV_OK;
+    expect("successful unmap", serverInterUnmapMapping(
+        &client, &mapper, &mapping, &params, NV_FALSE), NV_OK);
+    expect("owner removed", owner_present, NV_FALSE);
+    expect("owner destroyed", destroy_calls, 1);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "rs_unmap_restore.c"
+            binary = Path(temp) / "rs_unmap_restore"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-Wno-unused-parameter",
                  str(c_file), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 

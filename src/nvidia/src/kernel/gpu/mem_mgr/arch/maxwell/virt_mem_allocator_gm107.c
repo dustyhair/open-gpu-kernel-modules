@@ -158,36 +158,17 @@ _dmaCheckedPteTeardownShape(CLI_DMA_MAPPING_INFO *pMapping,
                             MEMORY_DESCRIPTOR *pMemDesc,
                             NvU64 pageSize)
 {
-    NvU32 cacheFlags = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
-    NvU32 kernelFlags = DRF_DEF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE);
-    NvU32 page4kFlags = DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
-    NvBool wcMapping;
-    NvBool page4kMapping;
     NvBool selectedMapping;
 
     if (pMapping == NULL || pMemDesc == NULL)
         return NV_FALSE;
-    wcMapping = pMapping->Flags == 0 && pMapping->Flags2 == 0 &&
-        pMapping->checkedLength == 0x40000 &&
-        pMemDesc->Size == pMapping->checkedLength &&
-        memdescGetCpuCacheAttrib(pMemDesc) == NV_MEMORY_WRITECOMBINED;
-    page4kMapping =
-        pMapping->Flags == (cacheFlags | kernelFlags | page4kFlags) &&
-        pMapping->Flags2 == 0 &&
-        pMapping->checkedLength == RM_PAGE_SIZE &&
-        pMemDesc->Size == RM_PAGE_SIZE &&
-        memdescGetCpuCacheAttrib(pMemDesc) == NV_MEMORY_CACHED;
     selectedMapping = pMapping->checkedPhase != 0 &&
         pMapping->checkedLength != 0 &&
         pMapping->checkedLength == pMemDesc->Size &&
         (pMapping->checkedAddressSpace == ADDR_SYSMEM ||
          pMapping->checkedAddressSpace == ADDR_FBMEM);
-    return pMapping->checkedGenericTeardown ||
-        pMapping->map40Experimental || selectedMapping ||
-        wcMapping || page4kMapping ||
-        _dmaLocalSysFourPageWcTeardownShape(
-            pMapping->Flags, pMapping->Flags2, pMapping->checkedLength,
-            pMemDesc->Size, pageSize, memdescGetCpuCacheAttrib(pMemDesc));
+    (void)pageSize;
+    return pMapping->map40Experimental || selectedMapping;
 }
 #endif
 // no trace output
@@ -1499,24 +1480,14 @@ dmaAllocMapping_GM107
                 SLI_LOOP_BREAK;
             pCheckedMap->DmaOffset = pLocals->vaLo + pLocals->pageOffset;
             pCheckedMap->mapPageSize = pLocals->pageSize;
-            pCheckedMap->checkedKey = pCheckedMap->DmaOffset;
+            /* Map40/50a0 is registered at a transaction-scoped pending key.
+             * DmaOffset is the selected GPU VA, but checkedKey must continue
+             * to identify the published CLI owner until RS moves both records
+             * as one transaction.  Ordinary checked mappings are registered
+             * directly at their selected VA. */
+            if (!pCheckedMap->map40Experimental)
+                pCheckedMap->checkedKey = pCheckedMap->DmaOffset;
             pCheckedMap->checkedPteTeardown = NV_TRUE;
-
-            /* Ordinary SmartOS mappings reserve their exact CLI owner before
-             * gvaspaceMap can publish a ledger entry or a PTE.  Registration
-             * conflict therefore fails without touching GPU state, while any
-             * later map failure remains reachable for checked retirement. */
-            if (pCheckedMap->checkedGenericTeardown &&
-                !pCheckedMap->checkedCliRegistered)
-            {
-                status = intermapRegisterDmaMapping(
-                    RES_GET_CLIENT(pCliMapInfo->pVirtualMemory),
-                    pCliMapInfo->pVirtualMemory, pCheckedMap,
-                    pCheckedMap->DmaOffset, pCheckedMap->gpuMask);
-                if (status != NV_OK)
-                    SLI_LOOP_BREAK;
-                pCheckedMap->checkedCliRegistered = NV_TRUE;
-            }
             status = gvaspaceBeginMapChecked(
                 pCheckedGVAS, pCheckedMap);
             if (status != NV_OK)
@@ -1881,7 +1852,9 @@ dmaFreeMapping_GM107
             if (status != NV_OK)
             {
                 NV_PRINTF(LEVEL_ERROR, "error updating VA space.\n");
-                vaspaceFree(pVAS, vaLo);
+                /* A failed invalidation can leave a PTE live.  Releasing the
+                 * VA here makes that state unreachable from the retained
+                 * CLI/RS mapping.  Preserve it for an exact unmap retry. */
                 return status;
             }
             }
