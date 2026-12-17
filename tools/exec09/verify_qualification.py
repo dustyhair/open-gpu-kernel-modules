@@ -216,7 +216,11 @@ def open_checked_directory(path: Path, label: str) -> tuple[Path, int, tuple[int
 
 def require_directory_identity(path: Path, identity: tuple[int, int],
                                label: str) -> None:
-    metadata = os.lstat(path)
+    # Rewalk the supplied spelling as well as checking the leaf.  Otherwise a
+    # replaced symlink ancestor can preserve the final inode while changing
+    # which path the caller actually named.
+    checked = checked_directory(path, label)
+    metadata = os.lstat(checked)
     require(stat.S_ISDIR(metadata.st_mode), f"{label} was replaced")
     require((metadata.st_dev, metadata.st_ino) == identity,
             f"{label} changed during verification")
@@ -241,8 +245,8 @@ def read_unlinked_file(path: Path, label: str) -> bytes:
         os.close(descriptor)
 
 
-def read_relative_unlinked_file(root_fd: int, relative: Path,
-                                label: str) -> bytes:
+def open_relative_unlinked_file(root_fd: int, relative: Path,
+                                label: str) -> int:
     require(not relative.is_absolute() and relative.parts and
             ".." not in relative.parts,
             f"unsafe {label}: {relative}")
@@ -261,17 +265,74 @@ def read_relative_unlinked_file(root_fd: int, relative: Path,
             metadata = os.fstat(descriptor)
             require(stat.S_ISREG(metadata.st_mode), f"{label} is not regular")
             require(metadata.st_nlink == 1, f"{label} is multiply linked")
-            chunks = []
-            while True:
-                chunk = os.read(descriptor, 1024 * 1024)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
+            return descriptor
+        except Exception:
             os.close(descriptor)
+            raise
     finally:
         os.close(directory_fd)
+
+
+def read_descriptor(descriptor: int) -> bytes:
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    chunks = []
+    while True:
+        chunk = os.read(descriptor, 1024 * 1024)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def read_relative_unlinked_file(root_fd: int, relative: Path,
+                                label: str) -> bytes:
+    descriptor = open_relative_unlinked_file(root_fd, relative, label)
+    try:
+        return read_descriptor(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def snapshot_relative_file(root_fd: int, relative: Path, label: str,
+                           expected: str) -> dict:
+    descriptor = open_relative_unlinked_file(root_fd, relative, label)
+    try:
+        metadata = os.fstat(descriptor)
+        identity = (
+            metadata.st_dev, metadata.st_ino, metadata.st_mode,
+            metadata.st_nlink, metadata.st_size, metadata.st_mtime_ns,
+            metadata.st_ctime_ns)
+        content = read_descriptor(descriptor)
+        require(hashlib.sha256(content).hexdigest() == expected,
+                f"{label} drift")
+        return {
+            "fd": descriptor, "relative": relative, "label": label,
+            "expected": expected, "identity": identity, "content": content,
+        }
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+def verify_file_snapshot(root_fd: int, snapshot: dict) -> None:
+    descriptor = snapshot["fd"]
+    metadata = os.fstat(descriptor)
+    identity = (
+        metadata.st_dev, metadata.st_ino, metadata.st_mode,
+        metadata.st_nlink, metadata.st_size, metadata.st_mtime_ns,
+        metadata.st_ctime_ns)
+    require(identity == snapshot["identity"],
+            f"{snapshot['label']} metadata changed")
+    require(hashlib.sha256(read_descriptor(descriptor)).hexdigest() ==
+            snapshot["expected"], f"{snapshot['label']} changed")
+    current = open_relative_unlinked_file(
+        root_fd, snapshot["relative"], snapshot["label"])
+    try:
+        current_metadata = os.fstat(current)
+        require((current_metadata.st_dev, current_metadata.st_ino) ==
+                identity[:2], f"{snapshot['label']} path changed")
+    finally:
+        os.close(current)
 
 
 def require_unlinked_path(base: Path, relative: Path, label: str) -> Path:
@@ -290,13 +351,9 @@ def committed_digest(repo: Path, commit: str, relative: str) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def verify_manifest(manifest: Path, base: Path, prefix: str = "",
-                    content: bytes | None = None,
-                    root_fd: int | None = None) -> int:
-    if content is None:
-        content = read_unlinked_file(manifest, "evidence manifest")
+def manifest_inventory(content: bytes, prefix: str = "") -> list[tuple[str, Path, str]]:
     seen = set()
-    count = 0
+    inventory = []
     for number, line in enumerate(
             content.decode("utf-8", errors="strict").splitlines(), 1):
         match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
@@ -311,6 +368,18 @@ def verify_manifest(manifest: Path, base: Path, prefix: str = "",
                 f"unsafe manifest path: {name}")
         require(name not in seen, f"duplicate manifest path: {name}")
         seen.add(name)
+        inventory.append((name, relative, expected))
+    require(inventory, "empty evidence manifest")
+    return inventory
+
+
+def verify_manifest(manifest: Path, base: Path, prefix: str = "",
+                    content: bytes | None = None,
+                    root_fd: int | None = None) -> int:
+    if content is None:
+        content = read_unlinked_file(manifest, "evidence manifest")
+    inventory = manifest_inventory(content, prefix)
+    for name, relative, expected in inventory:
         if root_fd is None:
             path = require_unlinked_path(base, relative, "evidence path")
             require(path.is_file(),
@@ -323,9 +392,7 @@ def verify_manifest(manifest: Path, base: Path, prefix: str = "",
                 root_fd, relative, f"evidence file {name}")
             actual = hashlib.sha256(payload).hexdigest()
         require(actual == expected, f"evidence drift: {name}")
-        count += 1
-    require(count > 0, "empty evidence manifest")
-    return count
+    return len(inventory)
 
 
 def verify(repo: Path, contract: dict) -> None:
@@ -443,48 +510,40 @@ def verify_external(q2rtx_dir: Path, sync_dir: Path) -> tuple[int, int]:
         q2rtx_dir, "Q2RTX evidence root")
     sync_dir, sync_fd, sync_identity = open_checked_directory(
         sync_dir, "synchronization evidence root")
-    q2_manifest = q2rtx_dir / "EVIDENCE.sha256"
-    sync_manifest = sync_dir / "EVIDENCE.sha256"
+    snapshots = []
     try:
-        q2_content = read_relative_unlinked_file(
-            q2_fd, Path("EVIDENCE.sha256"), "Q2RTX evidence manifest")
-        sync_content = read_relative_unlinked_file(
+        q2_manifest = snapshot_relative_file(
+            q2_fd, Path("EVIDENCE.sha256"), "Q2RTX evidence manifest",
+            EXPECTED_EVIDENCE["q2rtx_evidence_manifest_sha256"])
+        snapshots.append((q2_fd, q2_manifest))
+        sync_manifest = snapshot_relative_file(
             sync_fd, Path("EVIDENCE.sha256"),
-            "synchronization evidence manifest")
-        require(hashlib.sha256(q2_content).hexdigest() ==
-                EXPECTED_EVIDENCE["q2rtx_evidence_manifest_sha256"],
-                "Q2RTX evidence manifest drift")
-        require(hashlib.sha256(sync_content).hexdigest() ==
-                EXPECTED_EVIDENCE["sync_evidence_manifest_sha256"],
-                "synchronization evidence manifest drift")
-        q2_count = verify_manifest(
-            q2_manifest, q2rtx_dir, Q2_MANIFEST_PREFIX, q2_content, q2_fd)
-        sync_count = verify_manifest(
-            sync_manifest, sync_dir, content=sync_content, root_fd=sync_fd)
-        # Re-read every payload after both archives were checked.  A result is
-        # valid only if neither earlier archive changed during the later pass.
-        require(verify_manifest(
-            q2_manifest, q2rtx_dir, Q2_MANIFEST_PREFIX,
-            q2_content, q2_fd) == q2_count,
-            "Q2RTX evidence inventory changed")
-        require(verify_manifest(
-            sync_manifest, sync_dir, content=sync_content,
-            root_fd=sync_fd) == sync_count,
-            "synchronization evidence inventory changed")
-        require(read_relative_unlinked_file(
-            q2_fd, Path("EVIDENCE.sha256"),
-            "Q2RTX evidence manifest") == q2_content,
-            "Q2RTX evidence manifest changed during verification")
-        require(read_relative_unlinked_file(
-            sync_fd, Path("EVIDENCE.sha256"),
-            "synchronization evidence manifest") == sync_content,
-            "synchronization evidence manifest changed during verification")
+            "synchronization evidence manifest",
+            EXPECTED_EVIDENCE["sync_evidence_manifest_sha256"])
+        snapshots.append((sync_fd, sync_manifest))
+        q2_inventory = manifest_inventory(
+            q2_manifest["content"], Q2_MANIFEST_PREFIX)
+        sync_inventory = manifest_inventory(sync_manifest["content"])
+        # Keep every payload descriptor open until both archives are fully
+        # acquired.  The final pass checks the same objects and their current
+        # paths, closing the sequential reread window between archives.
+        for root_fd, inventory, archive in (
+                (q2_fd, q2_inventory, "Q2RTX"),
+                (sync_fd, sync_inventory, "synchronization")):
+            for name, relative, expected in inventory:
+                snapshots.append((root_fd, snapshot_relative_file(
+                    root_fd, relative, f"{archive} evidence file {name}",
+                    expected)))
+        for root_fd, snapshot in snapshots:
+            verify_file_snapshot(root_fd, snapshot)
         require_directory_identity(
             q2rtx_dir, q2_identity, "Q2RTX evidence root")
         require_directory_identity(
             sync_dir, sync_identity, "synchronization evidence root")
-        return q2_count, sync_count
+        return len(q2_inventory), len(sync_inventory)
     finally:
+        for _, snapshot in snapshots:
+            os.close(snapshot["fd"])
         os.close(q2_fd)
         os.close(sync_fd)
 

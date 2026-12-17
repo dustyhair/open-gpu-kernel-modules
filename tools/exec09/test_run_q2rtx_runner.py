@@ -183,10 +183,12 @@ source_directories_unchanged
     def test_workload_and_console_paths_are_pinned(self):
         self.assertLess(
             self.source.index('exec {game_fd}<"$game_dir"'),
-            self.source.index('sha256sum "$game"'))
+            self.source.index('sha256sum "/proc/self/fd/$game_exe_fd"'))
         self.assertLess(
-            self.source.index('live_q2_pids >"$run_dir/live-pids.txt"'),
-            self.source.index('mv "$console_log"'))
+            self.source.index('exec {console_fd}<"$console_log"'),
+            self.source.index('live_q2_pids >"$run_dir/live-pids.txt"'))
+        self.assertIn('install -o root -g root -m 0444', self.source)
+        self.assertIn('source_evidence_unchanged', self.source)
         self.assertIn(
             '[[ ! -e /proc/self/fd/$logs_fd/console.log ]]', self.source)
 

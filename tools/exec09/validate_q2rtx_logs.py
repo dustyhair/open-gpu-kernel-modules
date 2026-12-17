@@ -100,7 +100,12 @@ def validate(console: str, proton: str, process: str,
             raise ValidationError(f"graphics fault in {name} log")
 
     compact_measurements = COMPACT_TIMEREFRESH.findall(console_compact)
-    if len(compact_measurements) != 2:
+    # Count the semantic field names independently of the numeric grammar.
+    # This rejects a third truncated, non-finite, or sign-split record instead
+    # of silently selecting only the two well-formed measurements.
+    if (console_compact.count("seconds") != 2 or
+            console_compact.count("fps") != 2 or
+            len(compact_measurements) != 2):
         raise ValidationError("expected exactly two semantic timerefresh measurements")
     candidate_lines = [
         (index, line) for index, line in enumerate(console_lines)

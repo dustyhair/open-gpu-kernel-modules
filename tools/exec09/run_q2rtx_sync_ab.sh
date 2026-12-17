@@ -24,8 +24,6 @@ game_dir=${EXEC09_GAME_DIR:-/home/player/q2rtx-windows-1.8.1}
 proton=${EXEC09_PROTON:-/home/player/.local/share/Steam/compatibilitytools.d/EXEC09-Proton11-Soldier/proton}
 prefix=${EXEC09_PREFIX:-/home/player/q2rtx-proton-prefix}
 shim=${EXEC09_MEMFD_SHIM:-/opt/test/memfd-shim.so}
-game=$game_dir/q2rtx.exe
-game_dll=$game_dir/baseq2/gamex86_64.dll
 logs_dir=$game_dir/baseq2/logs
 script_dir=$(cd "$(dirname "$0")" && pwd -P)
 run_id=$(printf '%02d-%s' "$ordinal" "$variant")
@@ -46,12 +44,24 @@ exec {game_fd}<"$game_dir"
 exec {logs_fd}<"$logs_dir"
 game_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$game_fd")
 logs_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$logs_fd")
-game=/proc/self/fd/$game_fd/q2rtx.exe
-game_dll=/proc/self/fd/$game_fd/baseq2/gamex86_64.dll
-[[ $(sha256sum "$game" | awk '{print $1}') == 2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 ]]
-[[ $(sha256sum "$game_dll" | awk '{print $1}') == 53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48 ]]
-[[ $(sha256sum "$proton" | awk '{print $1}') == 6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97 ]]
-[[ $(sha256sum "$shim" | awk '{print $1}') == bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 ]]
+game_path=/proc/self/fd/$game_fd/q2rtx.exe
+game_dll_path=/proc/self/fd/$game_fd/baseq2/gamex86_64.dll
+[[ $proton == /* && -f $proton && ! -L $proton ]]
+[[ $shim == /* && -f $shim && ! -L $shim ]]
+[[ $(readlink -f -- "$proton") == "$proton" ]]
+[[ $(readlink -f -- "$shim") == "$shim" ]]
+exec {game_exe_fd}<"$game_path"
+exec {game_dll_fd}<"$game_dll_path"
+exec {proton_fd}<"$proton"
+exec {shim_fd}<"$shim"
+game_file_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$game_exe_fd")
+game_dll_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$game_dll_fd")
+proton_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$proton_fd")
+shim_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$shim_fd")
+[[ $(sha256sum "/proc/self/fd/$game_exe_fd" | awk '{print $1}') == 2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 ]]
+[[ $(sha256sum "/proc/self/fd/$game_dll_fd" | awk '{print $1}') == 53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48 ]]
+[[ $(sha256sum "/proc/self/fd/$proton_fd" | awk '{print $1}') == 6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97 ]]
+[[ $(sha256sum "/proc/self/fd/$shim_fd" | awk '{print $1}') == bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 ]]
 
 source_directories_unchanged()
 {
@@ -61,6 +71,20 @@ source_directories_unchanged()
     [[ $(cd "$logs_dir" && pwd -P) == "$logs_dir" ]] || return 1
     [[ $(stat -Lc '%d:%i' -- "$game_dir") == "$game_identity" ]] || return 1
     [[ $(stat -Lc '%d:%i' -- "$logs_dir") == "$logs_identity" ]] || return 1
+    [[ $(stat -Lc '%d:%i:%s' -- "$game_dir/q2rtx.exe") == \
+       "$game_file_identity" ]] || return 1
+    [[ $(stat -Lc '%d:%i:%s' -- "$game_dir/baseq2/gamex86_64.dll") == \
+       "$game_dll_identity" ]] || return 1
+    [[ $(stat -Lc '%d:%i:%s' -- "$proton") == "$proton_identity" ]] || return 1
+    [[ $(stat -Lc '%d:%i:%s' -- "$shim") == "$shim_identity" ]] || return 1
+    [[ $(sha256sum "/proc/self/fd/$game_exe_fd" | awk '{print $1}') == \
+       2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 ]] || return 1
+    [[ $(sha256sum "/proc/self/fd/$game_dll_fd" | awk '{print $1}') == \
+       53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48 ]] || return 1
+    [[ $(sha256sum "/proc/self/fd/$proton_fd" | awk '{print $1}') == \
+       6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97 ]] || return 1
+    [[ $(sha256sum "/proc/self/fd/$shim_fd" | awk '{print $1}') == \
+       bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 ]] || return 1
 }
 
 [[ -d $output_dir ]]
@@ -68,7 +92,9 @@ output_dir=$(cd "$output_dir" && pwd -P)
 run_dir=$output_dir/$run_id
 [[ ! -e $run_dir ]]
 mkdir -m 0755 "$run_dir"
-chown "$player:$player" "$run_dir"
+raw_dir=$run_dir/.workload
+mkdir -m 0755 "$raw_dir"
+chown "$player:$player" "$raw_dir"
 # Keep harness evidence on the synchronous write path.  An asynchronous tee
 # can fail after the shell has already printed RUN_PASS.
 exec >"$run_dir/harness.log" 2>&1
@@ -201,7 +227,7 @@ fi
 [[ -z $live_before ]] || { echo 'HOLD q2rtx already running' >&2; exit 3; }
 
 console_log=/proc/self/fd/$logs_fd/console.log
-proton_log=$run_dir/steam-1089130.log
+proton_log=$raw_dir/steam-1089130.log
 [[ ! -e $console_log ]]
 [[ ! -e $proton_log ]]
 if [[ $variant == A ]]; then
@@ -242,12 +268,13 @@ set +e
         SteamAppId=1089130 SteamGameId=1089130 STEAM_COMPAT_APP_ID=1089130 \
         STEAM_COMPAT_DATA_PATH="$prefix" \
         STEAM_COMPAT_CLIENT_INSTALL_PATH="/home/$player/.local/share/Steam" \
-        PROTON_LOG=1 PROTON_LOG_DIR="$run_dir" PROTON_USE_XALIA=0 \
+        PROTON_LOG=1 PROTON_LOG_DIR="$raw_dir" PROTON_USE_XALIA=0 \
         WINEDEBUG=-all SDL_AUDIODRIVER=dummy EXEC09_FORCE_DIRECT_GLX=1 \
         __GLX_VENDOR_LIBRARY_NAME=nvidia __GL_SYNC_TO_VBLANK=0 \
-        LD_PRELOAD="$shim" \
+        LD_PRELOAD="/proc/self/fd/$shim_fd" \
         LD_LIBRARY_PATH=/opt/test/q2rtx-compat:/opt/test/nvidia-615.71.09-cuda:/opt/test/glx-force-direct/64:/opt/test/glx-force-direct/32:/opt/test/nvidia-615.71.09-compat32:/opt/custom/gfxzone/releases/1.0.0/gl:/usr/lib/x86_64-linux-gnu:/usr/lib/i386-linux-gnu:/opt/custom/gfxzone/releases/1.0.0/driver \
-        "${sync_env[@]}" "$proton" waitforexitandrun "${game_args[@]}"
+        "${sync_env[@]}" "/proc/self/fd/$proton_fd" \
+        waitforexitandrun "${game_args[@]}"
 ) >"$run_dir/process.log" 2>&1
 rc=$?
 set -e
@@ -258,6 +285,28 @@ source_directories_unchanged
 [[ -f $proton_log && ! -L $proton_log ]]
 [[ $(stat -c %h -- "$console_log") == 1 ]]
 [[ $(stat -c %h -- "$proton_log") == 1 ]]
+exec {console_fd}<"$console_log"
+exec {proton_log_fd}<"$proton_log"
+exec {process_log_fd}<"$run_dir/process.log"
+console_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$console_fd")
+proton_log_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$proton_log_fd")
+process_log_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$process_log_fd")
+source_evidence_unchanged()
+{
+    [[ -f $console_log && ! -L $console_log &&
+       $(stat -Lc '%d:%i:%s' -- "$console_log") == "$console_identity" &&
+       $(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$console_fd") == \
+       "$console_identity" ]] || return 1
+    [[ -f $proton_log && ! -L $proton_log &&
+       $(stat -Lc '%d:%i:%s' -- "$proton_log") == "$proton_log_identity" &&
+       $(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$proton_log_fd") == \
+       "$proton_log_identity" ]] || return 1
+    [[ -f $run_dir/process.log && ! -L $run_dir/process.log &&
+       $(stat -Lc '%d:%i:%s' -- "$run_dir/process.log") == \
+       "$process_log_identity" &&
+       $(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$process_log_fd") == \
+       "$process_log_identity" ]] || return 1
+}
 for ((i = 0; i < 30; ++i)); do
     if ! live_after=$(live_q2_pids); then
         echo 'HOLD unable to inspect Q2RTX processes after run' >&2
@@ -272,7 +321,30 @@ if ! live_q2_pids >"$run_dir/live-pids.txt"; then
 fi
 [[ ! -s $run_dir/live-pids.txt ]] || { echo 'HOLD live process survived' >&2; exit 4; }
 source_directories_unchanged
-mv "$console_log" "$run_dir/q2rtx-console.log"
+source_evidence_unchanged
+# Copy the now-quiescent workload output into root-owned, read-only evidence
+# files.  Validation and sealing never operate on player-writable sources.
+chmod 0555 "$raw_dir"
+install -o root -g root -m 0444 "/proc/self/fd/$console_fd" \
+    "$run_dir/q2rtx-console.log"
+install -o root -g root -m 0444 "/proc/self/fd/$proton_log_fd" \
+    "$run_dir/steam-1089130.log"
+chmod 0444 "$run_dir/process.log"
+sealed_console_identity=$(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
+    "$run_dir/q2rtx-console.log")
+sealed_proton_identity=$(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
+    "$run_dir/steam-1089130.log")
+sealed_process_identity=$(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
+    "$run_dir/process.log")
+[[ $(sha256sum "/proc/self/fd/$console_fd" | awk '{print $1}') == \
+   $(sha256sum "$run_dir/q2rtx-console.log" | awk '{print $1}') ]]
+[[ $(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{print $1}') == \
+   $(sha256sum "$run_dir/steam-1089130.log" | awk '{print $1}') ]]
+[[ $(sha256sum "/proc/self/fd/$process_log_fd" | awk '{print $1}') == \
+   $(sha256sum "$run_dir/process.log" | awk '{print $1}') ]]
+source_evidence_unchanged
+rm -- "$console_log" "$proton_log"
+rmdir -- "$raw_dir"
 [[ $rc == 0 ]]
 requested_sync=$([[ $variant == A ]] && echo server || echo esync)
 python3 "$script_dir/validate_q2rtx_logs.py" \
@@ -312,9 +384,16 @@ python3 "$script_dir/validate_q2rtx_logs.py" \
     --process "$run_dir/process.log" \
     --requested-sync "$requested_sync" >|"$revalidation"
 cmp -s -- "$run_dir/validation.json" "$revalidation"
-(cd / && sha256sum -c "$run_dir/SHA256SUMS")
 source_directories_unchanged
 [[ ! -e /proc/self/fd/$logs_fd/console.log ]]
+[[ $(stat -Lc '%d:%i:%s:%f:%u:%g' -- "$run_dir/q2rtx-console.log") == \
+   "$sealed_console_identity" ]]
+[[ $(stat -Lc '%d:%i:%s:%f:%u:%g' -- "$run_dir/steam-1089130.log") == \
+   "$sealed_proton_identity" ]]
+[[ $(stat -Lc '%d:%i:%s:%f:%u:%g' -- "$run_dir/process.log") == \
+   "$sealed_process_identity" ]]
+# This is deliberately the final evidence read before publication.
+(cd / && sha256sum -c "$run_dir/SHA256SUMS")
 rm -f -- "$revalidation"
 trap - EXIT
 printf 'RUN_PASS=%s\n' "$run_id"

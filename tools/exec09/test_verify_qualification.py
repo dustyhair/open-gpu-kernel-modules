@@ -195,7 +195,8 @@ class QualificationVerifier(unittest.TestCase):
             evidence.symlink_to(moved, target_is_directory=True)
             try:
                 with self.assertRaisesRegex(
-                        VERIFY.VerificationError, "replaced"):
+                        VERIFY.VerificationError,
+                        "replaced|contains a symlink"):
                     VERIFY.require_directory_identity(
                         checked, identity, "evidence root")
             finally:
@@ -217,6 +218,45 @@ class QualificationVerifier(unittest.TestCase):
                     VERIFY.VerificationError, "missing"):
                 VERIFY.verify_manifest(
                     manifest, evidence, content=original)
+
+    def test_open_snapshot_rejects_late_payload_change(self):
+        import os
+        with tempfile.TemporaryDirectory() as temp:
+            evidence = Path(temp)
+            payload = evidence / "payload"
+            payload.write_bytes(b"original")
+            root_fd = os.open(evidence, os.O_RDONLY | os.O_DIRECTORY)
+            snapshot = VERIFY.snapshot_relative_file(
+                root_fd, Path("payload"), "payload",
+                VERIFY.digest(payload))
+            try:
+                payload.write_bytes(b"changed!")
+                with self.assertRaisesRegex(
+                        VERIFY.VerificationError, "changed|metadata"):
+                    VERIFY.verify_file_snapshot(root_fd, snapshot)
+            finally:
+                os.close(snapshot["fd"])
+                os.close(root_fd)
+
+    def test_open_snapshot_rejects_path_replacement(self):
+        import os
+        with tempfile.TemporaryDirectory() as temp:
+            evidence = Path(temp)
+            payload = evidence / "payload"
+            payload.write_bytes(b"original")
+            root_fd = os.open(evidence, os.O_RDONLY | os.O_DIRECTORY)
+            snapshot = VERIFY.snapshot_relative_file(
+                root_fd, Path("payload"), "payload",
+                VERIFY.digest(payload))
+            try:
+                payload.rename(evidence / "old")
+                payload.write_bytes(b"original")
+                with self.assertRaisesRegex(
+                        VERIFY.VerificationError, "path changed|metadata"):
+                    VERIFY.verify_file_snapshot(root_fd, snapshot)
+            finally:
+                os.close(snapshot["fd"])
+                os.close(root_fd)
 
 
 if __name__ == "__main__":

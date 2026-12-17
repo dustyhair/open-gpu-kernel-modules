@@ -138,6 +138,21 @@ class Q2RtxLogValidator(unittest.TestCase):
                 VALIDATE.ValidationError, "semantic timerefresh"):
             VALIDATE.validate(changed, PROTON, "", "server")
 
+    def test_split_nonfinite_and_truncated_measurements_are_rejected(self):
+        timestamp = "[2026-12-16 22:48:31] "
+        records = (
+            "inf sec\n" + timestamp + "onds (nan f\n" + timestamp + "ps)",
+            "0.500 sec\n" + timestamp + "onds (",
+            "-\n" + timestamp + "0.500 sec\n" + timestamp +
+            "onds (100 f\n" + timestamp + "ps)",
+        )
+        for record in records:
+            changed = CONSOLE.replace(
+                "==== ShutdownGame ====", record + "\n==== ShutdownGame ====")
+            with self.subTest(record=record), self.assertRaisesRegex(
+                    VALIDATE.ValidationError, "semantic timerefresh"):
+                VALIDATE.validate(changed, PROTON, "", "server")
+
     def test_nul_evidence_is_rejected(self):
         for source in ("console", "proton", "process"):
             logs = {"console": CONSOLE, "proton": PROTON, "process": ""}
