@@ -459,6 +459,9 @@ int main(void)
             subprocess.run([str(binary)], check=True)
 
     def test_checked_teardown_is_limited_to_supported_shapes(self):
+        requested = function_body(
+            self.allocator_source,
+            "static NvBool\n_dmaCheckedPteTeardownRequested(")
         checked = function_body(
             self.allocator_source,
             "static NvBool\n_dmaCheckedPteTeardownShape(")
@@ -497,7 +500,7 @@ typedef struct {
 #define _PAGE_SIZE 4U
 #define DRF_DEF(domain, field, selector, value) (selector)
 
-''' + checked + r'''
+''' + requested + '\n' + checked + r'''
 
 static void expect(const char *name, int actual, int wanted)
 {
@@ -512,6 +515,7 @@ int main(void)
     MEMORY_DESCRIPTOR desc = {0x2000, NV_MEMORY_CACHED};
     CLI_DMA_MAPPING_INFO map = {0, 0, 0x2000, 0, 0, NV_FALSE, NV_FALSE};
 
+    expect("ordinary not selected", _dmaCheckedPteTeardownRequested(&map), 0);
     expect("ordinary map", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 0);
     map.checkedLength = desc.Size = 0x40000;
@@ -533,6 +537,7 @@ int main(void)
         &map, &desc, RM_PAGE_SIZE), 0);
     map.checkedPhase = 1;
     map.checkedAddressSpace = ADDR_SYSMEM;
+    expect("checked phase selected", _dmaCheckedPteTeardownRequested(&map), 1);
     expect("selected sysmem", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 1);
     map.checkedLength = desc.Size = 0x800;
@@ -550,8 +555,19 @@ int main(void)
         &map, &desc, RM_PAGE_SIZE), 0);
     map.checkedGenericTeardown = NV_FALSE;
     map.map40Experimental = NV_TRUE;
+    expect("experimental selected", _dmaCheckedPteTeardownRequested(&map), 1);
     expect("experimental", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 1);
+    map.checkedLength = 0x10000;
+    desc.Size = 0x200000;
+    expect("selected 64K on 2M descriptor", _dmaCheckedPteTeardownRequested(
+        &map), 1);
+    expect("selected 64K on 2M unsupported", _dmaCheckedPteTeardownShape(
+        &map, &desc, 0x200000), 0);
+    map.checkedPhase = 0;
+    map.map40Experimental = NV_FALSE;
+    expect("ordinary mismatch not selected", _dmaCheckedPteTeardownRequested(
+        &map), 0);
     return 0;
 }
 '''
@@ -628,6 +644,13 @@ int main(void)
         self.assertIn("!supportedMapping", allocator_unmap)
         self.assertIn("return NV_ERR_NOT_SUPPORTED;", allocator_unmap)
         self.assertIn("checkedPteTeardown", allocator_unmap)
+        allocator_map = function_body(
+            self.allocator_source, "dmaAllocMapping_GM107\n(")
+        rejection = allocator_map.index(
+            "if (bCheckedRequested && !bCheckedSupported)")
+        publication = allocator_map.index("status = dmaUpdateVASpace_HAL(")
+        self.assertLess(rejection, publication)
+        self.assertIn("status = NV_ERR_NOT_SUPPORTED;", allocator_map[rejection:])
         self.assertIn(
             "map->pMemDesc == NULL &&\n"
             "          map->checkedPhase == VMM_PHASE_VIEW_RELEASED",

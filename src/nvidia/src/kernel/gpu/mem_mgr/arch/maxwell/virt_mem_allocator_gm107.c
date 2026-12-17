@@ -154,6 +154,13 @@ static NvBool _dmaLocalSysFourPageWcTeardownShape(
     NvU64 pageSize, NvU32 cpuCache);
 
 static NvBool
+_dmaCheckedPteTeardownRequested(CLI_DMA_MAPPING_INFO *pMapping)
+{
+    return pMapping != NULL &&
+        (pMapping->map40Experimental || pMapping->checkedPhase != 0);
+}
+
+static NvBool
 _dmaCheckedPteTeardownShape(CLI_DMA_MAPPING_INFO *pMapping,
                             MEMORY_DESCRIPTOR *pMemDesc,
                             NvU64 pageSize)
@@ -1468,35 +1475,49 @@ dmaAllocMapping_GM107
 #if defined(NV_SUNOS)
         NvBool bCheckedTransaction = NV_FALSE;
         OBJGVASPACE *pCheckedGVAS = NULL;
-        if (pCliMapInfo != NULL &&
-            _dmaCheckedPteTeardownShape(
-                pCliMapInfo->pDmaMappingInfo, pLocals->pTempMemDesc,
-                pLocals->pageSize))
+        if (pCliMapInfo != NULL)
         {
             CLI_DMA_MAPPING_INFO *pCheckedMap =
                 pCliMapInfo->pDmaMappingInfo;
+            NvBool bCheckedRequested =
+                _dmaCheckedPteTeardownRequested(pCheckedMap);
+            NvBool bCheckedSupported = _dmaCheckedPteTeardownShape(
+                pCheckedMap, pLocals->pTempMemDesc, pLocals->pageSize);
 
-            pCheckedGVAS = dynamicCast(pVAS, OBJGVASPACE);
+            /* A selected Map40/50a0 transaction must never fall through to
+             * the ordinary GPU update. Its unmap path is checked by design,
+             * so publishing an ineligible span here would create a mapping
+             * that checked retirement can never remove. Ordinary mappings
+             * have neither marker and retain their historical path. */
+            if (bCheckedRequested && !bCheckedSupported)
+            {
+                status = NV_ERR_NOT_SUPPORTED;
+                SLI_LOOP_BREAK;
+            }
+            if (bCheckedSupported)
+            {
+                pCheckedGVAS = dynamicCast(pVAS, OBJGVASPACE);
 
-            status = gvaspaceAdmitLeafChecked(pCheckedGVAS, pGpu,
-                pLocals->vaLo, pLocals->vaHi, pLocals->pageSize);
-            if (status != NV_OK)
-                SLI_LOOP_BREAK;
-            pCheckedMap->DmaOffset = pLocals->vaLo + pLocals->pageOffset;
-            pCheckedMap->mapPageSize = pLocals->pageSize;
-            /* Map40/50a0 is registered at a transaction-scoped pending key.
-             * DmaOffset is the selected GPU VA, but checkedKey must continue
-             * to identify the published CLI owner until RS moves both records
-             * as one transaction.  Ordinary checked mappings are registered
-             * directly at their selected VA. */
-            if (!pCheckedMap->map40Experimental)
-                pCheckedMap->checkedKey = pCheckedMap->DmaOffset;
-            pCheckedMap->checkedPteTeardown = NV_TRUE;
-            status = gvaspaceBeginMapChecked(
-                pCheckedGVAS, pCheckedMap);
-            if (status != NV_OK)
-                SLI_LOOP_BREAK;
-            bCheckedTransaction = NV_TRUE;
+                status = gvaspaceAdmitLeafChecked(pCheckedGVAS, pGpu,
+                    pLocals->vaLo, pLocals->vaHi, pLocals->pageSize);
+                if (status != NV_OK)
+                    SLI_LOOP_BREAK;
+                pCheckedMap->DmaOffset = pLocals->vaLo + pLocals->pageOffset;
+                pCheckedMap->mapPageSize = pLocals->pageSize;
+                /* Map40/50a0 is registered at a transaction-scoped pending key.
+                 * DmaOffset is the selected GPU VA, but checkedKey must continue
+                 * to identify the published CLI owner until RS moves both records
+                 * as one transaction.  Ordinary checked mappings are registered
+                 * directly at their selected VA. */
+                if (!pCheckedMap->map40Experimental)
+                    pCheckedMap->checkedKey = pCheckedMap->DmaOffset;
+                pCheckedMap->checkedPteTeardown = NV_TRUE;
+                status = gvaspaceBeginMapChecked(
+                    pCheckedGVAS, pCheckedMap);
+                if (status != NV_OK)
+                    SLI_LOOP_BREAK;
+                bCheckedTransaction = NV_TRUE;
+            }
         }
 #endif
 
