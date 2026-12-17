@@ -197,23 +197,23 @@ def validate(console: str, proton: str, process: str,
     # Exact line records above establish the required values.  Independently
     # count each field key after removing trusted timestamps and all
     # whitespace, so a contradictory record cannot hide across line breaks.
-    semantic_sources = {
-        source: semantic(content) for source, content in (
+    compact_identity_sources = {
+        source: compact_semantic(content) for source, content in (
             ("console", console), ("proton", proton), ("process", process))
     }
     identity_keys = {
-        "engine version": r"\bengine\s+version\s*:",
-        "map spawn": r"\bspawnserver\s*:",
-        "map loading": r"\bloading\s+[a-z0-9_.-]+",
-        "Proton version": r"\bproton\s*:",
-        "Steam application ID": r"\bsteamgameid\s*:",
-        "Proton command": r"\bcommand\s*:",
-        "FP16 support": r"\bfp16\s+support\s*:",
-        "loaded game library": r"\bloaded\s+game\s+library\s+from\b",
+        "engine version": r"engineversion:",
+        "map spawn": r"spawnserver:",
+        "map loading": r"loading[a-z0-9_.-]+",
+        "Proton version": r"proton:",
+        "Steam application ID": r"steamgameid:",
+        "Proton command": r"command:",
+        "FP16 support": r"fp16support:",
+        "loaded game library": r"loadedgamelibraryfrom",
     }
     for label, pattern in identity_keys.items():
         count = sum(len(re.findall(pattern, content, re.IGNORECASE))
-                    for content in semantic_sources.values())
+                    for content in compact_identity_sources.values())
         if count != 1:
             raise ValidationError(f"ambiguous split workload identity for {label}")
     command_lines = [identity_records["Proton command"][0][1]]

@@ -3,6 +3,7 @@
 
 import importlib.util
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -168,6 +169,108 @@ class RegularFiles(unittest.TestCase):
                 f"{digest}  decision.txt\n", encoding="utf-8")
             REGULAR.verify_manifest(
                 root, manifest, {"decision.txt": ".decision.pending"})
+
+    def test_exact_published_inventory_rejects_unlisted_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            payload = root / "payload"
+            payload.write_bytes(b"evidence")
+            manifest = root / "manifest"
+            manifest.write_text(
+                f"{REGULAR.digest_regular(payload, 'payload')}  payload\n",
+                encoding="utf-8")
+            REGULAR.verify_manifest(
+                root, manifest, exact=True, allowed_extra={"manifest"})
+            (root / "unlisted").write_bytes(b"extra")
+            with self.assertRaisesRegex(REGULAR.RegularFileError,
+                                        "unexpected: unlisted"):
+                REGULAR.verify_manifest(
+                    root, manifest, exact=True,
+                    allowed_extra={"manifest"})
+
+    def test_exact_inventory_accounts_for_pending_alias(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pending = root / ".decision.pending"
+            pending.write_bytes(b"RUN_PASS=01-A\n")
+            digest = REGULAR.digest_regular(pending, "pending decision")
+            manifest = root / ".SHA256SUMS.pending"
+            manifest.write_text(
+                f"{digest}  decision.txt\n", encoding="utf-8")
+            REGULAR.verify_manifest(
+                root, manifest, {"decision.txt": ".decision.pending"},
+                exact=True, allowed_extra={".SHA256SUMS.pending"})
+
+    def test_validation_outputs_derive_from_one_json_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            validation = root / "validation.json"
+            timerefresh = root / "timerefresh.txt"
+            sync_proof = root / "sync-proof.txt"
+            content = json.dumps({
+                "timerefresh": [
+                    {"seconds": "0.728000", "fps": "175.824158"},
+                    {"seconds": "0.729000", "fps": "175.407407"},
+                ]
+            }, separators=(",", ":")).encode()
+            validation.write_bytes(content)
+            timerefresh.write_bytes(b"")
+            sync_proof.write_bytes(b"")
+            digests = REGULAR.seal_validation_outputs(
+                validation, timerefresh, sync_proof)
+            self.assertEqual(digests[0], hashlib.sha256(content).hexdigest())
+            self.assertEqual(
+                timerefresh.read_bytes(),
+                b"0.728000 seconds (175.824158 fps)\n"
+                b"0.729000 seconds (175.407407 fps)\n")
+            self.assertEqual(
+                sync_proof.read_bytes(),
+                b"wineserver: using server-side synchronization.\n")
+
+    def test_validation_output_rejects_duplicate_json_key(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            validation = root / "validation.json"
+            timerefresh = root / "timerefresh.txt"
+            sync_proof = root / "sync-proof.txt"
+            validation.write_bytes(
+                b'{"timerefresh":[],"timerefresh":[]}')
+            timerefresh.write_bytes(b"")
+            sync_proof.write_bytes(b"")
+            with self.assertRaisesRegex(REGULAR.RegularFileError,
+                                        "duplicate JSON key"):
+                REGULAR.seal_validation_outputs(
+                    validation, timerefresh, sync_proof)
+
+    def test_validation_descriptor_uses_already_open_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            validation_root = root / "validation-root"
+            validation_root.mkdir()
+            validation = validation_root / "validation.json"
+            timerefresh = root / "timerefresh.txt"
+            sync_proof = root / "sync-proof.txt"
+            original = (
+                b'{"timerefresh":[{"seconds":"1","fps":"2"},'
+                b'{"seconds":"3","fps":"4"}]}')
+            validation.write_bytes(original)
+            timerefresh.write_bytes(b"")
+            sync_proof.write_bytes(b"")
+            descriptor = os.open(validation, os.O_RDONLY)
+            try:
+                validation_root.rename(root / "preserved-root")
+                validation_root.mkdir()
+                validation.write_bytes(
+                    b'{"timerefresh":[{"seconds":"9","fps":"9"},'
+                    b'{"seconds":"8","fps":"8"}]}')
+                digests = REGULAR.seal_validation_descriptor(
+                    descriptor, timerefresh, sync_proof)
+            finally:
+                os.close(descriptor)
+            self.assertEqual(digests[0], hashlib.sha256(original).hexdigest())
+            self.assertEqual(
+                timerefresh.read_bytes(),
+                b"1 seconds (2 fps)\n3 seconds (4 fps)\n")
 
 
 if __name__ == "__main__":

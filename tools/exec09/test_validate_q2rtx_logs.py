@@ -130,6 +130,8 @@ class Q2RtxLogValidator(unittest.TestCase):
             ("console", "Engine\nversion: other"),
             ("console", "loading\ndemo2"),
             ("console", "loading\nbase1"),
+            ("console", "load\ning base1"),
+            ("console", "Spawn\nServer: base1"),
         )
         for source, record in mutations:
             with self.subTest(source=source, record=record), \

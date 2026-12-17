@@ -256,14 +256,6 @@ cleanup_temporary()
             cleanup_rc=$command_rc
         fi
     done
-    if (( cleanup_rc != 0 || ! completion )); then
-        rm -f -- "$run_dir/decision.txt" "$run_dir/SHA256SUMS" \
-            "$run_dir/.decision.pending" "$run_dir/.SHA256SUMS.pending"
-        command_rc=$?
-        if (( command_rc != 0 && cleanup_rc == 0 )); then
-            cleanup_rc=$command_rc
-        fi
-    fi
     if (( completion )) && [[ -d ${input_dir:-} ]]; then
         find "$input_dir" -type d -exec chmod u+w {} +
         command_rc=$?
@@ -278,6 +270,16 @@ cleanup_temporary()
     fi
     if (( shim_exec_created )); then
         rm -f -- "$shim_exec_path"
+        command_rc=$?
+        if (( command_rc != 0 && cleanup_rc == 0 )); then
+            cleanup_rc=$command_rc
+        fi
+    fi
+    # Publication is the last cleanup decision. Any earlier cleanup failure,
+    # including a task input reappearing after publication, revokes PASS.
+    if (( cleanup_rc != 0 || ! completion )); then
+        rm -f -- "$run_dir/decision.txt" "$run_dir/SHA256SUMS" \
+            "$run_dir/.decision.pending" "$run_dir/.SHA256SUMS.pending"
         command_rc=$?
         if (( command_rc != 0 && cleanup_rc == 0 )); then
             cleanup_rc=$command_rc
@@ -390,6 +392,18 @@ for capture in "$console_log" "$proton_log" "$process_log"; do
 done
 mkfifo -m 0600 "$console_endpoint" "$proton_endpoint" "$process_endpoint"
 chown "$player:$player" "$console_endpoint" "$proton_endpoint"
+console_endpoint_identity=$(stat -Lc '%d:%i:%f:%h' -- "$console_endpoint")
+proton_endpoint_identity=$(stat -Lc '%d:%i:%f:%h' -- "$proton_endpoint")
+process_endpoint_identity=$(stat -Lc '%d:%i:%f:%h' -- "$process_endpoint")
+endpoints_unchanged()
+{
+    [[ $(stat -Lc '%d:%i:%f:%h' -- "$console_endpoint") == \
+       "$console_endpoint_identity" ]] || return 1
+    [[ $(stat -Lc '%d:%i:%f:%h' -- "$proton_endpoint") == \
+       "$proton_endpoint_identity" ]] || return 1
+    [[ $(stat -Lc '%d:%i:%f:%h' -- "$process_endpoint") == \
+       "$process_endpoint_identity" ]] || return 1
+}
 
 # Every workload-visible log is a FIFO.  Descendants may append diagnostics,
 # but no workload descriptor can seek backward and erase an earlier fault.
@@ -398,6 +412,15 @@ chown "$player:$player" "$console_endpoint" "$proton_endpoint"
 exec {console_guard_fd}<>"$console_endpoint"
 exec {proton_guard_fd}<>"$proton_endpoint"
 exec {process_guard_fd}<>"$process_endpoint"
+exec {console_read_fd}<"$console_endpoint"
+exec {proton_read_fd}<"$proton_endpoint"
+exec {process_read_fd}<"$process_endpoint"
+[[ $(stat -Lc '%d:%i:%f:%h' -- "/proc/self/fd/$console_read_fd") == \
+   "$console_endpoint_identity" ]]
+[[ $(stat -Lc '%d:%i:%f:%h' -- "/proc/self/fd/$proton_read_fd") == \
+   "$proton_endpoint_identity" ]]
+[[ $(stat -Lc '%d:%i:%f:%h' -- "/proc/self/fd/$process_read_fd") == \
+   "$process_endpoint_identity" ]]
 exec {console_capture_fd}>"$console_log"
 exec {proton_capture_fd}>"$proton_log"
 exec {process_capture_fd}>"$process_log"
@@ -406,29 +429,35 @@ exec {proton_log_fd}<"$proton_log"
 exec {process_log_fd}<"$process_log"
 (
     exec {console_guard_fd}>&- {proton_guard_fd}>&- {process_guard_fd}>&-
+    exec {proton_read_fd}<&- {process_read_fd}<&-
     exec {proton_capture_fd}>&- {process_capture_fd}>&-
     exec {console_fd}>&- {proton_log_fd}>&- {process_log_fd}>&-
-    exec cat -- "$console_endpoint" >&"$console_capture_fd"
+    exec cat <&"$console_read_fd" >&"$console_capture_fd"
 ) &
 console_collector_pid=$!
 (
     exec {console_guard_fd}>&- {proton_guard_fd}>&- {process_guard_fd}>&-
+    exec {console_read_fd}<&- {process_read_fd}<&-
     exec {console_capture_fd}>&- {process_capture_fd}>&-
     exec {console_fd}>&- {proton_log_fd}>&- {process_log_fd}>&-
-    exec cat -- "$proton_endpoint" >&"$proton_capture_fd"
+    exec cat <&"$proton_read_fd" >&"$proton_capture_fd"
 ) &
 proton_collector_pid=$!
 (
     exec {console_guard_fd}>&- {proton_guard_fd}>&- {process_guard_fd}>&-
+    exec {console_read_fd}<&- {proton_read_fd}<&-
     exec {console_capture_fd}>&- {proton_capture_fd}>&-
     exec {console_fd}>&- {proton_log_fd}>&- {process_log_fd}>&-
-    exec cat -- "$process_endpoint" >&"$process_capture_fd"
+    exec cat <&"$process_read_fd" >&"$process_capture_fd"
 ) &
 process_collector_pid=$!
 kill -0 "$console_collector_pid"
 kill -0 "$proton_collector_pid"
 kill -0 "$process_collector_pid"
-exec {process_write_fd}>"$process_endpoint"
+exec {process_write_fd}>&"$process_guard_fd"
+[[ $(stat -Lc '%d:%i:%f:%h' -- "/proc/self/fd/$process_write_fd") == \
+   "$process_endpoint_identity" ]]
+exec {console_read_fd}<&- {proton_read_fd}<&- {process_read_fd}<&-
 exec {console_capture_fd}>&- {proton_capture_fd}>&- {process_capture_fd}>&-
 console_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$console_fd")
 proton_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$proton_log_fd")
@@ -457,8 +486,12 @@ game_args+=(+timerefresh +quit)
 set +e
 (
     if ! python3 "$script_dir/validate_snapshot_tree.py" --check-only \
-        --allow-fifo baseq2/logs/console.log \
-        "$snapshot_game_dir" "$snapshot_proton_dir"; then
+        --allow-fifo baseq2/logs/console.log "$snapshot_game_dir"; then
+        echo 'HOLD workload game snapshot acquired a mutable link' >&2
+        exit 125
+    fi
+    if ! python3 "$script_dir/validate_snapshot_tree.py" --check-only \
+        "$snapshot_proton_dir"; then
         echo 'HOLD workload snapshot acquired a mutable link' >&2
         exit 125
     fi
@@ -468,6 +501,10 @@ set +e
     fi
     if ! snapshot_inputs_unchanged; then
         echo 'HOLD workload input snapshot changed before launch' >&2
+        exit 125
+    fi
+    if ! endpoints_unchanged; then
+        echo 'HOLD workload FIFO endpoint changed before launch' >&2
         exit 125
     fi
     # These descriptors are parent-side EOF guards or trusted capture views.
@@ -535,6 +572,7 @@ process_collector_pid=
 
 source_directories_unchanged
 snapshot_inputs_unchanged
+endpoints_unchanged
 [[ -f $console_log && ! -L $console_log ]]
 [[ -f $proton_log && ! -L $proton_log ]]
 [[ -f $process_log && ! -L $process_log ]]
@@ -663,21 +701,14 @@ python3 "$script_dir/validate_q2rtx_logs.py" \
     --process "$run_dir/process.log" \
     --requested-sync "$requested_sync" \
     >"/proc/self/fd/$validation_fd"
-validation_digest=$(sha256_descriptor "/proc/self/fd/$validation_fd")
-timerefresh_digest=$(python3 - "/proc/self/fd/$validation_fd" <<'PY' | \
-    python3 "$script_dir/regular_file.py" write "$run_dir/timerefresh.txt"
-import json
-from pathlib import Path
-import sys
-
-result = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-for measurement in result["timerefresh"]:
-    print(f'{measurement["seconds"]} seconds ({measurement["fps"]} fps)')
-PY
-)
-sync_proof_digest=$(printf '%s\n' \
-    'wineserver: using server-side synchronization.' | \
-    python3 "$script_dir/regular_file.py" write "$run_dir/sync-proof.txt")
+sealed_validation=$(python3 "$script_dir/regular_file.py" seal-validation-fd \
+    "$validation_fd" "$run_dir/timerefresh.txt" \
+    "$run_dir/sync-proof.txt")
+read -r validation_digest timerefresh_digest sync_proof_digest \
+    <<<"$sealed_validation"
+[[ $validation_digest =~ ^[0-9a-f]{64}$ ]]
+[[ $timerefresh_digest =~ ^[0-9a-f]{64}$ ]]
+[[ $sync_proof_digest =~ ^[0-9a-f]{64}$ ]]
 exec {validation_fd}>&-
 chmod 0444 "$run_dir/validation.json" "$run_dir/timerefresh.txt" \
     "$run_dir/sync-proof.txt"
@@ -752,12 +783,15 @@ chmod 0444 "$manifest_pending" "$decision_pending"
 python3 "$script_dir/regular_file.py" verify \
     "$run_dir" "$manifest_pending" \
     --alias decision.txt=.decision.pending \
+    --exact --allow-extra harness.log \
+    --allow-extra .SHA256SUMS.pending \
     --expected-manifest "$manifest_digest"
 mv -- "$manifest_pending" "$run_dir/SHA256SUMS"
 manifest_pending=
 python3 "$script_dir/regular_file.py" verify \
     "$run_dir" "$run_dir/SHA256SUMS" \
     --alias decision.txt=.decision.pending \
+    --exact --allow-extra harness.log --allow-extra SHA256SUMS \
     --expected-manifest "$manifest_digest"
 # Revalidate the exact published bytes after manifest installation.  A
 # missing or replaced log cannot be hidden between the earlier validation and
@@ -771,13 +805,14 @@ revalidation_digest=$(python3 "$script_dir/validate_q2rtx_logs.py" \
 python3 "$script_dir/regular_file.py" verify \
     "$run_dir" "$run_dir/SHA256SUMS" \
     --alias decision.txt=.decision.pending \
+    --exact --allow-extra harness.log --allow-extra SHA256SUMS \
     --expected-manifest "$manifest_digest"
 sealed_evidence_unchanged
-trap '' HUP INT TERM
 mv -- "$decision_pending" "$run_dir/decision.txt"
 decision_pending=
 python3 "$script_dir/regular_file.py" verify \
     "$run_dir" "$run_dir/SHA256SUMS" \
+    --exact --allow-extra harness.log --allow-extra SHA256SUMS \
     --expected-manifest "$manifest_digest"
 printf 'RUN_PASS=%s\n' "$run_id"
 completed=1

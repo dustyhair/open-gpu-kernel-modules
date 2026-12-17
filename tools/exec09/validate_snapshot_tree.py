@@ -33,6 +33,9 @@ def _entries(root: Path) -> list[Path]:
 def validate_root(root: Path, *, materialize: bool = True,
                   allowed_fifos: set[Path] | None = None) -> None:
     allowed_fifos = set() if allowed_fifos is None else allowed_fifos
+    if materialize and allowed_fifos:
+        raise SnapshotError("runtime FIFO exceptions require check-only mode")
+    seen_allowed_fifos: set[Path] = set()
     original_root = root.absolute()
     try:
         root_metadata = original_root.lstat()
@@ -55,6 +58,16 @@ def validate_root(root: Path, *, materialize: bool = True,
         writable_log_root = original_root / "baseq2" / "logs"
         links: list[tuple[Path, Path]] = []
         for path in _entries(root):
+            relative_path = path.relative_to(root)
+            metadata = path.stat(follow_symlinks=False)
+            if stat.S_ISFIFO(metadata.st_mode) and metadata.st_nlink != 1:
+                raise SnapshotError(f"runtime FIFO is multiply linked: {path}")
+            if relative_path in allowed_fifos:
+                if not stat.S_ISFIFO(metadata.st_mode):
+                    raise SnapshotError(
+                        f"allowed FIFO path is not a FIFO: {path}")
+                seen_allowed_fifos.add(relative_path)
+                continue
             if path.is_symlink():
                 try:
                     resolved = path.resolve(strict=True)
@@ -81,11 +94,13 @@ def validate_root(root: Path, *, materialize: bool = True,
                         raise SnapshotError(
                             f"input symlink reaches workload logs: {path}")
                 links.append((path, root / relative))
-            elif (stat.S_ISFIFO(path.stat(follow_symlinks=False).st_mode) and
-                  path.relative_to(root) in allowed_fifos):
-                pass
             elif not (path.is_file() or path.is_dir()):
                 raise SnapshotError(f"special input object: {path}")
+        missing_allowed = allowed_fifos - seen_allowed_fifos
+        if missing_allowed:
+            raise SnapshotError(
+                "allowed FIFO is absent: " +
+                ", ".join(str(path) for path in sorted(missing_allowed)))
         if materialize:
             # Workload execution must never consume a mutable symlink. Replace
             # every reviewed link with an independent copy while the tree is
@@ -127,12 +142,17 @@ def validate_root(root: Path, *, materialize: bool = True,
                 finally:
                     temporary.unlink(missing_ok=True)
         for path in _entries(root):
+            relative_path = path.relative_to(root)
+            metadata = path.stat(follow_symlinks=False)
+            if relative_path in allowed_fifos:
+                if (not stat.S_ISFIFO(metadata.st_mode) or
+                        metadata.st_nlink != 1):
+                    raise SnapshotError(
+                        f"allowed FIFO changed during validation: {path}")
+                continue
             if path.is_symlink():
                 raise SnapshotError(
                     f"input symlink remained after capture: {path}")
-            if (stat.S_ISFIFO(path.stat(follow_symlinks=False).st_mode) and
-                    path.relative_to(root) in allowed_fifos):
-                continue
             if not (path.is_file() or path.is_dir()):
                 raise SnapshotError(f"special input object: {path}")
             if (path.is_file() and
@@ -158,6 +178,9 @@ def main() -> int:
         if any(path.is_absolute() or ".." in path.parts
                for path in allowed_fifos):
             raise SnapshotError("allowed FIFO must be a safe relative path")
+        if allowed_fifos and len(args.roots) != 1:
+            raise SnapshotError(
+                "runtime FIFO exceptions require exactly one snapshot root")
         for root in args.roots:
             validate_root(root, materialize=not args.check_only,
                           allowed_fifos=allowed_fifos)

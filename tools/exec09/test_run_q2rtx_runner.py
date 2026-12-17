@@ -83,7 +83,8 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertIn('exec >"$run_dir/harness.log" 2>&1', self.source)
 
     def test_process_log_inode_is_pinned_before_launch(self):
-        create = self.source.index('exec {process_write_fd}>"$process_endpoint"')
+        create = self.source.index(
+            'exec {process_write_fd}>&"$process_guard_fd"')
         launch = self.source.index("set +e\n(")
         close = self.source.index('exec {process_write_fd}>&-')
         inspect = self.source.index('[[ -f $process_log && ! -L $process_log ]]')
@@ -95,8 +96,10 @@ class Q2RtxRunner(unittest.TestCase):
             'mkfifo -m 0600 "$console_endpoint" "$proton_endpoint" '
             '"$process_endpoint"', self.source)
         self.assertIn(
-            'exec cat -- "$process_endpoint" >&"$process_capture_fd"',
+            'exec cat <&"$process_read_fd" >&"$process_capture_fd"',
             self.source)
+        self.assertIn('process_endpoint_identity=$(stat -Lc', self.source)
+        self.assertIn('endpoints_unchanged', self.source)
         self.assertIn(
             'process_created_identity=$(stat -Lc \'%d:%i\' -- '
             '"/proc/self/fd/$process_log_fd")', self.source)
@@ -215,13 +218,15 @@ source_directories_unchanged
             '[[ $revalidation_digest == "$validation_digest" ]]',
             self.source)
         self.assertGreaterEqual(
-            self.source.count('regular_file.py" verify'), 3)
+            self.source.count('regular_file.py" verify'), 4)
+        self.assertEqual(self.source.count('--exact --allow-extra'), 4)
         self.assertIn(
             '--expected "q2rtx-console.log=$console_digest"', self.source)
         self.assertIn('-print -quit >|"$linked_inventory"', self.source)
 
     def run_cleanup(self, *, published, fail_temporary=False,
-                    partial_shim=False, exit_code=74):
+                    fail_input_cleanup=False, partial_shim=False,
+                    completed=False, exit_code=74):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -232,10 +237,14 @@ source_directories_unchanged
         pending = root / "pending"
         pending.write_text("pending\n")
         shim = root / "shim"
+        input_dir = root / "task-input"
+        if fail_input_cleanup:
+            input_dir.mkdir()
+            (input_dir / "retained").write_text("retain\n", encoding="utf-8")
         if partial_shim:
             shim.write_text("partial\n")
         environment = os.environ.copy()
-        if fail_temporary:
+        if fail_temporary or fail_input_cleanup:
             fake_bin = root / "bin"
             fake_bin.mkdir()
             fake_rm = fake_bin / "rm"
@@ -244,17 +253,23 @@ source_directories_unchanged
                 f"case \" $* \" in *' {pending} '*) exit 71;; esac\n"
                 "exec /bin/rm \"$@\"\n", encoding="utf-8")
             fake_rm.chmod(0o755)
+            fake_find = fake_bin / "find"
+            fake_find.write_text(
+                "#!/bin/sh\n"
+                f"case \"$1\" in {input_dir}) exit 71;; esac\n"
+                "exec /usr/bin/find \"$@\"\n", encoding="utf-8")
+            fake_find.chmod(0o755)
             environment["PATH"] = f"{fake_bin}:{environment['PATH']}"
         command = f"""
 set -euo pipefail
 run_dir={shlex.quote(str(run_dir))}
-input_dir={shlex.quote(str(root / 'absent-input'))}
+input_dir={shlex.quote(str(input_dir if fail_input_cleanup else root / 'absent-input'))}
 manifest_pending={shlex.quote(str(pending)) if fail_temporary else ''}
 decision_pending=
 linked_inventory=
 shim_exec_path={shlex.quote(str(shim))}
 shim_exec_created={1 if partial_shim else 0}
-completed=0
+completed={1 if completed else 0}
 {self.cleanup_function}
 trap cleanup_temporary EXIT
 exit {exit_code}
@@ -289,6 +304,41 @@ exit {exit_code}
             published=False, partial_shim=True)
         self.assertEqual(result.returncode, 74, result.stderr)
         self.assertFalse(shim.exists())
+
+    def test_late_cleanup_failure_revokes_completed_publication(self):
+        result, run_dir, _, _ = self.run_cleanup(
+            published=True, fail_input_cleanup=True, completed=True,
+            exit_code=0)
+        self.assertEqual(result.returncode, 71, result.stderr)
+        self.assertFalse((run_dir / "decision.txt").exists())
+        self.assertFalse((run_dir / "SHA256SUMS").exists())
+
+    def test_process_fifo_replacement_cannot_divert_pinned_stream(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            endpoint = root / "process.pipe"
+            replacement = root / "replacement"
+            capture = root / "capture"
+            command = f"""
+set -euo pipefail
+mkfifo {shlex.quote(str(endpoint))}
+exec {{guard}}<>{shlex.quote(str(endpoint))}
+exec {{reader}}<{shlex.quote(str(endpoint))}
+( exec {{guard}}>&-; exec cat <&$reader >{shlex.quote(str(capture))} ) &
+collector=$!
+exec {{writer}}>&$guard
+rm -- {shlex.quote(str(endpoint))}
+printf clean >{shlex.quote(str(endpoint))}
+printf 'fatal error\n' >&$writer
+exec {{writer}}>&- {{guard}}>&- {{reader}}<&-
+wait "$collector"
+[[ $(cat {shlex.quote(str(capture))}) == 'fatal error' ]]
+[[ $(cat {shlex.quote(str(endpoint))}) == clean ]]
+"""
+            result = subprocess.run(
+                ["bash", "-c", command], text=True, capture_output=True,
+                timeout=2, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_workload_and_console_paths_are_pinned(self):
         self.assertLess(
@@ -364,6 +414,9 @@ exit {exit_code}
         self.assertLess(decision_move, published)
         self.assertIn('cleanup_rc != 0 || ! completion', self.source)
         self.assertIn("trap 'exit 143' TERM", self.source)
+        # Signals are ignored only inside EXIT cleanup, never across the final
+        # publication window.
+        self.assertEqual(self.source.count("trap '' HUP INT TERM"), 1)
 
     def test_descriptor_limit_lowers_soft_before_hard(self):
         self.assertLess(self.source.index('ulimit -Sn "$nofile"'),

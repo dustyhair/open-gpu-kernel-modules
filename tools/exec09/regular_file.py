@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import stat
@@ -13,6 +14,15 @@ import sys
 
 class RegularFileError(RuntimeError):
     pass
+
+
+def _strict_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise RegularFileError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
 
 
 def read_regular(path: Path, label: str) -> bytes:
@@ -44,6 +54,34 @@ def read_regular(path: Path, label: str) -> bytes:
         return b"".join(chunks)
     finally:
         os.close(descriptor)
+
+
+def read_open_regular(descriptor: int, label: str) -> bytes:
+    """Read a caller-owned regular descriptor without reopening its path."""
+    duplicate = os.dup(descriptor)
+    try:
+        before = os.fstat(duplicate)
+        if not stat.S_ISREG(before.st_mode):
+            raise RegularFileError(f"{label} is not a regular file")
+        if before.st_nlink != 1:
+            raise RegularFileError(f"{label} is multiply linked")
+        os.lseek(duplicate, 0, os.SEEK_SET)
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(duplicate, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(duplicate)
+        identity = (before.st_dev, before.st_ino, before.st_size,
+                    before.st_mtime_ns, before.st_ctime_ns, before.st_nlink)
+        final_identity = (after.st_dev, after.st_ino, after.st_size,
+                          after.st_mtime_ns, after.st_ctime_ns, after.st_nlink)
+        if identity != final_identity:
+            raise RegularFileError(f"{label} changed while being read")
+        return b"".join(chunks)
+    finally:
+        os.close(duplicate)
 
 
 def digest_regular(path: Path, label: str) -> str:
@@ -139,10 +177,59 @@ def write_existing_regular(path: Path, content: bytes, label: str) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def _seal_validation_content(content: bytes, timerefresh: Path,
+                             sync_proof: Path) -> tuple[str, str, str]:
+    """Derive both text outputs from the exact JSON bytes being sealed."""
+    try:
+        result = json.loads(content.decode("utf-8", errors="strict"),
+                            object_pairs_hook=_strict_object,
+                            parse_constant=lambda value: (_ for _ in ()).throw(
+                                RegularFileError(
+                                    f"invalid JSON constant: {value}")))
+        measurements = result["timerefresh"]
+        if (not isinstance(measurements, list) or len(measurements) != 2 or
+                any(not isinstance(record, dict) or
+                    set(record) != {"seconds", "fps"} or
+                    not isinstance(record["seconds"], str) or
+                    not isinstance(record["fps"], str)
+                    for record in measurements)):
+            raise RegularFileError("invalid validation measurements")
+    except (KeyError, TypeError, UnicodeError, json.JSONDecodeError) as error:
+        raise RegularFileError("invalid validation JSON") from error
+    measurement_bytes = "".join(
+        f'{record["seconds"]} seconds ({record["fps"]} fps)\n'
+        for record in measurements).encode("utf-8")
+    sync_bytes = b"wineserver: using server-side synchronization.\n"
+    return (
+        hashlib.sha256(content).hexdigest(),
+        write_existing_regular(
+            timerefresh, measurement_bytes, "timerefresh output"),
+        write_existing_regular(sync_proof, sync_bytes, "sync proof output"),
+    )
+
+
+def seal_validation_outputs(validation: Path, timerefresh: Path,
+                            sync_proof: Path) -> tuple[str, str, str]:
+    """Derive outputs from one descriptor-first validation-path snapshot."""
+    return _seal_validation_content(
+        read_regular(validation, "validation JSON"), timerefresh, sync_proof)
+
+
+def seal_validation_descriptor(descriptor: int, timerefresh: Path,
+                               sync_proof: Path) -> tuple[str, str, str]:
+    """Derive outputs from the caller's already pinned validation file."""
+    return _seal_validation_content(
+        read_open_regular(descriptor, "validation JSON"),
+        timerefresh, sync_proof)
+
+
 def verify_manifest(root: Path, manifest: Path,
                     aliases: dict[str, str] | None = None,
-                    expected_manifest: str | None = None) -> None:
+                    expected_manifest: str | None = None,
+                    exact: bool = False,
+                    allowed_extra: set[str] | None = None) -> None:
     aliases = {} if aliases is None else aliases
+    allowed_extra = set() if allowed_extra is None else allowed_extra
     content = read_regular(manifest, "evidence manifest")
     if (expected_manifest is not None and
             hashlib.sha256(content).hexdigest() != expected_manifest):
@@ -154,6 +241,23 @@ def verify_manifest(root: Path, manifest: Path,
             root / actual_name, f"published evidence {name}")
         if actual != expected:
             raise RegularFileError(f"published evidence differs: {name}")
+    if exact:
+        if not root.is_dir() or root.is_symlink():
+            raise RegularFileError("evidence root is not a real directory")
+        actual_names = {entry.name for entry in root.iterdir()}
+        expected_names = {
+            aliases.get(name, name) for _, name in records
+        } | allowed_extra
+        missing = sorted(expected_names - actual_names)
+        unexpected = sorted(actual_names - expected_names)
+        if missing or unexpected:
+            detail = []
+            if missing:
+                detail.append("missing: " + ", ".join(missing))
+            if unexpected:
+                detail.append("unexpected: " + ", ".join(unexpected))
+            raise RegularFileError(
+                "published inventory differs (" + "; ".join(detail) + ")")
 
 
 def expected_digest(value: str) -> tuple[str, str]:
@@ -197,6 +301,14 @@ def main() -> int:
     hash_parser.add_argument("path", type=Path)
     write_parser = subparsers.add_parser("write")
     write_parser.add_argument("path", type=Path)
+    seal_parser = subparsers.add_parser("seal-validation")
+    seal_parser.add_argument("validation", type=Path)
+    seal_parser.add_argument("timerefresh", type=Path)
+    seal_parser.add_argument("sync_proof", type=Path)
+    seal_fd_parser = subparsers.add_parser("seal-validation-fd")
+    seal_fd_parser.add_argument("descriptor", type=int)
+    seal_fd_parser.add_argument("timerefresh", type=Path)
+    seal_fd_parser.add_argument("sync_proof", type=Path)
     build_parser = subparsers.add_parser("build")
     build_parser.add_argument("root", type=Path)
     build_parser.add_argument("--exclude", action="append", default=[])
@@ -214,6 +326,9 @@ def main() -> int:
     verify_parser.add_argument("--alias", action="append", type=alias,
                                default=[])
     verify_parser.add_argument("--expected-manifest", type=sha256_digest)
+    verify_parser.add_argument("--exact", action="store_true")
+    verify_parser.add_argument("--allow-extra", action="append",
+                               type=safe_name, default=[])
     args = parser.parse_args()
     try:
         if args.command == "hash":
@@ -221,6 +336,12 @@ def main() -> int:
         elif args.command == "write":
             print(write_existing_regular(
                 args.path, sys.stdin.buffer.read(), "regular output"))
+        elif args.command == "seal-validation":
+            print(" ".join(seal_validation_outputs(
+                args.validation, args.timerefresh, args.sync_proof)))
+        elif args.command == "seal-validation-fd":
+            print(" ".join(seal_validation_descriptor(
+                args.descriptor, args.timerefresh, args.sync_proof)))
         elif args.command == "build":
             expected = dict(args.expected)
             if len(expected) != len(args.expected):
@@ -244,7 +365,8 @@ def main() -> int:
             if len(aliases) != len(args.alias):
                 raise RegularFileError("duplicate manifest alias")
             verify_manifest(args.root, args.manifest, aliases,
-                            args.expected_manifest)
+                            args.expected_manifest, args.exact,
+                            set(args.allow_extra))
     except (OSError, RegularFileError) as error:
         print(f"HOLD regular-file verification: {error}", file=sys.stderr)
         return 1

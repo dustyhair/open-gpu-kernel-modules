@@ -168,6 +168,42 @@ class SnapshotTree(unittest.TestCase):
                     root, materialize=False,
                     allowed_fifos={Path("baseq2/logs/console.log")})
 
+    def test_allowed_fifo_path_must_be_a_fifo(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            logs = root / "baseq2" / "logs"
+            logs.mkdir(parents=True)
+            (logs / "console.log").write_bytes(b"")
+            with self.assertRaisesRegex(SNAPSHOT.SnapshotError,
+                                        "is not a FIFO"):
+                SNAPSHOT.validate_root(
+                    root, materialize=False,
+                    allowed_fifos={Path("baseq2/logs/console.log")})
+
+    def test_allowed_fifo_must_not_be_hardlinked(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            logs = root / "baseq2" / "logs"
+            logs.mkdir(parents=True)
+            console = logs / "console.log"
+            os.mkfifo(console)
+            os.link(console, root / "fifo-alias")
+            with self.assertRaisesRegex(SNAPSHOT.SnapshotError,
+                                        "multiply linked"):
+                SNAPSHOT.validate_root(
+                    root, materialize=False,
+                    allowed_fifos={Path("baseq2/logs/console.log")})
+
+    def test_allowed_fifo_must_exist_in_exact_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "baseq2" / "logs").mkdir(parents=True)
+            with self.assertRaisesRegex(SNAPSHOT.SnapshotError,
+                                        "allowed FIFO is absent"):
+                SNAPSHOT.validate_root(
+                    root, materialize=False,
+                    allowed_fifos={Path("baseq2/logs/console.log")})
+
 
 if __name__ == "__main__":
     unittest.main()
