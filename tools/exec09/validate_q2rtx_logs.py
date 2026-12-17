@@ -72,10 +72,10 @@ def read_regular_text(path: Path, label: str) -> str:
              getattr(os, "O_NONBLOCK", 0))
     descriptor = os.open(path, flags)
     try:
-        metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode):
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
             raise ValidationError(f"{label} is not a regular file")
-        if metadata.st_nlink != 1:
+        if before.st_nlink != 1:
             raise ValidationError(f"{label} is multiply linked")
         chunks = []
         while True:
@@ -83,6 +83,15 @@ def read_regular_text(path: Path, label: str) -> str:
             if not chunk:
                 break
             chunks.append(chunk)
+        after = os.fstat(descriptor)
+        identity = (before.st_dev, before.st_ino, before.st_mode,
+                    before.st_nlink, before.st_size, before.st_mtime_ns,
+                    before.st_ctime_ns)
+        final_identity = (after.st_dev, after.st_ino, after.st_mode,
+                          after.st_nlink, after.st_size, after.st_mtime_ns,
+                          after.st_ctime_ns)
+        if identity != final_identity:
+            raise ValidationError(f"{label} changed while being read")
         return b"".join(chunks).decode("utf-8", errors="strict")
     finally:
         os.close(descriptor)
@@ -103,6 +112,23 @@ def semantic(content: str) -> str:
 def compact_semantic(content: str) -> str:
     """Remove trusted timestamps and all whitespace for split-token checks."""
     return re.sub(r"\s+", "", TIMESTAMP_TOKEN.sub("", content)).casefold()
+
+
+def write_new_regular(path: Path, content: str, label: str) -> None:
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+             getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    descriptor = os.open(path, flags, 0o444)
+    try:
+        payload_bytes = content.encode("utf-8")
+        written = 0
+        while written < len(payload_bytes):
+            count = os.write(descriptor, payload_bytes[written:])
+            if count <= 0:
+                raise ValidationError(f"unable to write {label}")
+            written += count
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def validate(console: str, proton: str, process: str,
@@ -168,6 +194,28 @@ def validate(console: str, proton: str, process: str,
         if records != [(expected_source, expected)]:
             raise ValidationError(f"ambiguous workload identity for {label}")
         identity_records[label] = records
+    # Exact line records above establish the required values.  Independently
+    # count each field key after removing trusted timestamps and all
+    # whitespace, so a contradictory record cannot hide across line breaks.
+    compact_sources = {
+        source: compact_semantic(content) for source, content in (
+            ("console", console), ("proton", proton), ("process", process))
+    }
+    identity_keys = {
+        "engine version": r"engineversion:",
+        "map spawn": r"spawnserver:",
+        "map loading": r"loadingdemo",
+        "Proton version": r"proton:",
+        "Steam application ID": r"steamgameid:",
+        "Proton command": r"command:",
+        "FP16 support": r"fp16support:",
+        "loaded game library": r"loadedgamelibraryfrom",
+    }
+    for label, pattern in identity_keys.items():
+        count = sum(len(re.findall(pattern, content, re.IGNORECASE))
+                    for content in compact_sources.values())
+        if count != 1:
+            raise ValidationError(f"ambiguous split workload identity for {label}")
     command_lines = [identity_records["Proton command"][0][1]]
     try:
         observed_command = ast.literal_eval(command_lines[0][len("Command: "):])
@@ -272,13 +320,23 @@ def main() -> int:
     parser.add_argument("--process", type=Path, required=True)
     parser.add_argument("--requested-sync", choices=("server", "esync"),
                         required=True)
+    parser.add_argument("--timerefresh-out", type=Path)
+    parser.add_argument("--sync-proof-out", type=Path)
     args = parser.parse_args()
     try:
-        result = validate(
-            read_regular_text(args.console, "console log"),
-            read_regular_text(args.proton, "Proton log"),
-            read_regular_text(args.process, "process log"),
-            args.requested_sync)
+        console = read_regular_text(args.console, "console log")
+        proton = read_regular_text(args.proton, "Proton log")
+        process = read_regular_text(args.process, "process log")
+        result = validate(console, proton, process, args.requested_sync)
+        if args.timerefresh_out is not None:
+            measurements = [line for line in console.splitlines()
+                            if TIMEREFRESH.fullmatch(line)]
+            write_new_regular(args.timerefresh_out,
+                              "\n".join(measurements) + "\n",
+                              "timerefresh evidence")
+        if args.sync_proof_out is not None:
+            write_new_regular(args.sync_proof_out, SERVER_SYNC + "\n",
+                              "synchronization proof")
     except (OSError, UnicodeError, ValidationError) as error:
         print(f"Q2RTX_EVIDENCE_HOLD: {error}", file=sys.stderr)
         return 1

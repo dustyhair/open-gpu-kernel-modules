@@ -2,6 +2,7 @@
 """Adversarial tests for workload snapshot symlink validation."""
 
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -106,6 +107,43 @@ class SnapshotTree(unittest.TestCase):
             with self.assertRaisesRegex(
                     SNAPSHOT.SnapshotError, "targets an ancestor"):
                 SNAPSHOT.validate_root(root)
+
+    def test_symlink_root_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            actual = base / "actual"
+            actual.mkdir()
+            linked = base / "linked"
+            linked.symlink_to(actual, target_is_directory=True)
+            with self.assertRaisesRegex(
+                    SNAPSHOT.SnapshotError, "not a directory"):
+                SNAPSHOT.validate_root(linked)
+
+    def test_hardlink_is_materialized_as_independent_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            original = root / "original"
+            alias = root / "alias"
+            original.write_bytes(b"input")
+            os.link(original, alias)
+            SNAPSHOT.validate_root(root)
+            self.assertEqual(original.read_bytes(), alias.read_bytes())
+            self.assertNotEqual(original.stat().st_ino, alias.stat().st_ino)
+            self.assertEqual(original.stat().st_nlink, 1)
+            self.assertEqual(alias.stat().st_nlink, 1)
+
+    def test_existing_materializing_name_is_not_reused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = root / "target"
+            alias = root / "alias"
+            existing = root / "alias.materializing"
+            target.write_bytes(b"input")
+            existing.write_bytes(b"preserve")
+            alias.symlink_to(target.name)
+            SNAPSHOT.validate_root(root)
+            self.assertEqual(alias.read_bytes(), b"input")
+            self.assertEqual(existing.read_bytes(), b"preserve")
 
 
 if __name__ == "__main__":

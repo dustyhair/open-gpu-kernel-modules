@@ -2,6 +2,7 @@
 """Adversarial tests for nonblocking EXEC09 regular-file capture."""
 
 import importlib.util
+import hashlib
 import os
 from pathlib import Path
 import tempfile
@@ -88,6 +89,46 @@ class RegularFiles(unittest.TestCase):
                                         "digest differs"):
                 REGULAR.build_manifest(
                     root, set(), {"payload": expected})
+
+    def test_manifest_requires_declared_inventory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "payload").write_bytes(b"evidence")
+            with self.assertRaisesRegex(REGULAR.RegularFileError,
+                                        "missing expected evidence"):
+                REGULAR.build_manifest(
+                    root, set(), {}, {"payload", "input-pins.sha256"})
+
+    def test_published_manifest_is_bound_to_original_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            payload = root / "payload"
+            payload.write_bytes(b"evidence")
+            manifest = root / "manifest"
+            content = REGULAR.build_manifest(root, {"manifest"}, {})
+            manifest.write_bytes(content)
+            expected = hashlib.sha256(content).hexdigest()
+            REGULAR.verify_manifest(
+                root, manifest, expected_manifest=expected)
+            manifest.write_text(
+                f"{REGULAR.digest_regular(payload, 'payload')}  payload\n"
+                "0" * 64 + "  omitted\n", encoding="utf-8")
+            with self.assertRaisesRegex(REGULAR.RegularFileError,
+                                        "sealed bytes"):
+                REGULAR.verify_manifest(
+                    root, manifest, expected_manifest=expected)
+
+    def test_pending_decision_alias_is_verified(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pending = root / ".decision.pending"
+            pending.write_bytes(b"RUN_PASS=01-A\n")
+            digest = REGULAR.digest_regular(pending, "pending decision")
+            manifest = root / "manifest"
+            manifest.write_text(
+                f"{digest}  decision.txt\n", encoding="utf-8")
+            REGULAR.verify_manifest(
+                root, manifest, {"decision.txt": ".decision.pending"})
 
 
 if __name__ == "__main__":

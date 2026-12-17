@@ -123,6 +123,31 @@ class Q2RtxLogValidator(unittest.TestCase):
         self.assertEqual(result["observed_geometry"],
                          "NOT_EMITTED_BY_WORKLOAD")
 
+    def test_split_identity_records_are_rejected(self):
+        mutations = (
+            ("proton", "SteamGameId\n : 999"),
+            ("proton", "Command\n: ['other.exe']"),
+            ("console", "Engine\nversion: other"),
+            ("console", "loading\ndemo2"),
+        )
+        for source, record in mutations:
+            with self.subTest(source=source, record=record), \
+                    self.assertRaisesRegex(
+                        VALIDATE.ValidationError, "ambiguous split"):
+                VALIDATE.validate(
+                    CONSOLE + ("\n" + record if source == "console" else ""),
+                    PROTON + ("\n" + record if source == "proton" else ""),
+                    "", "server")
+
+    def test_conflicting_fp16_and_library_records_are_rejected(self):
+        for record in (
+                "FP16 support: no",
+                r"Loaded game library from .\baseq2\other.dll"):
+            with self.subTest(record=record), self.assertRaisesRegex(
+                    VALIDATE.ValidationError, "ambiguous split"):
+                VALIDATE.validate(CONSOLE + "\n" + record, PROTON, "",
+                                  "server")
+
     def test_special_standalone_log_is_rejected_without_blocking(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

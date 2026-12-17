@@ -189,13 +189,17 @@ def checked_directory(path: Path, label: str) -> Path:
     else:
         current = Path.cwd()
         parts = raw.parts
+    descended = False
     for part in parts:
         if part in ("", "."):
             continue
         if part == "..":
+            require(not descended,
+                    f"{label} contains an embedded parent traversal: {path}")
             current = current.parent
             continue
         current /= part
+        descended = True
         require(not current.is_symlink(), f"{label} contains a symlink: {current}")
         require(current.is_dir(),
                 f"{label} component is not a directory: {current}")
@@ -303,6 +307,7 @@ def snapshot_relative_file(root_fd: int, relative: Path, label: str,
     descriptor = open_relative_unlinked_file(root_fd, relative, label)
     try:
         metadata = os.fstat(descriptor)
+        require(metadata.st_nlink == 1, f"{label} became multiply linked")
         identity = (
             metadata.st_dev, metadata.st_ino, metadata.st_mode,
             metadata.st_nlink, metadata.st_size, metadata.st_mtime_ns,
@@ -543,12 +548,14 @@ def evidence_snapshot_seal(snapshots: list[tuple[str, int, dict]]) -> str:
 
 def verify_external(q2rtx_dir: Path,
                     sync_dir: Path) -> tuple[int, int, str]:
-    q2rtx_dir, q2_fd, q2_identity = open_checked_directory(
-        q2rtx_dir, "Q2RTX evidence root")
-    sync_dir, sync_fd, sync_identity = open_checked_directory(
-        sync_dir, "synchronization evidence root")
+    q2_fd = None
+    sync_fd = None
     snapshots = []
     try:
+        q2rtx_dir, q2_fd, q2_identity = open_checked_directory(
+            q2rtx_dir, "Q2RTX evidence root")
+        sync_dir, sync_fd, sync_identity = open_checked_directory(
+            sync_dir, "synchronization evidence root")
         q2_manifest = snapshot_relative_file(
             q2_fd, Path("EVIDENCE.sha256"), "Q2RTX evidence manifest",
             EXPECTED_EVIDENCE["q2rtx_evidence_manifest_sha256"])
@@ -585,8 +592,10 @@ def verify_external(q2rtx_dir: Path,
     finally:
         for _, _, snapshot in snapshots:
             os.close(snapshot["fd"])
-        os.close(q2_fd)
-        os.close(sync_fd)
+        if q2_fd is not None:
+            os.close(q2_fd)
+        if sync_fd is not None:
+            os.close(sync_fd)
 
 
 def main() -> int:

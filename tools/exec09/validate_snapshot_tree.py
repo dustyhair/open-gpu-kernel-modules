@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import stat
 import sys
+import tempfile
 
 
 class SnapshotError(RuntimeError):
@@ -20,9 +21,13 @@ def _entries(root: Path) -> list[Path]:
 
 
 def validate_root(root: Path, *, materialize: bool = True) -> None:
-    root = root.resolve(strict=True)
-    if not root.is_dir():
+    try:
+        root_metadata = root.lstat()
+    except OSError as error:
+        raise SnapshotError(f"cannot inspect snapshot root: {root}") from error
+    if not stat.S_ISDIR(root_metadata.st_mode) or root.is_symlink():
         raise SnapshotError(f"snapshot root is not a directory: {root}")
+    root = root.absolute()
     writable_log_root = root / "baseq2" / "logs"
     links: list[tuple[Path, Path]] = []
     for path in _entries(root):
@@ -65,14 +70,39 @@ def validate_root(root: Path, *, materialize: bool = True) -> None:
                 if not stat.S_ISREG(metadata.st_mode):
                     raise SnapshotError(
                         f"input symlink target is not regular: {path}")
-                temporary = path.with_name(path.name + ".materializing")
-                shutil.copy2(resolved, temporary, follow_symlinks=True)
+                descriptor, temporary_name = tempfile.mkstemp(
+                    prefix=f".{path.name}.", suffix=".materializing",
+                    dir=path.parent)
+                os.close(descriptor)
+                temporary = Path(temporary_name)
+                try:
+                    shutil.copy2(resolved, temporary, follow_symlinks=True)
+                    os.replace(temporary, path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        # Hardlinks are aliases too.  Replace every multiply-linked regular
+        # input with independent bytes before the workload can consume it.
+        for path in [entry for entry in _entries(root) if entry.is_file()]:
+            metadata = path.stat(follow_symlinks=False)
+            if metadata.st_nlink == 1:
+                continue
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{path.name}.", suffix=".materializing",
+                dir=path.parent)
+            os.close(descriptor)
+            temporary = Path(temporary_name)
+            try:
+                shutil.copy2(path, temporary, follow_symlinks=False)
                 os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
     for path in _entries(root):
         if path.is_symlink():
             raise SnapshotError(f"input symlink remained after capture: {path}")
         if not (path.is_file() or path.is_dir()):
             raise SnapshotError(f"special input object: {path}")
+        if path.is_file() and path.stat(follow_symlinks=False).st_nlink != 1:
+            raise SnapshotError(f"multiply-linked input remained: {path}")
 
 
 def main() -> int:

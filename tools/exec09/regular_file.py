@@ -76,7 +76,9 @@ def parse_manifest(content: bytes) -> list[tuple[str, str]]:
 
 
 def build_manifest(root: Path, excluded: set[str],
-                   expected: dict[str, str]) -> bytes:
+                   expected: dict[str, str],
+                   required: set[str] | None = None) -> bytes:
+    required = set() if required is None else required
     if not root.is_dir() or root.is_symlink():
         raise RegularFileError("evidence root is not a real directory")
     names = sorted(entry.name for entry in root.iterdir()
@@ -87,7 +89,7 @@ def build_manifest(root: Path, excluded: set[str],
         if name in expected and expected[name] != digest:
             raise RegularFileError(f"evidence digest differs: {name}")
         records.append(f"{digest}  {name}\n")
-    missing = sorted(set(expected) - set(names))
+    missing = sorted((set(expected) | required) - set(names))
     if missing:
         raise RegularFileError(
             "missing expected evidence: " + ", ".join(missing))
@@ -96,10 +98,19 @@ def build_manifest(root: Path, excluded: set[str],
     return "".join(records).encode("utf-8")
 
 
-def verify_manifest(root: Path, manifest: Path) -> None:
-    records = parse_manifest(read_regular(manifest, "evidence manifest"))
+def verify_manifest(root: Path, manifest: Path,
+                    aliases: dict[str, str] | None = None,
+                    expected_manifest: str | None = None) -> None:
+    aliases = {} if aliases is None else aliases
+    content = read_regular(manifest, "evidence manifest")
+    if (expected_manifest is not None and
+            hashlib.sha256(content).hexdigest() != expected_manifest):
+        raise RegularFileError("evidence manifest differs from its sealed bytes")
+    records = parse_manifest(content)
     for expected, name in records:
-        actual = digest_regular(root / name, f"published evidence {name}")
+        actual_name = aliases.get(name, name)
+        actual = digest_regular(
+            root / actual_name, f"published evidence {name}")
         if actual != expected:
             raise RegularFileError(f"published evidence differs: {name}")
 
@@ -115,6 +126,29 @@ def expected_digest(value: str) -> tuple[str, str]:
     return name, digest
 
 
+def safe_name(value: str) -> str:
+    relative = Path(value)
+    if (not value or relative.is_absolute() or ".." in relative.parts or
+            len(relative.parts) != 1):
+        raise argparse.ArgumentTypeError("expected one safe leaf name")
+    return value
+
+
+def alias(value: str) -> tuple[str, str]:
+    try:
+        name, actual = value.split("=", 1)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("alias must be NAME=ACTUAL") from error
+    return safe_name(name), safe_name(actual)
+
+
+def sha256_digest(value: str) -> str:
+    if (len(value) != 64 or
+            any(char not in "0123456789abcdef" for char in value)):
+        raise argparse.ArgumentTypeError("expected a lowercase SHA-256 digest")
+    return value
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -125,9 +159,14 @@ def main() -> int:
     build_parser.add_argument("--exclude", action="append", default=[])
     build_parser.add_argument("--expected", action="append",
                               type=expected_digest, default=[])
+    build_parser.add_argument("--required", action="append",
+                              type=safe_name, default=[])
     verify_parser = subparsers.add_parser("verify")
     verify_parser.add_argument("root", type=Path)
     verify_parser.add_argument("manifest", type=Path)
+    verify_parser.add_argument("--alias", action="append", type=alias,
+                               default=[])
+    verify_parser.add_argument("--expected-manifest", type=sha256_digest)
     args = parser.parse_args()
     try:
         if args.command == "hash":
@@ -136,10 +175,17 @@ def main() -> int:
             expected = dict(args.expected)
             if len(expected) != len(args.expected):
                 raise RegularFileError("duplicate expected evidence name")
+            required = set(args.required)
+            if len(required) != len(args.required):
+                raise RegularFileError("duplicate required evidence name")
             sys.stdout.buffer.write(build_manifest(
-                args.root, set(args.exclude), expected))
+                args.root, set(args.exclude), expected, required))
         else:
-            verify_manifest(args.root, args.manifest)
+            aliases = dict(args.alias)
+            if len(aliases) != len(args.alias):
+                raise RegularFileError("duplicate manifest alias")
+            verify_manifest(args.root, args.manifest, aliases,
+                            args.expected_manifest)
     except (OSError, RegularFileError) as error:
         print(f"HOLD regular-file verification: {error}", file=sys.stderr)
         return 1

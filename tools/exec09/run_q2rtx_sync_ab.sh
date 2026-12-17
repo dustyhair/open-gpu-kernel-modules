@@ -224,14 +224,14 @@ shim_exec_path=/run/exec09-q2rtx-$run_id-memfd-shim.so
 shim_exec_created=0
 revalidation=
 manifest_pending=
-manifest_verify_pending=
 decision_pending=
 linked_inventory=
 process_collector_pid=
-published=0
+completed=0
 cleanup_temporary()
 {
-    local cleanup_rc=$? command_rc
+    local cleanup_rc=$? command_rc completion
+    completion=${completed:-0}
     trap - EXIT
     # Cleanup must continue after an individual failure.  In particular, a
     # failed temporary-file cleanup after publication must still revoke both
@@ -242,8 +242,7 @@ cleanup_temporary()
         wait "$process_collector_pid" 2>/dev/null
     fi
     for temporary in "${revalidation:-}" "${manifest_pending:-}" \
-        "${manifest_verify_pending:-}" "${decision_pending:-}" \
-        "${linked_inventory:-}"; do
+        "${decision_pending:-}" "${linked_inventory:-}"; do
         [[ -z $temporary ]] && continue
         rm -f -- "$temporary"
         command_rc=$?
@@ -251,7 +250,7 @@ cleanup_temporary()
             cleanup_rc=$command_rc
         fi
     done
-    if (( cleanup_rc != 0 || ! published )); then
+    if (( cleanup_rc != 0 || ! completion )); then
         rm -f -- "$run_dir/decision.txt" "$run_dir/SHA256SUMS" \
             "$run_dir/.decision.pending" "$run_dir/.SHA256SUMS.pending"
         command_rc=$?
@@ -259,7 +258,7 @@ cleanup_temporary()
             cleanup_rc=$command_rc
         fi
     fi
-    if [[ -d ${input_dir:-} ]]; then
+    if (( completion )) && [[ -d ${input_dir:-} ]]; then
         find "$input_dir" -type d -exec chmod u+w {} +
         command_rc=$?
         if (( command_rc != 0 && cleanup_rc == 0 )); then
@@ -281,6 +280,9 @@ cleanup_temporary()
     exit "$cleanup_rc"
 }
 trap cleanup_temporary EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 proton_root=$(dirname -- "$proton")
 proton_name=$(basename -- "$proton")
 # Nobody except root may traverse partially copied inputs.  Open the tree only
@@ -378,13 +380,21 @@ install -o root -g root -m 0600 /dev/null "$process_log"
 mkfifo -m 0600 "$process_pipe"
 # Descendants inherit only a pipe writer.  They can append diagnostics but
 # cannot seek back and erase an earlier fault from the trusted capture.
-cat -- "$process_pipe" >"$process_log" &
-process_collector_pid=$!
-exec {process_write_fd}>"$process_pipe"
 exec {process_log_fd}<"$process_log"
+exec {process_capture_fd}>"$process_log"
+exec {process_guard_fd}<>"$process_pipe"
+(
+    exec {process_guard_fd}>&-
+    exec cat -- "$process_pipe" >&"$process_capture_fd"
+) &
+process_collector_pid=$!
+kill -0 "$process_collector_pid"
+exec {process_write_fd}>"$process_pipe"
+exec {process_guard_fd}>&-
+exec {process_capture_fd}>&-
 console_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$console_fd")
 proton_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$proton_log_fd")
-process_created_identity=$(stat -Lc '%d:%i' -- "$process_pipe")
+process_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$process_log_fd")
 # Recheck the post-log tree.  A reviewed alias is now a regular independent
 # copy; any symlink introduced or retargeted after capture fails here.
 python3 "$script_dir/validate_snapshot_tree.py" --check-only \
@@ -451,21 +461,21 @@ set +e
 rc=$?
 exec {process_write_fd}>&-
 set -e
-printf 'PROCESS_RC=%s\n' "$rc"
 
 # Pin and freeze the two application-owned logs immediately when the primary
 # workload returns.  Waiting for any descendant-held process pipe must not
 # give a seekable log writer time to redefine the accepted bytes.
+initial_console_digest=$(sha256_descriptor "/proc/self/fd/$console_fd")
+initial_proton_log_digest=$(sha256_descriptor "/proc/self/fd/$proton_log_fd")
+chmod 0444 "$console_log" "$proton_log"
+chown root:root "$console_log" "$proton_log"
+printf 'PROCESS_RC=%s\n' "$rc"
 source_directories_unchanged
 snapshot_inputs_unchanged
 [[ -f $console_log && ! -L $console_log ]]
 [[ -f $proton_log && ! -L $proton_log ]]
 [[ $(stat -Lc '%d:%i' -- "$console_log") == "$console_created_identity" ]]
 [[ $(stat -Lc '%d:%i' -- "$proton_log") == "$proton_created_identity" ]]
-initial_console_digest=$(sha256_descriptor "/proc/self/fd/$console_fd")
-initial_proton_log_digest=$(sha256_descriptor "/proc/self/fd/$proton_log_fd")
-chmod 0444 "$console_log" "$proton_log"
-chown root:root "$console_log" "$proton_log"
 [[ $(stat -c %h -- "$console_log") == 1 ]]
 [[ $(stat -c %h -- "$proton_log") == 1 ]]
 
@@ -561,6 +571,23 @@ sealed_proton_identity=$(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
     "$run_dir/steam-1089130.log")
 sealed_process_identity=$(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
     "$run_dir/process.log")
+sealed_evidence_unchanged()
+{
+    [[ $(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
+        "$run_dir/q2rtx-console.log") == "$sealed_console_identity" ]] ||
+        return 1
+    [[ $(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
+        "$run_dir/steam-1089130.log") == "$sealed_proton_identity" ]] ||
+        return 1
+    [[ $(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
+        "$run_dir/process.log") == "$sealed_process_identity" ]] || return 1
+    [[ $(sha256_file "$run_dir/q2rtx-console.log") == \
+        "$console_digest" ]] || return 1
+    [[ $(sha256_file "$run_dir/steam-1089130.log") == \
+        "$proton_log_digest" ]] || return 1
+    [[ $(sha256_file "$run_dir/process.log") == \
+        "$process_log_digest" ]] || return 1
+}
 [[ $(sha256_file "$run_dir/q2rtx-console.log") == "$console_digest" ]]
 [[ $(sha256_file "$run_dir/steam-1089130.log") == "$proton_log_digest" ]]
 [[ $(sha256_file "$run_dir/process.log") == "$process_log_digest" ]]
@@ -582,11 +609,10 @@ python3 "$script_dir/validate_q2rtx_logs.py" \
     --console "$run_dir/q2rtx-console.log" \
     --proton "$run_dir/steam-1089130.log" \
     --process "$run_dir/process.log" \
-    --requested-sync "$requested_sync" >"$run_dir/validation.json"
-grep -E '[0-9.]+ seconds \([0-9.]+ fps\)' \
-    "$run_dir/q2rtx-console.log" >"$run_dir/timerefresh.txt"
-grep -F 'wineserver: using server-side synchronization.' \
-    "$run_dir/steam-1089130.log" >"$run_dir/sync-proof.txt"
+    --requested-sync "$requested_sync" \
+    --timerefresh-out "$run_dir/timerefresh.txt" \
+    --sync-proof-out "$run_dir/sync-proof.txt" \
+    >"$run_dir/validation.json"
 
 # Re-read the sealed logs after all extraction.  They are root-owned 0444
 # files, and the writable-FD census proved that no earlier writer survived.
@@ -628,22 +654,27 @@ python3 "$script_dir/regular_file.py" build "$run_dir" \
     --exclude harness.log --exclude SHA256SUMS --exclude decision.txt \
     --expected "q2rtx-console.log=$console_digest" \
     --expected "steam-1089130.log=$proton_log_digest" \
-    --expected "process.log=$process_log_digest" >|"$manifest_pending"
+    --expected "process.log=$process_log_digest" \
+    --required input-pins.sha256 --required live-pids.txt \
+    --required validation.json --required timerefresh.txt \
+    --required sync-proof.txt >|"$manifest_pending"
 decision_digest=$(sha256_file "$decision_pending")
 printf '%s  decision.txt\n' "$decision_digest" >>"$manifest_pending"
+manifest_digest=$(sha256_file "$manifest_pending")
 install -o root -g root -m 0444 "$manifest_pending" \
     "$run_dir/.SHA256SUMS.pending"
 install -o root -g root -m 0444 "$decision_pending" \
     "$run_dir/.decision.pending"
-manifest_verify_pending=$(mktemp "$output_dir/.${run_id}.verify.XXXXXX")
-sed 's/  decision.txt$/  .decision.pending/' \
-    "$run_dir/.SHA256SUMS.pending" >|"$manifest_verify_pending"
 python3 "$script_dir/regular_file.py" verify \
-    "$run_dir" "$manifest_verify_pending"
+    "$run_dir" "$run_dir/.SHA256SUMS.pending" \
+    --alias decision.txt=.decision.pending \
+    --expected-manifest "$manifest_digest"
 mv -- "$run_dir/.SHA256SUMS.pending" "$run_dir/SHA256SUMS"
 mv -- "$run_dir/.decision.pending" "$run_dir/decision.txt"
 python3 "$script_dir/regular_file.py" verify \
-    "$run_dir" "$run_dir/SHA256SUMS"
+    "$run_dir" "$run_dir/SHA256SUMS" \
+    --expected-manifest "$manifest_digest"
+cmp -s -- "$manifest_pending" "$run_dir/SHA256SUMS"
 # Revalidate the exact published bytes after manifest installation.  A
 # missing or replaced log cannot be hidden between the earlier validation and
 # PASS publication.
@@ -654,12 +685,14 @@ python3 "$script_dir/validate_q2rtx_logs.py" \
     --requested-sync "$requested_sync" >|"$revalidation"
 cmp -s -- "$run_dir/validation.json" "$revalidation"
 python3 "$script_dir/regular_file.py" verify \
-    "$run_dir" "$run_dir/SHA256SUMS"
-published=1
+    "$run_dir" "$run_dir/SHA256SUMS" \
+    --expected-manifest "$manifest_digest"
+cmp -s -- "$manifest_pending" "$run_dir/SHA256SUMS"
+sealed_evidence_unchanged
 rm -f -- "$decision_pending" "$manifest_pending" \
-    "$manifest_verify_pending" "$revalidation"
+    "$revalidation"
 decision_pending=
 manifest_pending=
-manifest_verify_pending=
 revalidation=
 printf 'RUN_PASS=%s\n' "$run_id"
+completed=1

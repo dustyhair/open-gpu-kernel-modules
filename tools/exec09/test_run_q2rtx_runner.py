@@ -92,7 +92,12 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertLess(close, inspect)
         self.assertIn(') >&"$process_write_fd" 2>&1', self.source)
         self.assertIn('mkfifo -m 0600 "$process_pipe"', self.source)
-        self.assertIn('cat -- "$process_pipe" >"$process_log" &', self.source)
+        self.assertIn(
+            'exec cat -- "$process_pipe" >&"$process_capture_fd"',
+            self.source)
+        self.assertIn(
+            'process_created_identity=$(stat -Lc \'%d:%i\' -- '
+            '"/proc/self/fd/$process_log_fd")', self.source)
         self.assertIn(
             '[[ $(stat -c %h -- "$process_log") == 1 ]]', self.source)
         self.assertLess(
@@ -351,10 +356,11 @@ exit {exit_code}
             'mv -- "$run_dir/.SHA256SUMS.pending" "$run_dir/SHA256SUMS"')
         decision_move = self.source.index(
             'mv -- "$run_dir/.decision.pending" "$run_dir/decision.txt"')
-        published = self.source.index("published=1", decision_move)
+        published = self.source.index("completed=1", decision_move)
         self.assertLess(manifest_move, decision_move)
         self.assertLess(decision_move, published)
-        self.assertIn('cleanup_rc != 0 || ! published', self.source)
+        self.assertIn('cleanup_rc != 0 || ! completion', self.source)
+        self.assertIn("trap 'exit 143' TERM", self.source)
 
     def test_descriptor_limit_lowers_soft_before_hard(self):
         self.assertLess(self.source.index('ulimit -Sn "$nofile"'),

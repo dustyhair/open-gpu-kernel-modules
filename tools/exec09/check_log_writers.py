@@ -72,24 +72,43 @@ def find_writers(proc_root: Path,
     """Return writers, raising when a complete task/fdinfo census is impossible."""
     if not proc_root.is_dir():
         raise CensusError(f"process root is absent: {proc_root}")
-    processes = [entry for entry in _directories(
-        proc_root, "process table", require_nonempty=True)
-        if entry.name.isdigit()]
-    if not processes:
-        raise CensusError("empty numeric process inventory")
     writers: set[str] = set()
-    for process in processes:
-        _inspect_descriptor_table(
-            process, process, f"{process.name}/process", targets, writers)
-        task_root = process / "task"
-        tasks = _directories(
-            task_root, f"task table {process.name}", require_nonempty=True)
-        for task in tasks:
-            if not task.name.isdigit():
-                raise CensusError(f"malformed task entry: {task}")
+    try:
+        own_metadata = Path("/proc/self").stat()
+        own_identity = (own_metadata.st_dev, own_metadata.st_ino)
+    except OSError:
+        own_identity = None
+    # Scan twice.  The first pass catches established writers; the second
+    # catches descriptors or processes added while that inventory was read.
+    # The scanner itself is excluded because enumerating its descriptor table
+    # necessarily creates a short-lived directory descriptor.
+    for _ in range(2):
+        processes = [entry for entry in _directories(
+            proc_root, "process table", require_nonempty=True)
+            if entry.name.isdigit()]
+        if not processes:
+            raise CensusError("empty numeric process inventory")
+        for process in processes:
+            try:
+                process_metadata = process.stat()
+            except OSError as error:
+                raise CensusError(
+                    f"cannot inspect process {process}: {error}") from error
+            if (own_identity is not None and
+                    (process_metadata.st_dev, process_metadata.st_ino) ==
+                    own_identity):
+                continue
             _inspect_descriptor_table(
-                process, task, f"{process.name}/task/{task.name}",
-                targets, writers)
+                process, process, f"{process.name}/process", targets, writers)
+            task_root = process / "task"
+            tasks = _directories(
+                task_root, f"task table {process.name}", require_nonempty=True)
+            for task in tasks:
+                if not task.name.isdigit():
+                    raise CensusError(f"malformed task entry: {task}")
+                _inspect_descriptor_table(
+                    process, task, f"{process.name}/task/{task.name}",
+                    targets, writers)
     return sorted(writers)
 
 

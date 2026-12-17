@@ -2,6 +2,7 @@
 """Adversarial tests for the complete task writable-descriptor census."""
 
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -129,6 +130,13 @@ class WriterCensus(unittest.TestCase):
             self.assertEqual(CENSUS.find_writers(
                 root, {(metadata.st_dev, metadata.st_ino)}),
                 ["pid=100 table=100/process fd=7"])
+
+    def test_scanner_excludes_its_own_transient_descriptors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / str(os.getpid())).symlink_to(
+                "/proc/self", target_is_directory=True)
+            self.assertEqual(CENSUS.find_writers(root, {(1, 2)}), [])
 
 
 if __name__ == "__main__":

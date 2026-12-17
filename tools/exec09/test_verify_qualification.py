@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -212,6 +213,16 @@ class QualificationVerifier(unittest.TestCase):
                     VERIFY.VerificationError, "contains a symlink"):
                 VERIFY.checked_directory(ambiguous, "evidence root")
 
+    def test_checked_directory_rejects_clean_parent_traversal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "A" / "tmp").mkdir(parents=True)
+            (root / "A" / "q").mkdir()
+            ambiguous = root / "A" / "tmp" / ".." / "q"
+            with self.assertRaisesRegex(
+                    VERIFY.VerificationError, "parent traversal"):
+                VERIFY.checked_directory(ambiguous, "evidence root")
+
     def test_checked_directory_rejects_invalid_parent_components(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -275,6 +286,32 @@ class QualificationVerifier(unittest.TestCase):
                     VERIFY.verify_file_snapshot(root_fd, snapshot)
             finally:
                 os.close(snapshot["fd"])
+                os.close(root_fd)
+
+    def test_open_snapshot_rejects_hardlink_after_descriptor_admission(self):
+        import os
+        with tempfile.TemporaryDirectory() as temp:
+            evidence = Path(temp)
+            payload = evidence / "payload"
+            payload.write_bytes(b"original")
+            root_fd = os.open(evidence, os.O_RDONLY | os.O_DIRECTORY)
+            original_open = VERIFY.open_relative_unlinked_file
+
+            def add_link_after_open(*args, **kwargs):
+                descriptor = original_open(*args, **kwargs)
+                (evidence / "late-link").hardlink_to(payload)
+                return descriptor
+
+            try:
+                with mock.patch.object(
+                        VERIFY, "open_relative_unlinked_file",
+                        side_effect=add_link_after_open), \
+                        self.assertRaisesRegex(
+                            VERIFY.VerificationError, "multiply linked"):
+                    VERIFY.snapshot_relative_file(
+                        root_fd, Path("payload"), "payload",
+                        VERIFY.digest(payload))
+            finally:
                 os.close(root_fd)
 
     def test_open_snapshot_rejects_path_replacement(self):
