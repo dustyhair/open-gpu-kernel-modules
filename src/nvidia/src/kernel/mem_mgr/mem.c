@@ -29,6 +29,7 @@
 #include "gpu/fifo/kernel_channel.h"
 #include "gpu/gr/kernel_graphics.h"
 #include "gpu/gpu_user_shared_data.h"
+#include "gpu/mem_mgr/context_dma.h"
 #include "mem_mgr/video_mem.h"
 #include "nv.h"
 #include "nv-priv.h"
@@ -63,6 +64,7 @@ void os_umem_import_cancel_completed(void *);
 #include "vgpu/vgpu_util.h"
 
 #include "class/cl0041.h" // NV04_MEMORY
+#include "class/cl0040.h" // NV01_MEMORY_LOCAL_USER
 #include "class/cl003e.h" // NV01_MEMORY_SYSTEM
 #include "class/cl0071.h" // NV01_MEMORY_SYSTEM_OS_DESCRIPTOR
 #include "class/cl00b1.h" // NV01_MEMORY_HW_RESOURCES
@@ -640,14 +642,29 @@ memCommitSysmemFreeAfterTlsChecked
 )
 {
     GpuUserSharedData *rusd;
+    VideoMemory *video;
+    Memory *memory;
 
-    if (ref == NULL || ref->pResource == NULL ||
-        ref->externalClassId != RM_USER_SHARED_DATA)
+    if (ref == NULL || ref->pResource == NULL)
         return NV_OK;
-    rusd = dynamicCast(ref->pResource, GpuUserSharedData);
-    if (rusd == NULL)
-        return NV_ERR_NOT_SUPPORTED;
-    return gpushareddataCommitFreeChecked(rusd, ref);
+    if (ref->externalClassId == RM_USER_SHARED_DATA)
+    {
+        rusd = dynamicCast(ref->pResource, GpuUserSharedData);
+        if (rusd == NULL)
+            return NV_ERR_NOT_SUPPORTED;
+        return gpushareddataCommitFreeChecked(rusd, ref);
+    }
+
+    video = dynamicCast(ref->pResource, VideoMemory);
+    if (video == NULL)
+        return NV_OK;
+    memory = staticCast(video, Memory);
+    if (memory->pGpu == NULL || !IsTU102(memory->pGpu) ||
+        IS_VIRTUAL(memory->pGpu) || !IS_GSP_CLIENT(memory->pGpu) ||
+        memory->pMemDesc == NULL || memory->pMemDesc->DupCount <= 1)
+        return NV_OK;
+
+    return memDetachLocalFbWrapperChecked(memory, NV_TRUE);
 }
 
 NV_STATUS memBeginSysmemLifetimeChecked(Memory *memory)
@@ -1893,6 +1910,279 @@ _memUnregisterFromGsp
 }
 
 #if defined(NV_SUNOS)
+NV_STATUS
+memValidateLocalFbWrapperChildChecked
+(
+    Memory *memory,
+    Memory *successor
+)
+{
+    MEMORY_DESCRIPTOR *m = memory != NULL ? memory->pMemDesc : NULL;
+    RsResourceRef *successorRef = successor != NULL ? RES_GET_REF(successor) : NULL;
+    RsResourceRef **ppContextRef;
+    RsResourceRef *contextRef;
+    RsResourceRef **ppMemoryRef;
+    ContextDma *contextDma;
+    RsIndexIter contextIt;
+    RsIndexIter memoryIt;
+
+    if (memory == NULL || successor == NULL || successor == memory ||
+        m == NULL || successor->pMemDesc != m || successorRef == NULL ||
+        successorRef->pClient == NULL || successorRef->pResource == NULL ||
+        successorRef->pParentRef == NULL || successorRef->bInvalidated ||
+        successorRef->internalClassId != classId(VideoMemory) ||
+        mapFind(&successorRef->pClient->resourceMap,
+                successorRef->hResource) != successorRef ||
+        multimapCountItems(&successorRef->depRefMap) != 1)
+        return NV_ERR_NOT_SUPPORTED;
+
+    contextIt = indexRefIter(&successorRef->depRefMap, classId(ContextDma));
+    ppContextRef = indexRefIterNext(&contextIt) ? contextIt.pValue : NULL;
+    if (ppContextRef == NULL || (contextRef = *ppContextRef) == NULL ||
+        contextRef->pClient != successorRef->pClient ||
+        contextRef->pResource == NULL || contextRef->pParentRef == NULL ||
+        contextRef->pParentRef != successorRef->pParentRef ||
+        contextRef->bInvalidated ||
+        contextRef->internalClassId != classId(ContextDma) ||
+        mapFind(&contextRef->pClient->resourceMap,
+                contextRef->hResource) != contextRef ||
+        indexRefIterNext(&contextIt) ||
+        multimapCountItems(&contextRef->depBackRefMap) != 1)
+        return NV_ERR_NOT_SUPPORTED;
+
+    memoryIt = indexRefIter(&contextRef->depBackRefMap,
+                            classId(VideoMemory));
+    ppMemoryRef = indexRefIterNext(&memoryIt) ? memoryIt.pValue : NULL;
+    contextDma = dynamicCast(contextRef->pResource, ContextDma);
+    if (ppMemoryRef == NULL || *ppMemoryRef != successorRef ||
+        indexRefIterNext(&memoryIt) ||
+        contextDma == NULL || contextDma->pMemory != successor ||
+        RES_GET_REF(contextDma) != contextRef ||
+        contextDma->pGpu != memory->pGpu ||
+        contextDma->pDevice != memory->pDevice ||
+        contextRef->pParentRef != RES_GET_REF(contextDma->pDevice) ||
+        contextDma->pMemDesc == NULL ||
+        contextDma->pMemDesc->_pParentDescriptor != m ||
+        contextDma->pMemDesc->pGpu != m->pGpu)
+        return NV_ERR_NOT_SUPPORTED;
+
+    return NV_OK;
+}
+
+NV_STATUS
+memValidateLocalFbWrapperRollbackChecked
+(
+    Memory *memory,
+    Memory *successor
+)
+{
+    MEMORY_DESCRIPTOR *m = memory != NULL ? memory->pMemDesc : NULL;
+    RsResourceRef *ref = memory != NULL ? RES_GET_REF(memory) : NULL;
+    RsResourceRef *successorRef = successor != NULL ? RES_GET_REF(successor) : NULL;
+    RsResourceRef *refs[2] = { ref, successorRef };
+    NvU32 i;
+
+    if (memory == NULL || successor == NULL || successor == memory ||
+        m == NULL || successor->pMemDesc != m || m->DupCount != 2 ||
+        m->RefCount != 2 || m->childDescriptorCnt != 0 ||
+        memory->isMemDescOwner || !successor->isMemDescOwner ||
+        ref == NULL || successorRef == NULL || ref->pClient == NULL ||
+        successorRef->pClient != ref->pClient)
+        return NV_ERR_NOT_SUPPORTED;
+
+    for (i = 0; i < NV_ARRAY_ELEMENTS(refs); ++i)
+    {
+        RsResourceRef *candidate = refs[i];
+
+        if (candidate->pResource == NULL || candidate->bInvalidated ||
+            candidate->internalClassId != classId(VideoMemory) ||
+            mapFind(&candidate->pClient->resourceMap,
+                    candidate->hResource) != candidate ||
+            listCount(&candidate->cpuMappings) != 0 ||
+            listCount(&candidate->backRefs) != 0 ||
+            multimapCountItems(&candidate->childRefMap) != 0 ||
+            multimapCountItems(&candidate->depRefMap) != 0 ||
+            multimapCountItems(&candidate->depBackRefMap) != 0 ||
+            listCount(&candidate->interBackRefsMappable) != 0 ||
+            listCount(&candidate->interBackRefsContext) != 0 ||
+            mapCount(&candidate->interMappingContextMap) != 0)
+            return NV_ERR_NOT_SUPPORTED;
+    }
+
+    return NV_OK;
+}
+
+NV_STATUS
+memDetachLocalFbWrapperChecked
+(
+    Memory *memory,
+    NvBool  release
+)
+{
+    VideoMemory *video = memory != NULL ? dynamicCast(memory, VideoMemory) : NULL;
+    MEMORY_DESCRIPTOR *m = memory != NULL ? memory->pMemDesc : NULL;
+    PMA_ALLOC_INFO *pma = m != NULL ? m->pPmaAllocInfo : NULL;
+    Memory *successor = memory != NULL ? memory->dupListItem.pNext : NULL;
+    RsResourceRef *oldRef = memory != NULL ? RES_GET_REF(memory) : NULL;
+    RsResourceRef *successorRef = successor != NULL ? RES_GET_REF(successor) : NULL;
+    NvBool ownerTransfer = memory != NULL && memory->isMemDescOwner;
+    RsResourceRef *ownerRef = ownerTransfer ? oldRef : successorRef;
+    NvBool contextDmaShape = m != NULL && pma != NULL &&
+        m->DupCount == 2 && m->RefCount == 3 &&
+        m->childDescriptorCnt == 1 && pma->refCount == 2;
+    NvBool rollbackShape = m != NULL && pma != NULL &&
+        m->DupCount == 2 && m->RefCount == 2 &&
+        m->childDescriptorCnt == 0 && pma->refCount == 2 &&
+        memory != NULL && !memory->isMemDescOwner;
+    NvU64 reject = 0;
+
+#define OWNER_TRANSFER_REJECT(_bit, _condition) \
+    do { if (_condition) reject |= NVBIT64(_bit); } while (0)
+    OWNER_TRANSFER_REJECT(0, video == NULL || !rmapiLockIsWriteOwner());
+    OWNER_TRANSFER_REJECT(1, memory == NULL || memory->pGpu == NULL ||
+        memory->pDevice == NULL ||
+        (!rmGpuLockIsOwner() && memory != NULL && memory->pGpu != NULL &&
+         !rmDeviceGpuLockIsOwner(memory->pGpu->gpuInstance)));
+    OWNER_TRANSFER_REJECT(2, memory == NULL || m == NULL || pma == NULL ||
+        (!contextDmaShape && !rollbackShape) ||
+        osIsRaisedIRQL() || memdescGetDestroyCallbackList(m) != NULL);
+    OWNER_TRANSFER_REJECT(3, successor == NULL || successor == memory ||
+        (successor != NULL &&
+         successor->isMemDescOwner == ownerTransfer) ||
+        (successor != NULL && successor->pMemDesc != m));
+    OWNER_TRANSFER_REJECT(4, oldRef == NULL || oldRef->pClient == NULL ||
+        oldRef->pParentRef == NULL ||
+        oldRef->pResource != staticCast(memory, RsResource) ||
+        successorRef == NULL ||
+        (successorRef != NULL && successorRef->pClient == NULL) ||
+        (successorRef != NULL && successorRef->pParentRef == NULL) ||
+        (successorRef != NULL &&
+         successorRef->pResource != staticCast(successor, RsResource)));
+    OWNER_TRANSFER_REJECT(5, pma == NULL || ownerRef == NULL ||
+        ownerRef->pClient == NULL || ownerRef->pParentRef == NULL ||
+        pma->sunosFbRemoteState != NV_PMA_SUNOS_FB_REMOTE_LOCAL ||
+        pma->sunosFbOwnerClient != ownerRef->pClient->hClient ||
+        pma->sunosFbOwnerParent != ownerRef->pParentRef->hResource ||
+        pma->sunosFbOwnerMemory != ownerRef->hResource);
+    OWNER_TRANSFER_REJECT(6, oldRef == NULL || successor == NULL ||
+        successorRef == NULL ||
+        successorRef->pClient == NULL || successorRef->pParentRef == NULL ||
+        (oldRef != NULL && successorRef->pClient != oldRef->pClient) ||
+        successorRef->externalClassId != NV01_MEMORY_LOCAL_USER ||
+        successorRef->internalClassId != classId(VideoMemory) ||
+        successor->categoryClassId != NV01_MEMORY_LOCAL_USER ||
+        successor->pGpu != memory->pGpu || successor->pDevice == NULL ||
+        successor->pSubDevice != NULL ||
+        successorRef->pParentRef != RES_GET_REF(successor->pDevice) ||
+        GPU_RES_GET_GPU(successor->pDevice) != memory->pGpu);
+    OWNER_TRANSFER_REJECT(7, successor == NULL ||
+        successor->bRegisteredWithGsp || successor->bRpcAlloc ||
+        staticCast(successor, RmResource)->bRpcFree);
+    OWNER_TRANSFER_REJECT(8, memory == NULL || successor == NULL ||
+        memory->RefCount != (ownerTransfer ? 1U : 0U) ||
+        successor->RefCount != (ownerTransfer ? 0U : 1U));
+    OWNER_TRANSFER_REJECT(9, memory == NULL || memory->pGpu == NULL ||
+        !IsTU102(memory->pGpu) || IS_VIRTUAL(memory->pGpu) ||
+        !IS_GSP_CLIENT(memory->pGpu));
+    OWNER_TRANSFER_REJECT(10, memory != NULL && memory->pHwResource != NULL &&
+        (successor == NULL ||
+         successor->pHwResource != memory->pHwResource ||
+         memory->pHwResource->refCount != 2));
+    OWNER_TRANSFER_REJECT(11, memory != NULL &&
+        memory->pHwResource == NULL && successor != NULL &&
+        successor->pHwResource != NULL);
+    OWNER_TRANSFER_REJECT(12, contextDmaShape ?
+        memValidateLocalFbWrapperChildChecked(memory, successor) != NV_OK :
+        memValidateLocalFbWrapperRollbackChecked(memory, successor) != NV_OK);
+#undef OWNER_TRANSFER_REJECT
+
+    if (reject != 0)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "RTX615_VIDMEM_DUP V15 transfer-reject mask=0x%llx\n", reject);
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    /* Keep notifier exclusion, the sole fallible unlink, and notifier removal
+     * in one phase. All shared-reference and owner changes occur afterward. */
+    portSyncSpinlockAcquire(memory->pGpu->pSubdeviceBackReferencesLock);
+    {
+        NvU32 i;
+        NV_STATUS status;
+
+        for (i = 0; i < memory->pGpu->numSubdeviceBackReferences; ++i)
+        {
+            Subdevice *sub = memory->pGpu->pSubdeviceBackReferences[i];
+            if (sub != NULL && sub->pNotifierMemory == memory &&
+                portAtomicOrU32(&sub->notificationRefCount, 0) != 0)
+            {
+                portSyncSpinlockRelease(
+                    memory->pGpu->pSubdeviceBackReferencesLock);
+                return NV_ERR_STATE_IN_USE;
+            }
+        }
+        if (!release)
+        {
+            portSyncSpinlockRelease(
+                memory->pGpu->pSubdeviceBackReferencesLock);
+            return NV_OK;
+        }
+
+        status = btreeUnlink(&memory->Node,
+                             &memory->pDevice->DevMemoryTable);
+        if (status != NV_OK)
+        {
+            portSyncSpinlockRelease(
+                memory->pGpu->pSubdeviceBackReferencesLock);
+            return status;
+        }
+        for (i = 0; i < memory->pGpu->numSubdeviceBackReferences; ++i)
+        {
+            Subdevice *sub = memory->pGpu->pSubdeviceBackReferences[i];
+            if (sub != NULL && sub->pNotifierMemory == memory)
+            {
+                sub->hNotifierMemory = NV01_NULL_OBJECT;
+                sub->pNotifierMemory = NULL;
+            }
+        }
+    }
+    portSyncSpinlockRelease(memory->pGpu->pSubdeviceBackReferencesLock);
+
+    if (memory->pHwResource != NULL)
+    {
+        memory->pHwResource->refCount--;
+        memory->pHwResource = NULL;
+    }
+    if (memory->isMemDescOwner)
+    {
+        successor->RefCount = memory->RefCount;
+        memory->RefCount = 0;
+        memory->isMemDescOwner = NV_FALSE;
+        successor->isMemDescOwner = NV_TRUE;
+        pma->sunosFbOwnerClient = successorRef->pClient->hClient;
+        pma->sunosFbOwnerParent = successorRef->pParentRef->hResource;
+        pma->sunosFbOwnerMemory = successorRef->hResource;
+    }
+    m->DupCount--;
+    memory->dupListItem.pPrev->dupListItem.pNext =
+        memory->dupListItem.pNext;
+    memory->dupListItem.pNext->dupListItem.pPrev =
+        memory->dupListItem.pPrev;
+    memory->dupListItem.pNext = memory->dupListItem.pPrev = NULL;
+    memory->bConstructed = NV_FALSE;
+
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_VIDMEM_DUP V15 wrapper-release owner=%u "
+        "old=0x%x/0x%x/0x%x new=0x%x/0x%x/0x%x remaining=%u "
+        "ref=%u child=%u pmaref=%u\n",
+        ownerTransfer,
+        oldRef->pClient->hClient, oldRef->pParentRef->hResource,
+        oldRef->hResource, successorRef->pClient->hClient,
+        successorRef->pParentRef->hResource, successorRef->hResource,
+        m->DupCount, m->RefCount, m->childDescriptorCnt, pma->refCount);
+    return NV_OK;
+}
+
 NV_STATUS
 memDestructCommonWithDeviceChecked
 (

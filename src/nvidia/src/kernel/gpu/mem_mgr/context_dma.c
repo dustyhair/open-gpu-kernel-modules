@@ -236,7 +236,11 @@ ctxdmaConstruct_IMPL
                               flags, pMemoryRef, offset, limit);
 
     if (status == NV_OK)
-        refAddDependant(pMemoryRef, RES_GET_REF(pContextDma));
+    {
+        status = refAddDependant(pMemoryRef, RES_GET_REF(pContextDma));
+        if (status != NV_OK)
+            (void)_ctxdmaDestruct(pContextDma, pClient->hClient);
+    }
 
     return status;
 }

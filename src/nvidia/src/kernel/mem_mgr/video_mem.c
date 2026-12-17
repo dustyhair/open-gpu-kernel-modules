@@ -1262,6 +1262,205 @@ NvBool vidmemRetirePendingChecked(void)
 {
     return portAtomicOrU32(&nvFbRetireCount, 0) != 0;
 }
+
+/*
+ * Release one wrapper from a local PMA-backed FB allocation without
+ * retiring the shared pages.  NVKMS intentionally allocates a class-0040
+ * surface, duplicates it, binds a ContextDma child to the duplicate, and
+ * then frees the original handle.  The final-retirement path must not treat
+ * that original-handle free as the last owner of the backing allocation.
+ *
+ * This path is deliberately narrower than ordinary Memory destruction. It
+ * admits only one exact local-PMA duplicate group and validates every wrapper
+ * and reference count. A status-returning detach unlinks first, then transfers
+ * local PMA ownership to the surviving wrapper without another failure point.
+ */
+static NV_STATUS
+_vidmemPrepareSharedLocalWrapperFreeChecked
+(
+    RsResourceRef *ref,
+    VideoMemory   *video,
+    NvBool         release
+)
+{
+    Memory *memory = staticCast(video, Memory);
+    MEMORY_DESCRIPTOR *m = memory->pMemDesc;
+    PMA_ALLOC_INFO *pma = m != NULL ? m->pPmaAllocInfo : NULL;
+    OBJGPU *gpu = memory->pGpu;
+    Memory *wrapper, *successor = NULL, *descriptorOwner = NULL;
+    NvBool contextDmaShape, rollbackShape;
+    NvU32 wrappers = 0, descriptorOwners = 0, pmaOwners = 0;
+    NV_STATUS status;
+
+    /* The diagnostic below dereferences the client.  Reject malformed
+     * Resource Server state before entering the numbered predicate set. */
+    if (ref == NULL || ref->pClient == NULL)
+        return NV_ERR_NOT_SUPPORTED;
+#define VIDMEM_DUP_REJECT(_id, _condition)                                 \
+    do {                                                                   \
+        if (_condition)                                                    \
+        {                                                                  \
+            NV_PRINTF(LEVEL_ERROR,                                         \
+                "RTX615_VIDMEM_DUP V14 reject=%u client=0x%x "           \
+                "resource=0x%x release=%u ref=%u dup=%u child=%u "       \
+                "pmaref=%u remote=%u\n",                                \
+                (_id), ref->pClient->hClient, ref->hResource, release,     \
+                m != NULL ? m->RefCount : 0,                              \
+                m != NULL ? m->DupCount : 0,                              \
+                m != NULL ? m->childDescriptorCnt : 0,                    \
+                pma != NULL ? pma->refCount : 0,                           \
+                pma != NULL ? pma->sunosFbRemoteState : 0);                \
+            return NV_ERR_NOT_SUPPORTED;                                   \
+        }                                                                  \
+    } while (0)
+
+    VIDMEM_DUP_REJECT(41, gpu == NULL || m == NULL || pma == NULL ||
+        ref != RES_GET_REF(memory) || memory->pDevice == NULL ||
+        memory->pSubDevice != NULL ||
+        memory->HeapOwner == NVOS32_BLOCK_TYPE_FREE);
+    VIDMEM_DUP_REJECT(42, m->pGpu != gpu ||
+        m->_addressSpace != ADDR_FBMEM || m->Allocated != 0 ||
+        m->_pParentDescriptor != NULL || m->_pIommuMappings != NULL ||
+        m->_subDeviceAllocCount != 1 || memdescIsSubMemoryMemDesc(m) ||
+        memdescHasSubDeviceMemDescs(m) || memdescIsCarveoutMemory(m) ||
+        memdescGetMemData(m) != NULL ||
+        m->_pMemDataReleaseCallback != NULL ||
+        memdescGetDestroyCallbackList(m) != NULL ||
+        m->_pInternalMapping != NULL || m->_pStandbyBuffer != NULL ||
+        m->bDeferredFree || m->pHeap == NULL ||
+        m->pHeap->pPmaObject == NULL || memory->pHeap != m->pHeap ||
+        memdescGetCustomHeap(m) != MEMDESC_CUSTOM_HEAP_NONE ||
+        memdescGetFlag(m, MEMDESC_FLAGS_GUEST_ALLOCATED) ||
+        memdescGetFlag(m, MEMDESC_FLAGS_PEER_IO_MEM) ||
+        memdescGetFlag(m, MEMDESC_FLAGS_ALLOC_FROM_SCANOUT_CARVEOUT));
+    contextDmaShape = m->DupCount == 2 && m->RefCount == 3 &&
+        m->childDescriptorCnt == 1 && pma->refCount == 2;
+    rollbackShape = m->DupCount == 2 && m->RefCount == 2 &&
+        m->childDescriptorCnt == 0 && pma->refCount == 2 &&
+        !memory->isMemDescOwner;
+    VIDMEM_DUP_REJECT(43, (!contextDmaShape && !rollbackShape) ||
+        pma->sunosFbRemoteState != NV_PMA_SUNOS_FB_REMOTE_LOCAL ||
+        osIsRaisedIRQL());
+    VIDMEM_DUP_REJECT(44, memory->KernelVAddr != NvP64_NULL ||
+        kbusShouldRefcountConstruct_HAL(gpu, GPU_GET_KERNEL_BUS(gpu), m));
+    VIDMEM_DUP_REJECT(45, listCount(&ref->cpuMappings) != 0 ||
+        listCount(&ref->backRefs) != 0 ||
+        multimapCountItems(&ref->childRefMap) != 0 ||
+        multimapCountItems(&ref->depRefMap) != 0 ||
+        multimapCountItems(&ref->depBackRefMap) != 0 ||
+        listCount(&ref->interBackRefsMappable) != 0 ||
+        listCount(&ref->interBackRefsContext) != 0 ||
+        mapCount(&ref->interMappingContextMap) != 0);
+
+    wrapper = memory;
+    do
+    {
+        RsResourceRef *wrapperRef;
+        NODE *node = NULL;
+
+        VIDMEM_DUP_REJECT(46, wrapper == NULL ||
+            ++wrappers > m->DupCount || wrapper->pMemDesc != m ||
+            wrapper->pGpu != gpu || wrapper->pDevice != memory->pDevice ||
+            wrapper->pSubDevice != NULL || wrapper->pHeap != memory->pHeap ||
+            wrapper->HeapOwner != memory->HeapOwner ||
+            wrapper->pCharge != memory->pCharge ||
+            wrapper->Length != memory->Length ||
+            wrapper->categoryClassId != NV01_MEMORY_LOCAL_USER ||
+            wrapper->KernelVAddr != NvP64_NULL ||
+            wrapper->KernelMapPriv != NvP64_NULL ||
+            wrapper->vgpuNsIntr.isSemaMemValidationEnabled ||
+            !wrapper->bConstructed || wrapper->bRpcAlloc ||
+            wrapper->bRegisteredWithGsp ||
+            staticCast(wrapper, RmResource)->bRpcFree ||
+            wrapper->dupListItem.pNext == NULL ||
+            wrapper->dupListItem.pPrev == NULL ||
+            wrapper->dupListItem.pNext->dupListItem.pPrev != wrapper ||
+            wrapper->dupListItem.pPrev->dupListItem.pNext != wrapper);
+        wrapperRef = RES_GET_REF(wrapper);
+        VIDMEM_DUP_REJECT(47, wrapperRef == NULL ||
+            wrapperRef->pResource != staticCast(wrapper, RsResource) ||
+            wrapperRef->pParentRef == NULL ||
+            dynamicCast(wrapper, VideoMemory) == NULL ||
+            wrapperRef->pClient != ref->pClient ||
+            wrapperRef->externalClassId != NV01_MEMORY_LOCAL_USER ||
+            wrapperRef->internalClassId != classId(VideoMemory) ||
+            wrapperRef->pParentRef != RES_GET_REF(wrapper->pDevice) ||
+            GPU_RES_GET_GPU(wrapper->pDevice) != gpu ||
+            _vidmemRetireRecord(wrapper) != NULL);
+        status = btreeSearch(wrapper->Node.keyStart, &node,
+                             wrapper->pDevice->DevMemoryTable);
+        VIDMEM_DUP_REJECT(48, status != NV_OK || node != &wrapper->Node ||
+            wrapper->Node.keyStart != wrapperRef->hResource ||
+            wrapper->Node.keyEnd != wrapperRef->hResource ||
+            wrapper->Node.Data != wrapper);
+        if (wrapper->isMemDescOwner)
+        {
+            descriptorOwners++;
+            descriptorOwner = wrapper;
+            VIDMEM_DUP_REJECT(49, wrapper->RefCount != 1);
+        }
+        else
+            VIDMEM_DUP_REJECT(50, wrapper->RefCount != 0);
+        if (pma->sunosFbOwnerClient == wrapperRef->pClient->hClient &&
+            pma->sunosFbOwnerParent == wrapperRef->pParentRef->hResource &&
+            pma->sunosFbOwnerMemory == wrapperRef->hResource)
+            pmaOwners++;
+        if (successor == NULL && wrapper != memory)
+            successor = wrapper;
+        wrapper = wrapper->dupListItem.pNext;
+    } while (wrapper != memory);
+
+    VIDMEM_DUP_REJECT(51, wrappers != m->DupCount ||
+        descriptorOwners != 1 || pmaOwners != 1 ||
+        descriptorOwner == NULL ||
+        pma->sunosFbOwnerClient !=
+            RES_GET_REF(descriptorOwner)->pClient->hClient ||
+        pma->sunosFbOwnerParent !=
+            RES_GET_REF(descriptorOwner)->pParentRef->hResource ||
+        pma->sunosFbOwnerMemory != RES_GET_REF(descriptorOwner)->hResource ||
+        successor == NULL || successor == memory);
+    VIDMEM_DUP_REJECT(54, contextDmaShape ?
+        memValidateLocalFbWrapperChildChecked(memory, successor) != NV_OK :
+        memValidateLocalFbWrapperRollbackChecked(memory, successor) != NV_OK);
+    if (memory->pHwResource != NULL)
+    {
+        MemoryManager *memoryManager = GPU_GET_MEMORY_MANAGER(gpu);
+        NvU32 hwResId = memory->pHwResource->hwResId;
+
+        VIDMEM_DUP_REJECT(52,
+            successor->pHwResource != memory->pHwResource ||
+            memory->pHwResource->refCount != m->DupCount ||
+            memory->pHwResource->isVgpuHostAllocated ||
+            memory->pHwResource->comprCovg != 0 ||
+            memory->pHwResource->ctagOffset != 0 ||
+            hwResId != FB_HWRESID_CTAGID_NUM_FERMI(
+                FB_HWRESID_CTAGID_VAL_FERMI(-1)) ||
+            memdescGetHwResId(m) != hwResId ||
+            !memmgrIsScrubOnFreeEnabled(memoryManager) ||
+            (pma->flags & PMA_ALLOCATE_NO_ZERO) != 0 ||
+            !memmgrIsKind_HAL(memoryManager, FB_IS_KIND_ZBC,
+                              memdescGetPteKind(m)) ||
+            FLD_TEST_DRF(OS32, _ATTR2, _ZBC_SKIP_ZBCREFCOUNT, _YES,
+                         memory->pHwResource->attr2));
+    }
+    else
+        VIDMEM_DUP_REJECT(53, successor->pHwResource != NULL);
+
+    NV_PRINTF(LEVEL_ERROR,
+        "RTX615_VIDMEM_DUP V14 wrapper client=0x%x resource=0x%x "
+        "owner=%u successor=0x%x release=%u ref=%u dup=%u child=%u "
+        "pmaref=%u hwref=%u\n",
+        ref->pClient->hClient, ref->hResource,
+        descriptorOwner == memory, RES_GET_HANDLE(successor), release,
+        m->RefCount, m->DupCount, m->childDescriptorCnt, pma->refCount,
+        memory->pHwResource != NULL ? memory->pHwResource->refCount : 0);
+
+    /* Both RM free prologues are validation-only. The status-returning detach
+     * commits only after resservSwapTlsCallContext succeeds. */
+    return memDetachLocalFbWrapperChecked(memory, NV_FALSE);
+#undef VIDMEM_DUP_REJECT
+}
+
 NV_STATUS vidmemCheckUseRetireChecked(RsResourceRef *ref)
 {
     VideoMemory *video;
@@ -1314,6 +1513,9 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
     VIDMEM_REJECT(6, m == NULL);
     VIDMEM_REJECT(7, m->_addressSpace != ADDR_FBMEM);
     VIDMEM_REJECT(8, m->Allocated != 0);
+    if (m->DupCount > 1)
+        return _vidmemPrepareSharedLocalWrapperFreeChecked(ref, video,
+                                                           release);
     if (m->RefCount != 1)
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_CACHE47 V13 client=0x%x resource=0x%x memref=%u "
@@ -1398,29 +1600,56 @@ NV_STATUS vidmemPrepareFreeRetireChecked(RsResourceRef *ref, NvBool release)
     VIDMEM_REJECT(38, listCount(&ref->interBackRefsMappable) != 0);
     VIDMEM_REJECT(39, listCount(&ref->interBackRefsContext) != 0);
     VIDMEM_REJECT(40, mapCount(&ref->interMappingContextMap) != 0);
-    status = btreeSearch(memory->Node.keyStart, &node,
-                         memory->pDevice->DevMemoryTable);
-    if (status != NV_OK || node != &memory->Node ||
-        memory->Node.keyStart != ref->hResource ||
-        memory->Node.keyEnd != ref->hResource ||
-        memory->Node.Data != memory)
+    record = _vidmemRetireRecord(memory);
+    if (record != NULL && record->localDetached)
     {
-        NV_PRINTF(LEVEL_ERROR,
-            "RTX615_CLEANUP32 V11 btree status=0x%x node=%u start=%u "
-            "end=%u data=%u client=0x%x resource=0x%x release=%u\n",
-            status, node == &memory->Node,
-            memory->Node.keyStart == ref->hResource,
-            memory->Node.keyEnd == ref->hResource,
-            memory->Node.Data == memory, ref->pClient->hClient,
-            ref->hResource, release);
-        return NV_ERR_NOT_SUPPORTED;
+        /* A prior release prologue may have committed metadata detach before
+         * a later TLS installation failed.  Admit only that exact retained
+         * retirement transaction; the resource must no longer be visible in
+         * the device table and every completed phase must agree with it. */
+        status = btreeSearch(memory->Node.keyStart, &node,
+                             memory->pDevice->DevMemoryTable);
+        if (status == NV_OK || node == &memory->Node ||
+            memory->bConstructed || m->DupCount != 0 ||
+            memory->dupListItem.pNext != NULL ||
+            memory->dupListItem.pPrev != NULL ||
+            memory->pHwResource != NULL ||
+            (record->hadHw && !record->hwDone) ||
+            (!record->localOnly && !record->remoteDone) ||
+            (record->localOnly &&
+             (record->provenance != NV_PMA_SUNOS_FB_REMOTE_LOCAL ||
+              pma->sunosFbRemoteState != NV_PMA_SUNOS_FB_REMOTE_LOCAL)) ||
+            (!record->localOnly &&
+             (record->provenance != NV_PMA_SUNOS_FB_REMOTE_RELEASED ||
+              pma->sunosFbRemoteState != NV_PMA_SUNOS_FB_REMOTE_RELEASED ||
+              memory->bRegisteredWithGsp)))
+            return NV_ERR_NOT_SUPPORTED;
+    }
+    else
+    {
+        status = btreeSearch(memory->Node.keyStart, &node,
+                             memory->pDevice->DevMemoryTable);
+        if (status != NV_OK || node != &memory->Node ||
+            memory->Node.keyStart != ref->hResource ||
+            memory->Node.keyEnd != ref->hResource ||
+            memory->Node.Data != memory)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                "RTX615_CLEANUP32 V11 btree status=0x%x node=%u start=%u "
+                "end=%u data=%u client=0x%x resource=0x%x release=%u\n",
+                status, node == &memory->Node,
+                memory->Node.keyStart == ref->hResource,
+                memory->Node.keyEnd == ref->hResource,
+                memory->Node.Data == memory, ref->pClient->hClient,
+                ref->hResource, release);
+            return NV_ERR_NOT_SUPPORTED;
+        }
     }
 #undef VIDMEM_REJECT
     if (!ref->pClient->bDisabled)
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_ACTIVE_FREE A03 vidmem client=0x%x resource=0x%x\n",
             ref->pClient->hClient, ref->hResource);
-    record = _vidmemRetireRecord(memory);
     if (record == NULL) {
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_FB_FREE_DIAG F00 client=0x%x resource=0x%x "

@@ -23,6 +23,9 @@ NV_STATUS memCommitSysmemFreeAfterTlsChecked(RsResourceRef *);
 void memCommitSysmemResourceChecked(RsResourceRef *);
 NV_STATUS memAbortSysmemResourceChecked(RsResourceRef *, NvBool *);
 NV_STATUS memDestructCommonWithDeviceChecked(Memory *);
+NV_STATUS memValidateLocalFbWrapperChildChecked(Memory *, Memory *);
+NV_STATUS memValidateLocalFbWrapperRollbackChecked(Memory *, Memory *);
+NV_STATUS memDetachLocalFbWrapperChecked(Memory *, NvBool);
 #endif
 
 #if defined(NV_SUNOS)

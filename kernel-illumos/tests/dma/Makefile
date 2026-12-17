@@ -52,6 +52,7 @@ check: all
 	python3 test_uvm_import_owner_failure.py
 	python3 test_uvm_pending_map_gate.py
 	python3 test_vmm_four_page_wc.py
+	python3 test_vidmem_dup_wrapper_free.py
 
 clean:
 	rm -f $(TESTS)
