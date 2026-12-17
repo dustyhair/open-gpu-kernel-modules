@@ -22,6 +22,9 @@ class Q2RtxRunner(unittest.TestCase):
         start = cls.source.index("source_directories_unchanged()\n{")
         end = cls.source.index("\n}\n\n[[ -d $output_dir", start) + 2
         cls.source_directory_function = cls.source[start:end]
+        start = cls.source.index("source_evidence_unchanged()\n{")
+        end = cls.source.index("\n}\nfor ((i = 0; i < 30", start) + 2
+        cls.source_evidence_function = cls.source[start:end]
 
     def run_inspection(self, *, pgrep_output="123456789", pgrep_rc=0,
                        ps_output="Z", ps_rc=0, redirect_full=False,
@@ -189,8 +192,66 @@ source_directories_unchanged
             self.source.index('live_q2_pids >"$run_dir/live-pids.txt"'))
         self.assertIn('install -o root -g root -m 0444', self.source)
         self.assertIn('source_evidence_unchanged', self.source)
+        self.assertIn('process_log=$raw_dir/process.log', self.source)
+        self.assertIn(
+            'process_log_digest=$(sha256sum '
+            '"/proc/self/fd/$process_log_fd"', self.source)
+        self.assertIn(
+            'install -o root -g root -m 0444 '
+            '"/proc/self/fd/$process_log_fd"', self.source)
         self.assertIn(
             '[[ ! -e /proc/self/fd/$logs_fd/console.log ]]', self.source)
+
+    def test_same_size_source_rewrite_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            console = root / "console.log"
+            proton = root / "proton.log"
+            process = root / "process.log"
+            for path in (console, proton, process):
+                path.write_text("clean-data", encoding="ascii")
+            command = f"""
+set -e
+console_log={shlex.quote(str(console))}
+proton_log={shlex.quote(str(proton))}
+process_log={shlex.quote(str(process))}
+exec {{console_fd}}<"$console_log"
+exec {{proton_log_fd}}<"$proton_log"
+exec {{process_log_fd}}<"$process_log"
+console_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$console_fd")
+proton_log_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$proton_log_fd")
+process_log_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$process_log_fd")
+console_digest=$(sha256sum "/proc/self/fd/$console_fd" | awk '{{print $1}}')
+proton_log_digest=$(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{{print $1}}')
+process_log_digest=$(sha256sum "/proc/self/fd/$process_log_fd" | awk '{{print $1}}')
+{self.source_evidence_function}
+source_evidence_unchanged
+printf fatalerror >"$console_log"
+source_evidence_unchanged
+"""
+            result = subprocess.run(
+                ["bash", "-c", command], text=True, capture_output=True,
+                check=False)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_unlinked_writer_cannot_change_sealed_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.log"
+            sealed = root / "sealed.log"
+            source.write_text("clean-data", encoding="ascii")
+            command = f"""
+set -e
+exec {{writer_fd}}<>{shlex.quote(str(source))}
+install -m 0444 /proc/self/fd/$writer_fd {shlex.quote(str(sealed))}
+rm -- {shlex.quote(str(source))}
+printf fatalerror >&$writer_fd
+[[ $(cat {shlex.quote(str(sealed))}) == clean-data ]]
+"""
+            result = subprocess.run(
+                ["bash", "-c", command], text=True, capture_output=True,
+                check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

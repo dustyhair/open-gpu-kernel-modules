@@ -228,8 +228,10 @@ fi
 
 console_log=/proc/self/fd/$logs_fd/console.log
 proton_log=$raw_dir/steam-1089130.log
+process_log=$raw_dir/process.log
 [[ ! -e $console_log ]]
 [[ ! -e $proton_log ]]
+[[ ! -e $process_log ]]
 if [[ $variant == A ]]; then
     nofile=65536
     sync_env=(PROTON_NO_ESYNC=1 PROTON_NO_FSYNC=1 WINEESYNC=0 WINEFSYNC=0)
@@ -275,7 +277,7 @@ set +e
         LD_LIBRARY_PATH=/opt/test/q2rtx-compat:/opt/test/nvidia-615.71.09-cuda:/opt/test/glx-force-direct/64:/opt/test/glx-force-direct/32:/opt/test/nvidia-615.71.09-compat32:/opt/custom/gfxzone/releases/1.0.0/gl:/usr/lib/x86_64-linux-gnu:/usr/lib/i386-linux-gnu:/opt/custom/gfxzone/releases/1.0.0/driver \
         "${sync_env[@]}" "/proc/self/fd/$proton_fd" \
         waitforexitandrun "${game_args[@]}"
-) >"$run_dir/process.log" 2>&1
+) >"$process_log" 2>&1
 rc=$?
 set -e
 printf 'PROCESS_RC=%s\n' "$rc"
@@ -287,10 +289,13 @@ source_directories_unchanged
 [[ $(stat -c %h -- "$proton_log") == 1 ]]
 exec {console_fd}<"$console_log"
 exec {proton_log_fd}<"$proton_log"
-exec {process_log_fd}<"$run_dir/process.log"
+exec {process_log_fd}<"$process_log"
 console_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$console_fd")
 proton_log_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$proton_log_fd")
 process_log_identity=$(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$process_log_fd")
+console_digest=$(sha256sum "/proc/self/fd/$console_fd" | awk '{print $1}')
+proton_log_digest=$(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{print $1}')
+process_log_digest=$(sha256sum "/proc/self/fd/$process_log_fd" | awk '{print $1}')
 source_evidence_unchanged()
 {
     [[ -f $console_log && ! -L $console_log &&
@@ -301,11 +306,17 @@ source_evidence_unchanged()
        $(stat -Lc '%d:%i:%s' -- "$proton_log") == "$proton_log_identity" &&
        $(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$proton_log_fd") == \
        "$proton_log_identity" ]] || return 1
-    [[ -f $run_dir/process.log && ! -L $run_dir/process.log &&
-       $(stat -Lc '%d:%i:%s' -- "$run_dir/process.log") == \
+    [[ -f $process_log && ! -L $process_log &&
+       $(stat -Lc '%d:%i:%s' -- "$process_log") == \
        "$process_log_identity" &&
        $(stat -Lc '%d:%i:%s' -- "/proc/self/fd/$process_log_fd") == \
        "$process_log_identity" ]] || return 1
+    [[ $(sha256sum "/proc/self/fd/$console_fd" | awk '{print $1}') == \
+       "$console_digest" ]] || return 1
+    [[ $(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{print $1}') == \
+       "$proton_log_digest" ]] || return 1
+    [[ $(sha256sum "/proc/self/fd/$process_log_fd" | awk '{print $1}') == \
+       "$process_log_digest" ]] || return 1
 }
 for ((i = 0; i < 30; ++i)); do
     if ! live_after=$(live_q2_pids); then
@@ -329,7 +340,8 @@ install -o root -g root -m 0444 "/proc/self/fd/$console_fd" \
     "$run_dir/q2rtx-console.log"
 install -o root -g root -m 0444 "/proc/self/fd/$proton_log_fd" \
     "$run_dir/steam-1089130.log"
-chmod 0444 "$run_dir/process.log"
+install -o root -g root -m 0444 "/proc/self/fd/$process_log_fd" \
+    "$run_dir/process.log"
 sealed_console_identity=$(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
     "$run_dir/q2rtx-console.log")
 sealed_proton_identity=$(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
@@ -343,7 +355,7 @@ sealed_process_identity=$(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
 [[ $(sha256sum "/proc/self/fd/$process_log_fd" | awk '{print $1}') == \
    $(sha256sum "$run_dir/process.log" | awk '{print $1}') ]]
 source_evidence_unchanged
-rm -- "$console_log" "$proton_log"
+rm -- "$console_log" "$proton_log" "$process_log"
 rmdir -- "$raw_dir"
 [[ $rc == 0 ]]
 requested_sync=$([[ $variant == A ]] && echo server || echo esync)
