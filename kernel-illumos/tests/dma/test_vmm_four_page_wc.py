@@ -327,6 +327,8 @@ int main(void)
         request = function_body(
             self.source,
             "static NvBool\n_vmmLocalSysFourPageWcRequestShape(")
+        exact_range = function_body(
+            self.source, "static NvBool\n_vmmLocalSysExactLeafRange(")
         address_range = function_body(
             self.source, "static NvBool\n_vmmLocalSysPageRangeValid(")
         teardown = function_body(
@@ -352,7 +354,7 @@ typedef int NvBool;
     ((selector) == _KERNEL_MAPPING ? 0x20U : \
      (selector) == _PAGE_SIZE ? 0x100U : 0xffffffffU)
 
-''' + descriptor + '\n' + request + '\n' + address_range + '\n' + teardown + r'''
+''' + descriptor + '\n' + request + '\n' + exact_range + '\n' + address_range + '\n' + teardown + r'''
 
 static void expect(const char *name, int actual, int wanted)
 {
@@ -434,6 +436,16 @@ int main(void)
         UINT64_MAX - 0x3fff, 0x4000), 0);
     expect("highest aligned safe range", _vmmLocalSysPageRangeValid(
         UINT64_MAX - 0x4fff, 0x4000), 1);
+    expect("exact 4K leaf", _vmmLocalSysExactLeafRange(
+        0x8000, 0x1000, 0x1000), 1);
+    expect("partial 4K leaf", _vmmLocalSysExactLeafRange(
+        0x8000, 0x800, 0x1000), 0);
+    expect("misaligned 4K base", _vmmLocalSysExactLeafRange(
+        0x8800, 0x1000, 0x1000), 0);
+    expect("exact 64K leaf", _vmmLocalSysExactLeafRange(
+        0x10000, 0x20000, 0x10000), 1);
+    expect("invalid leaf size", _vmmLocalSysExactLeafRange(
+        0x1000, 0x1000, 0x1800), 0);
     return 0;
 }
 '''
@@ -523,6 +535,10 @@ int main(void)
     map.checkedAddressSpace = ADDR_SYSMEM;
     expect("selected sysmem", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 1);
+    map.checkedLength = desc.Size = 0x800;
+    expect("partial page rejected", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 0);
+    map.checkedLength = desc.Size = DMA_LOCAL_SYS_FOUR_PAGE_WC_LENGTH;
     map.checkedAddressSpace = ADDR_FBMEM;
     expect("selected fbmem", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 1);
@@ -567,8 +583,10 @@ int main(void)
             map_body)
         self.assertIn("_vmmLocalSysPageRangeValid(base, p->length)", map_body)
         self.assertIn(
-            "(wcRequest || page4kKernelRequest || fourPageWcKernelRequest) &&\n"
-            "        (vaspaceGetFlags(scope) & VASPACE_FLAGS_SPARSIFIED)",
+            "if (vaspaceGetFlags(scope) & VASPACE_FLAGS_SPARSIFIED)",
+            map_body)
+        self.assertIn(
+            "_vmmLocalSysExactLeafRange(base, p->length, leafPageSize)",
             map_body)
         self.assertIn("gvaspaceAdmitLeafChecked(", map_body)
         self.assertIn("stage=leaf-admission", map_body)

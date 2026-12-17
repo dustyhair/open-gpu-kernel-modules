@@ -1641,12 +1641,19 @@ _vmmLocalSysFourPageWcRequestShape(NvU32 flags, NvU32 flags2,
 }
 
 static NvBool
+_vmmLocalSysExactLeafRange(NvU64 base, NvU64 length, NvU64 pageSize)
+{
+    return pageSize != 0 && (pageSize & (pageSize - 1)) == 0 &&
+        length != 0 &&
+        (base & (pageSize - 1)) == 0 &&
+        (length & (pageSize - 1)) == 0 &&
+        base <= NV_U64_MAX - length;
+}
+
+static NvBool
 _vmmLocalSysPageRangeValid(NvU64 base, NvU64 length)
 {
-    return length != 0 &&
-        (base & (RM_PAGE_SIZE - 1)) == 0 &&
-        (length & (RM_PAGE_SIZE - 1)) == 0 &&
-        base <= NV_U64_MAX - length;
+    return _vmmLocalSysExactLeafRange(base, length, RM_PAGE_SIZE);
 }
 
 /* A checked PTE mapping must acquire its consumer barrier before any
@@ -2082,7 +2089,7 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     CLI_DMA_MAPPING_INFO *map = NULL;
     OBJVASPACE *scope = NULL;
     NV_STATUS status = _vmmFbShapeObserveContract(p->pGpu, memory);
-    NvU64 base, expected;
+    NvU64 base, expected, leafPageSize;
     NvU32 cacheFlags = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
     NvU32 kernelFlags = DRF_DEF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE);
     NvU32 page4kFlags = DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
@@ -2178,6 +2185,14 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     base = memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0);
     if (base > NV_U64_MAX - p->length)
         return NV_ERR_INVALID_OFFSET;
+    leafPageSize = (page4kKernelRequest || fourPageWcKernelRequest) ?
+                   RM_PAGE_SIZE : memdescGetPageSize(root, AT_GPU);
+    /* Checked teardown retires the exact PTE span that mapping published.
+     * Reject a partial first/last page before ownership or a ledger entry can
+     * be created; otherwise unmap would round the span and could never match
+     * checkedLength. */
+    if (!_vmmLocalSysExactLeafRange(base, p->length, leafPageSize))
+        return NV_ERR_NOT_SUPPORTED;
     if (fourPageWcKernelRequest &&
         !_vmmLocalSysPageRangeValid(base, p->length))
         return NV_ERR_INVALID_OFFSET;
@@ -2190,22 +2205,17 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
             status, expected);
         return status;
     }
-    if ((wcRequest || page4kKernelRequest || fourPageWcKernelRequest) &&
-        (vaspaceGetFlags(scope) & VASPACE_FLAGS_SPARSIFIED))
+    if (vaspaceGetFlags(scope) & VASPACE_FLAGS_SPARSIFIED)
     {
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_SYSMEM_MAP L02 stage=sparse status=0x%x base=0x%llx\n",
             NV_ERR_NOT_SUPPORTED, expected);
         return NV_ERR_NOT_SUPPORTED;
     }
-    if (wcRequest || page4kKernelRequest || fourPageWcKernelRequest) {
+    {
         OBJGVASPACE *gvas = dynamicCast(scope, OBJGVASPACE);
-        NvU64 leafPageSize =
-            (page4kKernelRequest || fourPageWcKernelRequest) ?
-            RM_PAGE_SIZE : memdescGetPageSize(root, AT_GPU);
 
-        if (gvas == NULL || leafPageSize == 0 ||
-            (leafPageSize & (leafPageSize - 1)) != 0)
+        if (gvas == NULL)
             return NV_ERR_NOT_SUPPORTED;
         status = gvaspaceAdmitLeafChecked(gvas, p->pGpu, expected,
                                           expected + p->length - 1,

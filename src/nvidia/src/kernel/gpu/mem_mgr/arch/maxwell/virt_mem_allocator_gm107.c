@@ -159,6 +159,7 @@ _dmaCheckedPteTeardownShape(CLI_DMA_MAPPING_INFO *pMapping,
                             NvU64 pageSize)
 {
     NvBool selectedMapping;
+    NvBool pageAligned;
 
     if (pMapping == NULL || pMemDesc == NULL)
         return NV_FALSE;
@@ -167,8 +168,11 @@ _dmaCheckedPteTeardownShape(CLI_DMA_MAPPING_INFO *pMapping,
         pMapping->checkedLength == pMemDesc->Size &&
         (pMapping->checkedAddressSpace == ADDR_SYSMEM ||
          pMapping->checkedAddressSpace == ADDR_FBMEM);
-    (void)pageSize;
-    return pMapping->map40Experimental || selectedMapping;
+    pageAligned = pageSize != 0 && (pageSize & (pageSize - 1)) == 0 &&
+        pMapping->checkedLength != 0 &&
+        (pMapping->checkedLength & (pageSize - 1)) == 0;
+    return pageAligned &&
+        (pMapping->map40Experimental || selectedMapping);
 }
 #endif
 // no trace output
