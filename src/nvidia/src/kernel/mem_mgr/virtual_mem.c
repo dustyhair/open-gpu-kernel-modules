@@ -1404,12 +1404,42 @@ NV_STATUS virtmemCheckedMapFinalKey(RsResourceRef *ref, NvU64 *key,
     }
     if (!owned->map40Experimental || !owned->map40PendingFinalize)
         return NV_ERR_OBJECT_NOT_FOUND;
-    /* checkedKey is the actual B-tree key: the pending reservation until the
-     * client mapper moves it, and the final VA afterwards.  Discovery must
-     * not itself commit the transaction because failed calls use the same
-     * key to retain recoverable ownership. */
-    *key = owned->checkedKey;
+    /* Keep the CLI record at the pending key until Resource Server has moved
+     * its matching record.  Finalization moves the CLI record only after the
+     * RS move succeeds, so either side can be rolled back without orphaning
+     * the other. */
+    *key = owned->checkedPhase == VMM_PHASE_MAPPED ?
+           owned->DmaOffset : owned->checkedKey;
     return NV_OK;
+}
+
+static CLI_DMA_MAPPING_INFO *_virtmemMap40ByFinalOffset(
+    VirtualMemory *vm, NvU64 key, NvU32 mask)
+{
+    CLI_DMA_MAPPING_INFO *map;
+    CLI_DMA_MAPPING_INFO *owned = NULL;
+    PNODE node;
+
+    if (vm == NULL || vm->pDmaMappingList == NULL)
+        return NULL;
+    btreeEnumStart(0, &node, vm->pDmaMappingList);
+    while (node != NULL)
+    {
+        map = node->Data;
+        while (map != NULL)
+        {
+            if (map->map40Experimental && map->DmaOffset == key &&
+                map->gpuMask == mask)
+            {
+                if (owned != NULL)
+                    return NULL;
+                owned = map;
+            }
+            map = map->pNext;
+        }
+        btreeEnumNext(&node, vm->pDmaMappingList);
+    }
+    return owned;
 }
 NV_STATUS virtmemCheckUseChecked(RsResourceRef *ref)
 {
@@ -2137,13 +2167,18 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
             NV_ERR_NOT_SUPPORTED, expected);
         return NV_ERR_NOT_SUPPORTED;
     }
-    if (fourPageWcKernelRequest) {
+    if (wcRequest || page4kKernelRequest || fourPageWcKernelRequest) {
         OBJGVASPACE *gvas = dynamicCast(scope, OBJGVASPACE);
+        NvU64 leafPageSize =
+            (page4kKernelRequest || fourPageWcKernelRequest) ?
+            RM_PAGE_SIZE : memdescGetPageSize(root, AT_GPU);
 
-        if (gvas == NULL) return NV_ERR_NOT_SUPPORTED;
+        if (gvas == NULL || leafPageSize == 0 ||
+            (leafPageSize & (leafPageSize - 1)) != 0)
+            return NV_ERR_NOT_SUPPORTED;
         status = gvaspaceAdmitLeafChecked(gvas, p->pGpu, expected,
                                           expected + p->length - 1,
-                                          RM_PAGE_SIZE);
+                                          leafPageSize);
         if (status != NV_OK) {
             NV_PRINTF(LEVEL_ERROR,
                 "RTX615_SYSMEM_MAP L02 stage=leaf-admission status=0x%x "
@@ -2858,23 +2893,41 @@ static CLI_DMA_MAPPING_INFO *_virtmemOwnedInterMapChecked(
 {
     VirtualMemory *vm = dynamicCast(ref->pResource, VirtualMemory);
     CLI_DMA_MAPPING_INFO *map;
+    CLI_DMA_MAPPING_INFO *owned = NULL;
+    PNODE node;
     if (vm == NULL || owner == NULL || token == NULL ||
         owner->pMapperRef != ref ||
         owner->pMappableRef == NULL || owner->pContextRef == NULL ||
         owner->dmaOffset != key || owner->size == 0)
         return NULL;
 
-    /* intermapGetDmaMapping() is a range lookup, and DmaOffset is still the
-     * relative input when dmaAllocMap() fails.  The one-use token is the
-     * address of this server call's result slot.  Successful and retained
-     * calls consume it before the stack frame ends, so an older overlapping
-     * mapping cannot authorize a new RS record even if all values coincide. */
-    map = intermapGetDmaMapping(vm, key, mask);
-    if (map == NULL || map->checkedOwnerToken != token ||
-        map->gpuMask != mask ||
+    /* A map being finalized can still be stored at the pending key while the
+     * RS record is already at its final key.  Enumerate by the one-use token,
+     * never by range, and require a unique exact owner. */
+    if (vm->pDmaMappingList == NULL)
+        return NULL;
+    btreeEnumStart(0, &node, vm->pDmaMappingList);
+    while (node != NULL)
+    {
+        map = node->Data;
+        while (map != NULL)
+        {
+            if (map->checkedOwnerToken == token)
+            {
+                if (owned != NULL)
+                    return NULL;
+                owned = map;
+            }
+            map = map->pNext;
+        }
+        btreeEnumNext(&node, vm->pDmaMappingList);
+    }
+    map = owned;
+    if (map == NULL || map->gpuMask != mask ||
         map->checkedMemory != owner->pMappableRef->hResource ||
         map->checkedLength != owner->size || map->Flags != owner->flags ||
-        map->Flags2 != owner->flags2)
+        map->Flags2 != owner->flags2 ||
+        (map->checkedKey != key && map->DmaOffset != key))
         return NULL;
     return map;
 }
@@ -2903,6 +2956,15 @@ NV_STATUS virtmemFinishInterMapChecked(RsResourceRef *ref,
         return NV_ERR_INVALID_STATE;
     if (map->map40Experimental && map->map40PendingFinalize)
     {
+        if (map->checkedKey != key)
+        {
+            NV_STATUS status = intermapMoveDmaMapping(
+                dynamicCast(ref->pResource, VirtualMemory),
+                map->checkedKey, key, mask, map);
+            if (status != NV_OK)
+                return status;
+            map->checkedKey = key;
+        }
         map->map40PendingFinalize = NV_FALSE;
         map->map40Counted = NV_TRUE;
         portAtomicIncrementU32(&vmmCheckedMappings);
@@ -2928,14 +2990,15 @@ static NV_STATUS _virtmemMap40PublishFinal(VirtualMemory *vm,
                                             CLI_DMA_MAPPING_INFO *map,
                                             NvU32 mask)
 {
-    NV_STATUS status = intermapMoveDmaMapping(vm, VMM_MAP40_PENDING_KEY,
-                                               map->DmaOffset, mask, map);
-    if (status == NV_OK)
-    {
-        map->checkedKey = map->DmaOffset;
-        map->checkedPhase = VMM_PHASE_MAPPED;
-    }
-    return status;
+    CLI_DMA_MAPPING_INFO *owned;
+
+    /* Validate that the pending reservation is still this transaction, but
+     * leave it in place until RS has moved its own record. */
+    owned = intermapGetDmaMapping(vm, VMM_MAP40_PENDING_KEY, mask);
+    if (owned != map || map->DmaOffset == VMM_MAP40_PENDING_KEY)
+        return NV_ERR_INVALID_STATE;
+    map->checkedPhase = VMM_PHASE_MAPPED;
+    return NV_OK;
 }
 
 static NV_STATUS _virtmemMap40DetachOwned(RsClient *client,
@@ -3267,7 +3330,13 @@ virtmemMapTo_IMPL
             // allocate mapping in VirtualMemory object
             status = dmaAllocMap(pGpu, pDma, pVas, pVirtualMemory, pSrcMemory, pDmaMappingInfo);
             if (status != NV_OK)
+            {
+#if defined(NV_SUNOS)
+                if (bMap40Experimental)
+                    pDmaMappingInfo->checkedPhase = VMM_PHASE_PREPARED;
+#endif
                 goto done;
+            }
 
 #if defined(NV_SUNOS)
             if (bMap40Experimental)
@@ -3280,9 +3349,18 @@ virtmemMapTo_IMPL
             }
             else
 #endif
-            status = intermapRegisterDmaMapping(pClient, pVirtualMemory, pDmaMappingInfo, pDmaMappingInfo->DmaOffset, gpuMask);
-            if (status != NV_OK)
-                goto done;
+            {
+                status = intermapRegisterDmaMapping(pClient, pVirtualMemory,
+                    pDmaMappingInfo, pDmaMappingInfo->DmaOffset, gpuMask);
+                if (status != NV_OK)
+                {
+                    dmaFreeMap(pGpu, pDma, pVas, pVirtualMemory,
+                               pDmaMappingInfo,
+                               DRF_DEF(OS47, _FLAGS,
+                                   _DEFER_TLB_INVALIDATION, _FALSE));
+                    goto done;
+                }
+            }
 
             bDmaMappingRegistered = NV_TRUE;
 
@@ -3327,7 +3405,13 @@ virtmemMapTo_IMPL
             // allocate mapping in VirtualMemory object
             status = dmaAllocMap(pGpu, pDma, pVas, pVirtualMemory, pSrcMemory, pDmaMappingInfo);
             if (status != NV_OK)
+            {
+#if defined(NV_SUNOS)
+                if (bMap40Experimental)
+                    pDmaMappingInfo->checkedPhase = VMM_PHASE_PREPARED;
+#endif
                 goto done;
+            }
 
             *pDmaOffset = pDmaMappingInfo->DmaOffset;
 
@@ -3342,9 +3426,18 @@ virtmemMapTo_IMPL
             }
             else
 #endif
-            status = intermapRegisterDmaMapping(pClient, pVirtualMemory, pDmaMappingInfo, pDmaMappingInfo->DmaOffset, gpuMask);
-            if (status != NV_OK)
-                goto done;
+            {
+                status = intermapRegisterDmaMapping(pClient, pVirtualMemory,
+                    pDmaMappingInfo, pDmaMappingInfo->DmaOffset, gpuMask);
+                if (status != NV_OK)
+                {
+                    dmaFreeMap(pGpu, pDma, pVas, pVirtualMemory,
+                               pDmaMappingInfo,
+                               DRF_DEF(OS47, _FLAGS,
+                                   _DEFER_TLB_INVALIDATION, _FALSE));
+                    goto done;
+                }
+            }
 
             bDmaMappingRegistered = NV_TRUE;
 
@@ -3529,8 +3622,11 @@ virtmemUnmapFrom_IMPL
 #if defined(NV_SUNOS)
     if (pParams->pGpu != NULL && IsTU102(pParams->pGpu))
     {
-        CLI_DMA_MAPPING_INFO *checked = intermapGetDmaMapping(pVirtualMemory,
-            pParams->dmaOffset, pParams->gpuMask);
+        CLI_DMA_MAPPING_INFO *checked = _virtmemMap40ByFinalOffset(
+            pVirtualMemory, pParams->dmaOffset, pParams->gpuMask);
+        if (checked == NULL)
+            checked = intermapGetDmaMapping(pVirtualMemory,
+                pParams->dmaOffset, pParams->gpuMask);
         if (checked != NULL && checked->map40Experimental)
             NV_PRINTF(LEVEL_ERROR,
                 "RTX615_CACHE52 T10 map40-unmap-entry client=0x%x mapper=0x%x hmem=0x%x dma=0x%llx size=0x%llx request_flags=0x%x map_flags=0x%x map_flags2=0x%x pending=%u counted=%u desc=%u desc_size=0x%llx desc_parent=%u\n",
@@ -3562,6 +3658,9 @@ virtmemUnmapFrom_IMPL
     CLI_DMA_MAPPING_INFO *pDmaMappingInfoRight = NULL;
     NvBool                bDmaMappingInfoRightRegistered = NV_FALSE;
     CLI_DMA_MAPPING_INFO *pDmaMappingInfoUnmap = NULL;
+    NvBool                bMap40ExperimentalUnmap = NV_FALSE;
+    NvBool                bMap40PreparedOnly = NV_FALSE;
+    NvBool                bMap40DmaRetired = NV_FALSE;
 
     CLI_DMA_MAPPING_INFO *pDmaMappingInfo   = NULL;
 
@@ -3598,15 +3697,30 @@ virtmemUnmapFrom_IMPL
         return status;
 
     // Get DMA mapping info.
-    pDmaMappingInfo = intermapGetDmaMapping(pVirtualMemory, dmaOffset, gpuMask);
+#if defined(NV_SUNOS)
+    pDmaMappingInfo = _virtmemMap40ByFinalOffset(
+        pVirtualMemory, dmaOffset, gpuMask);
+    if (pDmaMappingInfo == NULL)
+#endif
+        pDmaMappingInfo = intermapGetDmaMapping(
+            pVirtualMemory, dmaOffset, gpuMask);
     NV_ASSERT_OR_RETURN(pDmaMappingInfo != NULL, NV_ERR_INVALID_OBJECT_HANDLE);
-    NvBool bPartialUnmap = !pDmaMappingInfo->map40Experimental &&
+#if defined(NV_SUNOS)
+    bMap40ExperimentalUnmap = pDmaMappingInfo->map40Experimental;
+    bMap40PreparedOnly = bMap40ExperimentalUnmap &&
+        pDmaMappingInfo->checkedPhase == VMM_PHASE_PREPARED;
+    bMap40DmaRetired = bMap40ExperimentalUnmap &&
+        pDmaMappingInfo->checkedPhase == VMM_PHASE_REMOTE_UNMAPPED;
+#endif
+    NvBool bPartialUnmap = !bMap40ExperimentalUnmap &&
         (dmaOffset != pDmaMappingInfo->DmaOffset ||
          pParams->size != pDmaMappingInfo->pMemDesc->Size);
     NV_ASSERT_OR_RETURN(!bPartialUnmap || (gpuMask & (gpuMask - 1)) == 0, NV_ERR_INVALID_ARGUMENT);
     NV_ASSERT_OR_RETURN(!bPartialUnmap || !bIsIndirectPeer, NV_ERR_INVALID_ARGUMENT);
 
-    if (FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE, pDmaMappingInfo->Flags))
+    if (!bMap40PreparedOnly &&
+        FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE,
+                     pDmaMappingInfo->Flags))
     {
         NV_ASSERT_OR_RETURN(!bPartialUnmap, NV_ERR_INVALID_ARGUMENT);
 
@@ -3635,7 +3749,7 @@ virtmemUnmapFrom_IMPL
         dmaFreeBar1P2PMapping_HAL(GPU_GET_DMA(pGpu), pDmaMappingInfo);
     }
 
-    if (!pDmaMappingInfo->map40Experimental &&
+    if (!bMap40ExperimentalUnmap &&
         dmaOffset > pDmaMappingInfo->DmaOffset)
     {
         NV_ASSERT_OK_OR_GOTO(status,
@@ -3654,7 +3768,7 @@ virtmemUnmapFrom_IMPL
             failed);
     }
 
-    if (!pDmaMappingInfo->map40Experimental &&
+    if (!bMap40ExperimentalUnmap &&
         dmaOffset + pParams->size <
             pDmaMappingInfo->DmaOffset + pDmaMappingInfo->pMemDesc->Size)
     {
@@ -3695,8 +3809,7 @@ virtmemUnmapFrom_IMPL
     }
 
     if ((!pMemory->bRpcAlloc || gpuIsSplitVasManagementServerClientRmEnabled(pGpu)) &&
-        (!pDmaMappingInfo->map40Experimental ||
-         pDmaMappingInfo->checkedPhase != VMM_PHASE_REMOTE_UNMAPPED))
+        !bMap40DmaRetired && !bMap40PreparedOnly)
     {
         // free mapping in context dma
         status = dmaFreeMap(pGpu, GPU_GET_DMA(pGpu), pVas, pVirtualMemory,
@@ -3824,7 +3937,7 @@ failed:
     //
     NV_ASSERT((!IS_VIRTUAL(pGpu) && !IS_GSP_CLIENT(pGpu)) || !IsSLIEnabled(pGpu));
 
-    if (pMemory->bRpcAlloc &&
+    if (!bMap40PreparedOnly && pMemory->bRpcAlloc &&
         (NV01_NULL_OBJECT != hMemory) &&
         (resGetRefCount(staticCast(pVirtualMemory, RsResource)) || (hVirtualMem == hMemory)))
     {

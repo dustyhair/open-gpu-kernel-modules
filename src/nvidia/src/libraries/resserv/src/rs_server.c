@@ -2421,7 +2421,9 @@ serverInterMap
     NvBool        bCheckedPrelinked = NV_FALSE;
 #if defined(NV_SUNOS) && !RS_STANDALONE
     NvU64         checkedMapKey = 0;
+    NvU64         checkedPendingKey = 0;
     NvBool        bMap40Experimental = NV_FALSE;
+    NvBool        bCheckedRsMoved = NV_FALSE;
 #endif
 
     NV_ASSERT_OR_RETURN(pLockInfo != NULL, NV_ERR_INVALID_ARGUMENT);
@@ -2527,6 +2529,7 @@ serverInterMap
                                     pContextRef, pMapping);
         if (status != NV_OK) goto done;
         bMappingAdded = bCheckedPrelinked = NV_TRUE;
+        checkedPendingKey = checkedMapKey;
         pMapping->flags = pParams->flags; pMapping->flags2 = pParams->flags2;
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_INTERMAP_FLOW I00 mapper=0x%x class=0x%x input=0x%llx checked=0x%llx flags=0x%x len=0x%llx\n",
@@ -2553,7 +2556,10 @@ serverInterMap
             if (moveStatus != NV_OK)
                 status = moveStatus;
             else
+            {
                 checkedMapKey = finalMapKey;
+                bCheckedRsMoved = NV_TRUE;
+            }
         }
     }
 #endif
@@ -2573,7 +2579,16 @@ serverInterMap
             ((RS_INTER_MAP_PRIVATE *)pParams->pPrivate)->gpuMask,
             &pParams->pMemDesc);
         if (status != NV_OK)
+        {
+            if (bCheckedRsMoved &&
+                _serverMoveCheckedInterMapping(pMapperRef, pMapping,
+                                               checkedPendingKey) == NV_OK)
+            {
+                checkedMapKey = checkedPendingKey;
+                bCheckedRsMoved = NV_FALSE;
+            }
             goto done;
+        }
         pMapping->pMemDesc = pParams->pMemDesc;
         goto done;
     }

@@ -574,7 +574,8 @@ int main(void)
 typedef uint32_t NvU32;
 typedef uint64_t NvU64;
 typedef int NvBool;
-typedef struct { int unused; } VirtualMemory;
+typedef struct NODE NODE;
+typedef struct { NODE *pDmaMappingList; } VirtualMemory;
 typedef struct { NvU64 hResource; void *pResource; } RsResourceRef;
 typedef struct {
     RsResourceRef *pMapperRef;
@@ -585,7 +586,8 @@ typedef struct {
     NvU64 dmaOffset;
     NvU64 size;
 } RsInterMapping;
-typedef struct {
+typedef struct CLI_DMA_MAPPING_INFO {
+    struct CLI_DMA_MAPPING_INFO *pNext;
     NvU64 DmaOffset;
     NvU32 gpuMask;
     NvU64 checkedMemory;
@@ -594,20 +596,20 @@ typedef struct {
     NvU32 Flags2;
     NvU32 checkedPhase;
     NvBool map40Experimental;
+    NvU64 checkedKey;
     void *checkedOwnerToken;
 } CLI_DMA_MAPPING_INFO;
+struct NODE { CLI_DMA_MAPPING_INFO *Data; NODE *next; };
+typedef NODE *PNODE;
 
 #define NV_FALSE 0
 #define NV_TRUE 1
 static VirtualMemory vm;
-static CLI_DMA_MAPPING_INFO *lookup_result;
 #define dynamicCast(resource, type) ((VirtualMemory *)(resource))
-static CLI_DMA_MAPPING_INFO *intermapGetDmaMapping(
-    VirtualMemory *input, NvU64 key, NvU32 mask)
-{
-    (void)input; (void)key; (void)mask;
-    return lookup_result;
-}
+static void btreeEnumStart(NvU64 key, PNODE *node, PNODE root)
+{ (void)key; *node = root; }
+static void btreeEnumNext(PNODE *node, PNODE root)
+{ (void)root; *node = (*node)->next; }
 
 ''' + owner_helper + '\n' + keep_helper + r'''
 
@@ -630,17 +632,21 @@ int main(void)
     int current_token;
     int old_token;
     CLI_DMA_MAPPING_INFO current = {
-        0, 1, 2, 0x4000, 0x120, 0, 1, 0, &current_token
+        NULL, 0, 1, 2, 0x4000, 0x120, 0, 1, 0, 0x8000,
+        &current_token
     };
     CLI_DMA_MAPPING_INFO older_overlap = {
-        0x4000, 1, 2, 0x4000, 0x120, 0, 1, 0, &old_token
+        NULL, 0x4000, 1, 2, 0x4000, 0x120, 0, 1, 0, 0x4000,
+        &old_token
     };
-    lookup_result = &current;
+    NODE current_node = { &current, NULL };
+    NODE old_node = { &older_overlap, NULL };
+    vm.pDmaMappingList = &current_node;
     expect("nonzero-base failed transaction", virtmemKeepFailedInterMapChecked(
         &mapper, &owner, 0x8000, 1, &current_token), 1);
     expect("token consumed", current.checkedOwnerToken == NULL, 1);
 
-    lookup_result = &older_overlap;
+    vm.pDmaMappingList = &old_node;
     expect("overlap +0x1000", virtmemKeepFailedInterMapChecked(
         &mapper, &owner, 0x8000, 1, &current_token), 0);
     expect("overlap +0x2000", virtmemKeepFailedInterMapChecked(
@@ -648,7 +654,7 @@ int main(void)
     expect("overlap +0x3000", virtmemKeepFailedInterMapChecked(
         &mapper, &owner, 0xa000, 1, &current_token), 0);
 
-    lookup_result = &current;
+    vm.pDmaMappingList = &current_node;
     current.checkedOwnerToken = &current_token;
     current.checkedMemory = 99;
     expect("wrong memory owner", virtmemKeepFailedInterMapChecked(
@@ -702,20 +708,20 @@ typedef struct {
 #define VMM_MAP40_PENDING_KEY 0x7000000000000001ULL
 
 static NV_STATUS register_status;
-static NV_STATUS move_status;
 static NV_STATUS delete_status;
 static NvU64 last_delete_key;
+static CLI_DMA_MAPPING_INFO *lookup_result;
 static NV_STATUS intermapRegisterDmaMapping(RsClient *client,
     VirtualMemory *vm, CLI_DMA_MAPPING_INFO *map, NvU64 key, NvU32 mask)
 {
     (void)client; (void)vm; (void)map; (void)key; (void)mask;
     return register_status;
 }
-static NV_STATUS intermapMoveDmaMapping(VirtualMemory *vm, NvU64 old_key,
-    NvU64 new_key, NvU32 mask, CLI_DMA_MAPPING_INFO *map)
+static CLI_DMA_MAPPING_INFO *intermapGetDmaMapping(VirtualMemory *vm,
+    NvU64 key, NvU32 mask)
 {
-    (void)vm; (void)old_key; (void)new_key; (void)mask; (void)map;
-    return move_status;
+    (void)vm; (void)key; (void)mask;
+    return lookup_result;
 }
 static NV_STATUS intermapDelDmaMapping(RsClient *client, VirtualMemory *vm,
     NvU64 key, NvU32 mask)
@@ -755,17 +761,18 @@ int main(void)
         &client, &vm, &map, 1), NV_OK);
     expect("pending phase", map.checkedPhase, VMM_PHASE_MAP_SENT);
 
-    move_status = NV_ERR_INVALID_STATE;
+    lookup_result = NULL;
     expect("move refusal", _virtmemMap40PublishFinal(
         &vm, &map, 1), NV_ERR_INVALID_STATE);
     expect("pending key retained", map.checkedKey,
         VMM_MAP40_PENDING_KEY);
     expect("pending phase retained", map.checkedPhase,
         VMM_PHASE_MAP_SENT);
-    move_status = NV_OK;
+    lookup_result = &map;
     expect("move final", _virtmemMap40PublishFinal(
         &vm, &map, 1), NV_OK);
-    expect("final key", map.checkedKey, 0x9000);
+    expect("CLI remains pending", map.checkedKey,
+        VMM_MAP40_PENDING_KEY);
     expect("mapped phase", map.checkedPhase, VMM_PHASE_MAPPED);
 
     delete_status = NV_ERR_INVALID_STATE;
@@ -780,7 +787,8 @@ int main(void)
     delete_status = NV_OK;
     expect("delete success", _virtmemMap40DetachOwned(
         &client, &vm, &map, 1, &detached, &counted), NV_OK);
-    expect("delete uses final key", last_delete_key, 0x9000);
+    expect("delete uses pending key", last_delete_key,
+        VMM_MAP40_PENDING_KEY);
     expect("detached descriptor", detached == &descriptor, 1);
     expect("count transferred", counted, NV_TRUE);
     return 0;
@@ -799,11 +807,151 @@ int main(void)
         unmap_body = function_body(self.source, "virtmemUnmapFrom_IMPL\n(")
         self.assertEqual(map_body.count("_virtmemMap40PublishPending("), 2)
         self.assertEqual(map_body.count("_virtmemMap40PublishFinal("), 2)
+        self.assertEqual(
+            map_body.count(
+                "pDmaMappingInfo->checkedPhase = VMM_PHASE_PREPARED;"), 2)
+        self.assertEqual(
+            map_body.count(
+                "dmaFreeMap(pGpu, pDma, pVas, pVirtualMemory,\n"
+                "                               pDmaMappingInfo,"), 2)
         self.assertIn(
             "bMap40Experimental && bDmaMappingRegistered", map_body)
         self.assertIn(
-            "checkedPhase != VMM_PHASE_REMOTE_UNMAPPED", unmap_body)
+            "!bMap40DmaRetired && !bMap40PreparedOnly", unmap_body)
+        self.assertIn(
+            "if (!bMap40PreparedOnly && pMemory->bRpcAlloc", unmap_body)
         self.assertIn("_virtmemMap40DetachOwned(", unmap_body)
+
+    def test_map40_finalization_is_two_phase_and_retryable(self):
+        owner_helper = function_body(
+            self.source,
+            "static CLI_DMA_MAPPING_INFO *_virtmemOwnedInterMapChecked(")
+        finish_helper = function_body(
+            self.source, "NV_STATUS virtmemFinishInterMapChecked(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef uint32_t NvU32;
+typedef uint64_t NvU64;
+typedef int NvBool;
+typedef int NV_STATUS;
+typedef struct NODE NODE;
+typedef struct { NODE *pDmaMappingList; } VirtualMemory;
+typedef struct { NvU64 hResource; void *pResource; } RsResourceRef;
+typedef struct {
+    RsResourceRef *pMapperRef;
+    RsResourceRef *pMappableRef;
+    RsResourceRef *pContextRef;
+    NvU32 flags;
+    NvU32 flags2;
+    NvU64 dmaOffset;
+    NvU64 size;
+} RsInterMapping;
+typedef struct CLI_DMA_MAPPING_INFO {
+    struct CLI_DMA_MAPPING_INFO *pNext;
+    NvU64 DmaOffset;
+    NvU32 gpuMask;
+    NvU64 checkedMemory;
+    NvU64 checkedLength;
+    NvU32 Flags;
+    NvU32 Flags2;
+    NvU32 checkedPhase;
+    NvBool map40Experimental;
+    NvU64 checkedKey;
+    void *checkedOwnerToken;
+    NvBool map40PendingFinalize;
+    NvBool map40Counted;
+} CLI_DMA_MAPPING_INFO;
+struct NODE { CLI_DMA_MAPPING_INFO *Data; NODE *next; };
+typedef NODE *PNODE;
+
+#define NV_OK 0
+#define NV_ERR_INVALID_STATE 2
+#define NV_FALSE 0
+#define NV_TRUE 1
+#define dynamicCast(resource, type) ((VirtualMemory *)(resource))
+static NvU32 vmmCheckedMappings;
+static NV_STATUS move_status;
+static void btreeEnumStart(NvU64 key, PNODE *node, PNODE root)
+{ (void)key; *node = root; }
+static void btreeEnumNext(PNODE *node, PNODE root)
+{ (void)root; *node = (*node)->next; }
+static NV_STATUS intermapMoveDmaMapping(VirtualMemory *vm, NvU64 old_key,
+    NvU64 new_key, NvU32 mask, CLI_DMA_MAPPING_INFO *map)
+{
+    (void)vm; (void)old_key; (void)new_key; (void)mask; (void)map;
+    return move_status;
+}
+static void portAtomicIncrementU32(NvU32 *value) { ++*value; }
+
+''' + owner_helper + '\n' + finish_helper + r'''
+
+static void expect(const char *name, NvU64 actual, NvU64 wanted)
+{
+    if (actual != wanted) {
+        fprintf(stderr, "%s: got %llu, wanted %llu\n", name,
+            (unsigned long long)actual, (unsigned long long)wanted);
+        exit(1);
+    }
+}
+
+int main(void)
+{
+    int token;
+    VirtualMemory vm = { 0 };
+    RsResourceRef mapper = { 1, &vm };
+    RsResourceRef memory = { 2, NULL };
+    RsResourceRef context = { 3, NULL };
+    RsInterMapping owner = {
+        &mapper, &memory, &context, 0x120, 0, 0x9000, 0x4000
+    };
+    CLI_DMA_MAPPING_INFO map = {
+        NULL, 0x9000, 1, 2, 0x4000, 0x120, 0, 4, NV_TRUE,
+        0x7000000000000001ULL, &token, NV_TRUE, NV_FALSE
+    };
+    NODE node = { &map, NULL };
+    vm.pDmaMappingList = &node;
+
+    move_status = NV_ERR_INVALID_STATE;
+    expect("failed CLI move", virtmemFinishInterMapChecked(
+        &mapper, &owner, 0x9000, 1, &token), NV_ERR_INVALID_STATE);
+    expect("pending key retained", map.checkedKey,
+        0x7000000000000001ULL);
+    expect("pending finalization retained", map.map40PendingFinalize, 1);
+    expect("token retained", map.checkedOwnerToken == &token, 1);
+    expect("not counted", vmmCheckedMappings, 0);
+
+    move_status = NV_OK;
+    expect("successful CLI move", virtmemFinishInterMapChecked(
+        &mapper, &owner, 0x9000, 1, &token), NV_OK);
+    expect("final key committed", map.checkedKey, 0x9000);
+    expect("finalization consumed", map.map40PendingFinalize, 0);
+    expect("token consumed", map.checkedOwnerToken == NULL, 1);
+    expect("counted once", vmmCheckedMappings, 1);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "map40_finalize.c"
+            binary = Path(temp) / "map40_finalize"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+        server = (
+            ROOT / "src/nvidia/src/libraries/resserv/src/rs_server.c"
+        ).read_text(encoding="utf-8")
+        server_map = function_body(server, "serverInterMap\n(")
+        self.assertIn("checkedPendingKey = checkedMapKey", server_map)
+        self.assertIn("bCheckedRsMoved", server_map)
+        self.assertIn(
+            "_serverMoveCheckedInterMapping(pMapperRef, pMapping,\n"
+            "                                               checkedPendingKey)",
+            server_map)
 
     def test_final_key_discovery_scans_for_transaction_token(self):
         helper = function_body(
@@ -825,6 +973,7 @@ struct CLI_DMA_MAPPING_INFO {
     int map40Experimental;
     int map40PendingFinalize;
     int map40Counted;
+    uint32_t checkedPhase;
     NvU64 DmaOffset;
 };
 typedef struct NODE {
@@ -839,6 +988,7 @@ typedef struct { void *pResource; } RsResourceRef;
 #define NV_ERR_INVALID_STATE 2
 #define NV_FALSE 0
 #define NV_TRUE 1
+#define VMM_PHASE_MAPPED 4
 #define dynamicCast(resource, type) ((VirtualMemory *)(resource))
 static void btreeEnumStart(NvU64 key, PNODE *node, PNODE root)
 { (void)key; *node = root; }
@@ -860,10 +1010,12 @@ int main(void)
     int current_token;
     int old_token;
     CLI_DMA_MAPPING_INFO older = {
-        NULL, &old_token, 0, 0x4000, 1, 1, 0, 0x4000
+        NULL, &old_token, 0, 0x4000, 1, 1, 0, VMM_PHASE_MAPPED,
+        0x4000
     };
     CLI_DMA_MAPPING_INFO current = {
-        NULL, &current_token, 0, 0x9000, 1, 1, 0, 0x9000
+        NULL, &current_token, 0, 0x7000000000000001ULL, 1, 1, 0,
+        VMM_PHASE_MAPPED, 0x9000
     };
     NODE second = { &current, NULL };
     NODE first = { &older, &second };
