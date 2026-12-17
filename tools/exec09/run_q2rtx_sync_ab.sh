@@ -226,7 +226,87 @@ if ! live_before=$(live_q2_pids); then
 fi
 [[ -z $live_before ]] || { echo 'HOLD q2rtx already running' >&2; exit 3; }
 
-console_log=/proc/self/fd/$logs_fd/console.log
+# Execute a private root-controlled snapshot instead of merely checking the
+# mutable source before and after the run.  The game and Proton both resolve
+# additional files relative to their launch directories, so copying only the
+# four pinned leaf files would not seal what the workload actually consumes.
+input_dir=$run_dir/.inputs
+snapshot_game_dir=$input_dir/game
+snapshot_proton_dir=$input_dir/proton
+snapshot_shim=$input_dir/memfd-shim.so
+proton_root=$(dirname -- "$proton")
+proton_name=$(basename -- "$proton")
+mkdir -m 0755 "$input_dir" "$snapshot_game_dir" "$snapshot_proton_dir"
+cp -a --reflink=never -- "$game_dir/." "$snapshot_game_dir/"
+cp -a --reflink=never -- "$proton_root/." "$snapshot_proton_dir/"
+install -o root -g root -m 0555 -- "/proc/self/fd/$shim_fd" "$snapshot_shim"
+
+# A preserved relative link may be used only when it resolves inside the
+# copied tree.  Absolute or escaping links would reintroduce mutable inputs.
+python3 - "$snapshot_game_dir" "$snapshot_proton_dir" <<'PY'
+from pathlib import Path
+import sys
+
+for spelling in sys.argv[1:]:
+    root = Path(spelling).resolve(strict=True)
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            try:
+                path.resolve(strict=True).relative_to(root)
+            except (OSError, ValueError):
+                raise SystemExit(f"HOLD escaping input symlink: {path}")
+        elif not (path.is_file() or path.is_dir()):
+            raise SystemExit(f"HOLD special input object: {path}")
+PY
+chown -Rh root:root "$snapshot_game_dir" "$snapshot_proton_dir"
+find "$snapshot_game_dir" "$snapshot_proton_dir" -type d -exec chmod 0555 {} +
+find "$snapshot_game_dir" "$snapshot_proton_dir" -type f -exec chmod a-w {} +
+snapshot_logs_dir=$snapshot_game_dir/baseq2/logs
+[[ -d $snapshot_logs_dir && ! -L $snapshot_logs_dir ]]
+find "$snapshot_logs_dir" -mindepth 1 -depth -delete
+chown "$player:$player" "$snapshot_logs_dir"
+chmod 0770 "$snapshot_logs_dir"
+snapshot_proton=$snapshot_proton_dir/$proton_name
+[[ -f $snapshot_game_dir/q2rtx.exe && ! -L $snapshot_game_dir/q2rtx.exe ]]
+[[ -f $snapshot_game_dir/baseq2/gamex86_64.dll &&
+   ! -L $snapshot_game_dir/baseq2/gamex86_64.dll ]]
+[[ -f $snapshot_proton && ! -L $snapshot_proton ]]
+[[ $(sha256sum "$snapshot_game_dir/q2rtx.exe" | awk '{print $1}') == \
+   2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 ]]
+[[ $(sha256sum "$snapshot_game_dir/baseq2/gamex86_64.dll" | awk '{print $1}') == \
+   53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48 ]]
+[[ $(sha256sum "$snapshot_proton" | awk '{print $1}') == \
+   6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97 ]]
+[[ $(sha256sum "$snapshot_shim" | awk '{print $1}') == \
+   bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 ]]
+source_directories_unchanged
+
+exec {snapshot_game_fd}<"$snapshot_game_dir"
+exec {snapshot_logs_fd}<"$snapshot_logs_dir"
+snapshot_game_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$snapshot_game_fd")
+snapshot_logs_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$snapshot_logs_fd")
+snapshot_inputs_unchanged()
+{
+    [[ $(stat -Lc '%d:%i' -- "$snapshot_game_dir") == \
+       "$snapshot_game_identity" ]] || return 1
+    [[ $(stat -Lc '%d:%i' -- "$snapshot_logs_dir") == \
+       "$snapshot_logs_identity" ]] || return 1
+    [[ $(sha256sum "$snapshot_game_dir/q2rtx.exe" | awk '{print $1}') == \
+       2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 ]] || return 1
+    [[ $(sha256sum "$snapshot_game_dir/baseq2/gamex86_64.dll" | awk '{print $1}') == \
+       53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48 ]] || return 1
+    [[ $(sha256sum "$snapshot_proton" | awk '{print $1}') == \
+       6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97 ]] || return 1
+    [[ $(sha256sum "$snapshot_shim" | awk '{print $1}') == \
+       bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 ]] || return 1
+}
+(
+    cd "$input_dir"
+    sha256sum game/q2rtx.exe game/baseq2/gamex86_64.dll \
+        "proton/$proton_name" memfd-shim.so
+) >"$run_dir/input-pins.sha256"
+
+console_log=/proc/self/fd/$snapshot_logs_fd/console.log
 proton_log=$raw_dir/steam-1089130.log
 process_log=$raw_dir/process.log
 [[ ! -e $console_log ]]
@@ -259,7 +339,8 @@ set +e
         echo 'HOLD workload source directories changed before launch' >&2
         exit 125
     fi
-    cd "/proc/self/fd/$game_fd"
+    snapshot_inputs_unchanged
+    cd "/proc/self/fd/$snapshot_game_fd"
     exec timeout --signal=TERM --kill-after=15s 180s \
         setpriv --reuid="$player_uid" --regid="$player_gid" --init-groups \
         env -u PROTON_NO_ESYNC \
@@ -273,9 +354,9 @@ set +e
         PROTON_LOG=1 PROTON_LOG_DIR="$raw_dir" PROTON_USE_XALIA=0 \
         WINEDEBUG=-all SDL_AUDIODRIVER=dummy EXEC09_FORCE_DIRECT_GLX=1 \
         __GLX_VENDOR_LIBRARY_NAME=nvidia __GL_SYNC_TO_VBLANK=0 \
-        LD_PRELOAD="/proc/self/fd/$shim_fd" \
+        LD_PRELOAD="$snapshot_shim" \
         LD_LIBRARY_PATH=/opt/test/q2rtx-compat:/opt/test/nvidia-615.71.09-cuda:/opt/test/glx-force-direct/64:/opt/test/glx-force-direct/32:/opt/test/nvidia-615.71.09-compat32:/opt/custom/gfxzone/releases/1.0.0/gl:/usr/lib/x86_64-linux-gnu:/usr/lib/i386-linux-gnu:/opt/custom/gfxzone/releases/1.0.0/driver \
-        "${sync_env[@]}" "/proc/self/fd/$proton_fd" \
+        "${sync_env[@]}" "$snapshot_proton" \
         waitforexitandrun "${game_args[@]}"
 ) >"$process_log" 2>&1
 rc=$?
@@ -283,6 +364,7 @@ set -e
 printf 'PROCESS_RC=%s\n' "$rc"
 
 source_directories_unchanged
+snapshot_inputs_unchanged
 [[ -f $console_log && ! -L $console_log ]]
 [[ -f $proton_log && ! -L $proton_log ]]
 [[ $(stat -c %h -- "$console_log") == 1 ]]
@@ -333,6 +415,7 @@ fi
 [[ ! -s $run_dir/live-pids.txt ]] || { echo 'HOLD live process survived' >&2; exit 4; }
 source_directories_unchanged
 source_evidence_unchanged
+snapshot_inputs_unchanged
 # Copy the now-quiescent workload output into root-owned, read-only evidence
 # files.  Validation and sealing never operate on player-writable sources.
 chmod 0555 "$raw_dir"
@@ -357,6 +440,9 @@ sealed_process_identity=$(stat -Lc '%d:%i:%s:%f:%u:%g' -- \
 source_evidence_unchanged
 rm -- "$console_log" "$proton_log" "$process_log"
 rmdir -- "$raw_dir"
+find "$input_dir" -type d -exec chmod u+w {} +
+find "$input_dir" -depth -delete
+[[ ! -e $input_dir ]]
 [[ $rc == 0 ]]
 requested_sync=$([[ $variant == A ]] && echo server || echo esync)
 python3 "$script_dir/validate_q2rtx_logs.py" \
@@ -397,7 +483,7 @@ python3 "$script_dir/validate_q2rtx_logs.py" \
     --requested-sync "$requested_sync" >|"$revalidation"
 cmp -s -- "$run_dir/validation.json" "$revalidation"
 source_directories_unchanged
-[[ ! -e /proc/self/fd/$logs_fd/console.log ]]
+[[ ! -e $input_dir ]]
 [[ $(stat -Lc '%d:%i:%s:%f:%u:%g' -- "$run_dir/q2rtx-console.log") == \
    "$sealed_console_identity" ]]
 [[ $(stat -Lc '%d:%i:%s:%f:%u:%g' -- "$run_dir/steam-1089130.log") == \

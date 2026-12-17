@@ -33,7 +33,15 @@ enough for a qualified successor zone. It deliberately does not create or
 alter zones, LX gates, PCI views, Xorg, driver files, or game content. Those
 are separate deployment and recovery responsibilities. The runner requires a
 fresh per-run directory and absent source logs, takes a host-wide workload
-lock, and never overwrites an earlier run. Its log validator rejects ambiguous
+lock, and never overwrites an earlier run. It executes root-controlled private
+copies of the game tree, Proton tree, and shim, then removes those copies after
+recording the exact four pinned inputs. Its log validator rejects ambiguous
 synchronization signals, faults in any of the three logs, and nonpositive or
-extra measurements. Host Xid review and the recovery checklist remain
-separate evidence.
+extra measurements. Host Xid review and the recovery checklist remain separate
+evidence.
+
+External verification captures every listed file twice with unchanged
+metadata, validates the captured bytes, and emits one combined
+`snapshot_sha256`. The PASS applies to that immutable byte snapshot. It does
+not claim that an independently mutable directory will remain unchanged after
+the verifier returns; retain the emitted seal with the release decision.

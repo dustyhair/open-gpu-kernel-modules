@@ -200,7 +200,25 @@ source_directories_unchanged
             'install -o root -g root -m 0444 '
             '"/proc/self/fd/$process_log_fd"', self.source)
         self.assertIn(
-            '[[ ! -e /proc/self/fd/$logs_fd/console.log ]]', self.source)
+            '[[ ! -e $input_dir ]]', self.source)
+
+    def test_workload_consumes_root_controlled_input_snapshot(self):
+        self.assertIn(
+            'cp -a --reflink=never -- "$game_dir/." '
+            '"$snapshot_game_dir/"', self.source)
+        self.assertIn(
+            'cp -a --reflink=never -- "$proton_root/." '
+            '"$snapshot_proton_dir/"', self.source)
+        self.assertIn('snapshot_inputs_unchanged', self.source)
+        self.assertIn('>"$run_dir/input-pins.sha256"', self.source)
+        launch = self.source[
+            self.source.index("set +e\n("):
+            self.source.index(") >\"$process_log\" 2>&1")]
+        self.assertIn('cd "/proc/self/fd/$snapshot_game_fd"', launch)
+        self.assertIn('LD_PRELOAD="$snapshot_shim"', launch)
+        self.assertIn('"$snapshot_proton"', launch)
+        self.assertNotIn('/proc/self/fd/$proton_fd', launch)
+        self.assertNotIn('/proc/self/fd/$shim_fd', launch)
 
     def test_same_size_source_rewrite_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:

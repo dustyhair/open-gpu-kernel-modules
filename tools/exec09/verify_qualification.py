@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -69,13 +69,15 @@ EXPECTED_EVIDENCE = {
 EXPECTED_RUNS = [
     {
         "id": "04-A", "requested_sync": "server", "actual_sync": "server",
-        "nofile": 65536, "fps": [178.025024, 173.207031],
-        "mean_fps": 175.6160275,
+        "nofile": 65536,
+        "fps": [Decimal("178.025024"), Decimal("173.207031")],
+        "mean_fps": Decimal("175.6160275"),
     },
     {
         "id": "05-B", "requested_sync": "esync", "actual_sync": "server",
-        "nofile": 524288, "fps": [175.824158, 175.582977],
-        "mean_fps": 175.7035675,
+        "nofile": 524288,
+        "fps": [Decimal("175.824158"), Decimal("175.582977")],
+        "mean_fps": Decimal("175.7035675"),
     },
 ]
 EXPECTED_MEASUREMENT_WINDOW = {
@@ -160,6 +162,7 @@ def reject_json_constant(value: str):
 
 def loads_strict(content: str):
     return json.loads(content, object_pairs_hook=reject_duplicate_keys,
+                      parse_float=Decimal,
                       parse_constant=reject_json_constant)
 
 
@@ -303,6 +306,21 @@ def snapshot_relative_file(root_fd: int, relative: Path, label: str,
             metadata.st_nlink, metadata.st_size, metadata.st_mtime_ns,
             metadata.st_ctime_ns)
         content = read_descriptor(descriptor)
+        middle = os.fstat(descriptor)
+        second = read_descriptor(descriptor)
+        final = os.fstat(descriptor)
+        middle_identity = (
+            middle.st_dev, middle.st_ino, middle.st_mode,
+            middle.st_nlink, middle.st_size, middle.st_mtime_ns,
+            middle.st_ctime_ns)
+        final_identity = (
+            final.st_dev, final.st_ino, final.st_mode,
+            final.st_nlink, final.st_size, final.st_mtime_ns,
+            final.st_ctime_ns)
+        require(identity == middle_identity == final_identity,
+                f"{label} changed while capturing snapshot")
+        require(content == second,
+                f"{label} content changed while capturing snapshot")
         require(hashlib.sha256(content).hexdigest() == expected,
                 f"{label} drift")
         return {
@@ -467,11 +485,10 @@ def verify(repo: Path, contract: dict) -> None:
         samples = run.get("fps")
         require(isinstance(samples, list) and len(samples) >= 2,
                 f"insufficient FPS samples: {run_id}")
-        require(all(isinstance(value, (int, float)) and value > 0
+        require(all(type(value) is Decimal and value > 0
                     for value in samples), f"invalid FPS sample: {run_id}")
-        observed = math.fsum(samples) / len(samples)
-        require(math.isclose(observed, run.get("mean_fps", -1),
-                             rel_tol=0, abs_tol=1e-6),
+        observed = sum(samples, Decimal(0)) / Decimal(len(samples))
+        require(observed == run.get("mean_fps"),
                 f"mean mismatch: {run_id}")
 
     requested = {run["id"]: run["requested_sync"] for run in runs}
@@ -505,7 +522,25 @@ def verify(repo: Path, contract: dict) -> None:
             "recovery obligations differ from v1")
 
 
-def verify_external(q2rtx_dir: Path, sync_dir: Path) -> tuple[int, int]:
+def evidence_snapshot_seal(snapshots: list[tuple[str, int, dict]]) -> str:
+    """Bind the exact stable bytes captured from both evidence archives."""
+    hasher = hashlib.sha256()
+    ordered = sorted(
+        snapshots,
+        key=lambda item: (item[0], item[2]["relative"].as_posix()))
+    for archive, _, snapshot in ordered:
+        fields = (
+            archive, snapshot["relative"].as_posix(),
+            str(len(snapshot["content"])), snapshot["expected"])
+        hasher.update("\0".join(fields).encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(snapshot["content"])
+        hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
+def verify_external(q2rtx_dir: Path,
+                    sync_dir: Path) -> tuple[int, int, str]:
     q2rtx_dir, q2_fd, q2_identity = open_checked_directory(
         q2rtx_dir, "Q2RTX evidence root")
     sync_dir, sync_fd, sync_identity = open_checked_directory(
@@ -515,12 +550,12 @@ def verify_external(q2rtx_dir: Path, sync_dir: Path) -> tuple[int, int]:
         q2_manifest = snapshot_relative_file(
             q2_fd, Path("EVIDENCE.sha256"), "Q2RTX evidence manifest",
             EXPECTED_EVIDENCE["q2rtx_evidence_manifest_sha256"])
-        snapshots.append((q2_fd, q2_manifest))
+        snapshots.append(("q2rtx", q2_fd, q2_manifest))
         sync_manifest = snapshot_relative_file(
             sync_fd, Path("EVIDENCE.sha256"),
             "synchronization evidence manifest",
             EXPECTED_EVIDENCE["sync_evidence_manifest_sha256"])
-        snapshots.append((sync_fd, sync_manifest))
+        snapshots.append(("synchronization", sync_fd, sync_manifest))
         q2_inventory = manifest_inventory(
             q2_manifest["content"], Q2_MANIFEST_PREFIX)
         sync_inventory = manifest_inventory(sync_manifest["content"])
@@ -531,18 +566,22 @@ def verify_external(q2rtx_dir: Path, sync_dir: Path) -> tuple[int, int]:
                 (q2_fd, q2_inventory, "Q2RTX"),
                 (sync_fd, sync_inventory, "synchronization")):
             for name, relative, expected in inventory:
-                snapshots.append((root_fd, snapshot_relative_file(
+                snapshots.append((archive, root_fd, snapshot_relative_file(
                     root_fd, relative, f"{archive} evidence file {name}",
                     expected)))
-        for root_fd, snapshot in snapshots:
-            verify_file_snapshot(root_fd, snapshot)
+        # From here onward the decision is about these captured immutable
+        # bytes, not a mutable directory after this process returns.  Every
+        # source object was read twice with unchanged metadata and matched its
+        # pinned digest.  A combined seal makes that precise and avoids an
+        # impossible "last mutable file read" race between the two archives.
+        snapshot_seal = evidence_snapshot_seal(snapshots)
         require_directory_identity(
             q2rtx_dir, q2_identity, "Q2RTX evidence root")
         require_directory_identity(
             sync_dir, sync_identity, "synchronization evidence root")
-        return len(q2_inventory), len(sync_inventory)
+        return len(q2_inventory), len(sync_inventory), snapshot_seal
     finally:
-        for _, snapshot in snapshots:
+        for _, _, snapshot in snapshots:
             os.close(snapshot["fd"])
         os.close(q2_fd)
         os.close(sync_fd)
@@ -565,7 +604,7 @@ def main() -> int:
                 (args.sync_evidence_dir is None),
                 "both external evidence directories are required")
         if args.q2rtx_evidence_dir is not None:
-            q2_count, sync_count = verify_external(
+            q2_count, sync_count, snapshot_seal = verify_external(
                 args.q2rtx_evidence_dir,
                 args.sync_evidence_dir)
     except (OSError, ValueError, subprocess.CalledProcessError,
@@ -575,8 +614,9 @@ def main() -> int:
     if args.q2rtx_evidence_dir is None:
         print("EXEC09_CONTRACT_PASS evidence=UNVERIFIED")
     else:
-        print("EXEC09_EVIDENCE_PASS "
-              f"q2rtx_entries={q2_count} sync_entries={sync_count}")
+        print("EXEC09_EVIDENCE_SNAPSHOT_PASS "
+              f"q2rtx_entries={q2_count} sync_entries={sync_count} "
+              f"snapshot_sha256={snapshot_seal}")
     return 0
 
 

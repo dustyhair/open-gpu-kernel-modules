@@ -60,7 +60,10 @@ bound in the qualification contract:
 | Synchronization A/B | `df4e164e74ae4fbe3d7fb0fd3dc749e591d498f42224f1401046cdd755b7e7c2` |
 
 Keep those archives in independent storage and verify them before using their
-results in a release decision.
+results in a release decision. External verification emits a combined snapshot
+SHA-256 over the exact bytes captured from both archives. Preserve that value:
+the result attests the immutable captured snapshot, not future state of mutable
+source directories.
 
 ## What is not qualified
 

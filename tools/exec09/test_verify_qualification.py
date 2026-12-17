@@ -3,7 +3,6 @@
 
 from copy import deepcopy
 import importlib.util
-import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,7 +14,7 @@ SPEC = importlib.util.spec_from_file_location("verify_qualification", MODULE_PAT
 VERIFY = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(VERIFY)
-CONTRACT = json.loads((
+CONTRACT = VERIFY.loads_strict((
     ROOT / ".smartos-integration/exec09/qualification-v1.json"
 ).read_text(encoding="utf-8"))
 
@@ -65,6 +64,16 @@ class QualificationVerifier(unittest.TestCase):
     def test_changed_mean_is_rejected(self):
         changed = deepcopy(CONTRACT)
         changed["performance"]["runs"][0]["mean_fps"] += 1
+        with self.assertRaisesRegex(
+                VERIFY.VerificationError, "observations differ"):
+            VERIFY.verify(ROOT, changed)
+
+    def test_decimal_precision_change_is_rejected(self):
+        content = (
+            ROOT / ".smartos-integration/exec09/qualification-v1.json"
+        ).read_text(encoding="utf-8")
+        changed = VERIFY.loads_strict(content.replace(
+            "178.025024", "178.025024000000001", 1))
         with self.assertRaisesRegex(
                 VERIFY.VerificationError, "observations differ"):
             VERIFY.verify(ROOT, changed)
