@@ -1198,14 +1198,12 @@ NvBool virtmemSelectedMapperChecked(RsResourceRef *ref)
     Memory *memory;
     if (ref == NULL || dynamicCast(ref->pResource, VirtualMemory) == NULL) return NV_FALSE;
     memory = dynamicCast(ref->pResource, Memory);
-    return memory != NULL && memory->pGpu != NULL && IsTU102(memory->pGpu);
+    /* RPC-owned virtual-memory objects are mapped and retired by the normal
+     * GSP path.  Treating them as local checked mappings duplicates the GPU
+     * update and, on failure, strands a reboot-only Resource Server owner. */
+    return memory != NULL && memory->pGpu != NULL &&
+        IsTU102(memory->pGpu) && !memory->bRpcAlloc;
 }
-enum {
-    ILLUMOS_WATCHDOG_DEVICE = 0x31415903,
-    ILLUMOS_WATCHDOG_MEMORY = 0x3141590e,
-    ILLUMOS_WATCHDOG_VIRTUAL = 0x3141590f
-};
-#define ILLUMOS_WATCHDOG_PENDING_KEY 0x7000000000000000ULL
 
 NvBool
 virtmemMap40ExperimentalInterMap
@@ -1281,30 +1279,6 @@ virtmemMap40ExperimentalInterMap
     return srcMemory->pMemDesc->_addressSpace == ADDR_FBMEM;
 }
 
-static NvBool
-_virtmemWatchdogHybridMapperChecked(RsResourceRef *ref, NvU64 offset,
-                                    NvU32 flags)
-{
-    Memory *memory;
-    OBJGPU *gpu;
-
-    if (ref == NULL || ref->hResource != ILLUMOS_WATCHDOG_VIRTUAL ||
-        ref->externalClassId != NV01_MEMORY_VIRTUAL || offset != 0 ||
-        flags != DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE))
-        return NV_FALSE;
-    memory = dynamicCast(ref->pResource, Memory);
-    if (memory == NULL || (gpu = memory->pGpu) == NULL ||
-        !IsTU102(gpu) || !IS_GSP_CLIENT(gpu) || IS_VIRTUAL(gpu) ||
-        IS_MIG_IN_USE(gpu) || gpuIsCCFeatureEnabled(gpu) ||
-        IsSLIEnabled(gpu) || gpu->pGpuArch->bGpuArchIsZeroFb ||
-        !gpuIsSplitVasManagementServerClientRmEnabled(gpu) ||
-        !memory->bRpcAlloc || memory->pMemDesc == NULL ||
-        memory->pMemDesc->_addressSpace != ADDR_VIRTUAL ||
-        memory->pMemDesc->Size == 0 ||
-        memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0) != 0)
-        return NV_FALSE;
-    return NV_TRUE;
-}
 NV_STATUS virtmemCheckedMapKey(RsResourceRef *ref, NvU64 offset, NvU32 flags,
                                NvU64 *key)
 {
@@ -1319,7 +1293,7 @@ NV_STATUS virtmemCheckedMapKey(RsResourceRef *ref, NvU64 offset, NvU32 flags,
     }
     vm = dynamicCast(ref->pResource, VirtualMemory);
     memory = dynamicCast(ref->pResource, Memory);
-    if (vm == NULL || memory == NULL ||
+    if (vm == NULL || memory == NULL || memory->bRpcAlloc ||
         memory->pMemDesc == NULL ||
         memory->pMemDesc->_addressSpace != ADDR_VIRTUAL ||
         !gpuIsSplitVasManagementServerClientRmEnabled(memory->pGpu))
@@ -1336,30 +1310,6 @@ NV_STATUS virtmemCheckedMapKey(RsResourceRef *ref, NvU64 offset, NvU32 flags,
             memory != NULL && memory->pGpu != NULL ?
                 gpuIsSplitVasManagementServerClientRmEnabled(memory->pGpu) : 0);
         return NV_ERR_NOT_SUPPORTED;
-    }
-    if (memory->bRpcAlloc &&
-        !_virtmemWatchdogHybridMapperChecked(ref, offset, flags))
-    {
-        NV_PRINTF(LEVEL_ERROR,
-            "RTX615_MAP40_DIAG G01 client=0x%x mapper=0x%x class=0x%x parent=0x%x hvas=0x%x rpc=%u addrspace=%u size=0x%llx split=%u gsp=%u offset=0x%llx flags=0x%x fixed=%u\n",
-            ref->pClient != NULL ? ref->pClient->hClient : 0,
-            ref->hResource, ref->externalClassId,
-            ref->pParentRef != NULL ? ref->pParentRef->hResource : 0,
-            vm->hVASpace, memory->bRpcAlloc,
-            memory->pMemDesc->_addressSpace,
-            memory->pMemDesc->Size,
-            gpuIsSplitVasManagementServerClientRmEnabled(memory->pGpu),
-            IS_GSP_CLIENT(memory->pGpu), offset, flags,
-            FLD_TEST_DRF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE, flags));
-        return NV_ERR_NOT_SUPPORTED;
-    }
-    if (memory->bRpcAlloc)
-    {
-        *key = ILLUMOS_WATCHDOG_PENDING_KEY;
-        NV_PRINTF(LEVEL_ERROR,
-            "RTX615_WATCHDOG_HYBRID W00 mapper=0x%x pending=0x%llx owner-before-map=1\n",
-            ref->hResource, *key);
-        return NV_OK;
     }
     base = memdescGetPhysAddr(memory->pMemDesc, AT_GPU_VA, 0);
     if (offset > NV_U64_MAX - base)
@@ -1397,11 +1347,6 @@ NV_STATUS virtmemCheckedMapFinalKey(RsResourceRef *ref, NvU64 *key,
     }
     if (owned == NULL)
         return NV_ERR_OBJECT_NOT_FOUND;
-    if (owned->checkedHybrid)
-    {
-        *key = owned->checkedKey;
-        return NV_OK;
-    }
     if (!owned->map40Experimental || !owned->map40PendingFinalize)
         return NV_ERR_OBJECT_NOT_FOUND;
     /* Keep the CLI record at the pending key until Resource Server has moved
@@ -2366,6 +2311,17 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     return NV_OK;
 }
 
+/* The watchdog hybrid experiment duplicated the normal GSP mapping path and
+ * intentionally made a failed map reboot-only.  Keep its implementation here
+ * for evidence archaeology, but never compile it into a production module. */
+#if 0
+enum {
+    ILLUMOS_WATCHDOG_DEVICE = 0x31415903,
+    ILLUMOS_WATCHDOG_MEMORY = 0x3141590e,
+    ILLUMOS_WATCHDOG_VIRTUAL = 0x3141590f
+};
+#define ILLUMOS_WATCHDOG_PENDING_KEY 0x7000000000000000ULL
+
 /* The watchdog's class-70 object was RPC-allocated before split VAS became
  * active.  The normal path therefore performs both a local page-table map and
  * a GSP MAP RPC.  Own both operations before either can change state. */
@@ -2566,6 +2522,7 @@ _virtmemWatchdogHybridUnmapChecked(VirtualMemory *vm,
         map->checkedKey);
     return NV_ERR_GENERIC;
 }
+#endif
 
 static NV_STATUS _virtmemMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
 {
@@ -3166,10 +3123,6 @@ virtmemMapTo_IMPL
         pParams->offset, pParams->length, pParams->flags, pParams->flags2);
     if (pParams->pGpu != NULL && IsTU102(pParams->pGpu))
     {
-        if (RES_GET_HANDLE(pVirtualMemory) == ILLUMOS_WATCHDOG_VIRTUAL &&
-            staticCast(pVirtualMemory, Memory)->bRpcAlloc &&
-            gpuIsSplitVasManagementServerClientRmEnabled(pParams->pGpu))
-            return _virtmemWatchdogHybridMapChecked(pVirtualMemory, pParams);
         if (!bMap40Experimental && pParams->pSrcMemDesc != NULL &&
             pParams->pSrcMemDesc->_addressSpace == ADDR_FBMEM)
             return _virtmemFbMapChecked(pVirtualMemory, pParams);
@@ -3821,8 +3774,6 @@ virtmemUnmapFrom_IMPL
             (!checked->map40Experimental &&
              !checked->checkedGenericTeardown))
         {
-            if (checked != NULL && checked->checkedHybrid)
-                return _virtmemWatchdogHybridUnmapChecked(pVirtualMemory, pParams);
             if (checked != NULL && checked->checkedAddressSpace == ADDR_FBMEM)
                 return _virtmemFbUnmapChecked(pVirtualMemory, pParams);
             if (checked != NULL && checked->checkedAddressSpace == ADDR_SYSMEM &&

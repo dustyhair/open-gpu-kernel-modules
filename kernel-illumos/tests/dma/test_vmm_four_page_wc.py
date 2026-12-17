@@ -128,6 +128,20 @@ class FourPageWriteCombinedShape(unittest.TestCase):
         self.assertIn("map->checkedPhase != VMM_PHASE_MAPPED", use_gate)
         self.assertIn("map->checkedGenericTeardown", use_gate)
 
+    def test_rpc_owned_mapper_uses_normal_gsp_lifecycle(self):
+        selected = function_body(
+            self.source, "NvBool virtmemSelectedMapperChecked(")
+        map_key = function_body(self.source, "NV_STATUS virtmemCheckedMapKey(")
+        map_to = function_body(self.source, "virtmemMapTo_IMPL\n(")
+        unmap_from = function_body(self.source, "virtmemUnmapFrom_IMPL\n(")
+
+        self.assertIn("!memory->bRpcAlloc", selected)
+        self.assertIn("memory->bRpcAlloc ||", map_key)
+        self.assertNotIn("_virtmemWatchdogHybridMapChecked(", map_to)
+        self.assertNotIn("_virtmemWatchdogHybridUnmapChecked(", unmap_from)
+        self.assertIn(
+            "never compile it into a production module", self.source)
+
     def test_generic_checked_state_is_not_created_without_rs_owner(self):
         map_body = function_body(self.source, "virtmemMapTo_IMPL\n(")
         allocate = function_body(
