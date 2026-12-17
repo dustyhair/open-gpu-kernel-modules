@@ -86,6 +86,32 @@ class Q2RtxLogValidator(unittest.TestCase):
                 VALIDATE.validate(logs["console"], logs["proton"],
                                   logs["process"], "esync")
 
+    def test_second_resolution_timestamp_wrapping_is_rejected(self):
+        timestamp = "[2026-12-16 22:48:31] "
+        cases = (
+            ("proton", "ntsync:\n" + timestamp + "up and running."),
+            ("proton", "WARNING:\n" + timestamp +
+             "Low file descriptor limit"),
+            ("process", "fatal\n" + timestamp + "error"),
+            ("console", "VK_ERROR_DEVICE_\n" + timestamp + "LOST"),
+        )
+        for source, message in cases:
+            logs = {"console": CONSOLE, "proton": PROTON, "process": ""}
+            logs[source] += message + "\n"
+            with self.subTest(source=source, message=message), \
+                    self.assertRaises(VALIDATE.ValidationError):
+                VALIDATE.validate(logs["console"], logs["proton"],
+                                  logs["process"], "esync")
+
+    def test_nul_evidence_is_rejected(self):
+        for source in ("console", "proton", "process"):
+            logs = {"console": CONSOLE, "proton": PROTON, "process": ""}
+            logs[source] += "\0hidden\n"
+            with self.subTest(source=source), self.assertRaisesRegex(
+                    VALIDATE.ValidationError, "NUL byte"):
+                VALIDATE.validate(logs["console"], logs["proton"],
+                                  logs["process"], "server")
+
     def test_cross_line_required_server_signal_is_rejected(self):
         with self.assertRaisesRegex(
                 VALIDATE.ValidationError, "exact server synchronization"):

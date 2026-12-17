@@ -9,6 +9,12 @@ RTX 1.8.1 workload through the custom Proton 11 tool in an LX zone. It does
 not independently prove that the loaded kernel module was built from that Git
 commit; this source-to-runtime binding remains an explicit release gap.
 
+Version 1 is an immutable historical observation contract. Its verifier reads
+the pinned blobs from that Git commit, so it remains reproducible from a later
+descendant checkout without pretending that later rollback hardening was part
+of the observed live module. A successor qualification must use a new contract
+and fresh source-to-runtime evidence.
+
 The observed path created a Vulkan ray-query device, reported FP16 support,
 loaded the Windows game DLL, entered `Outer Base`, rendered `demo1`, completed
 two in-engine `timerefresh` samples per treatment, and tore down without an

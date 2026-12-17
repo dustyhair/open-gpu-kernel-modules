@@ -176,6 +176,25 @@ def digest(path: Path) -> str:
     return hasher.hexdigest()
 
 
+def checked_directory(path: Path, label: str) -> Path:
+    """Return an absolute directory after rejecting every symlink component."""
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    current = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        current /= part
+        require(not current.is_symlink(), f"{label} contains a symlink: {current}")
+    require(absolute.is_dir(), f"{label} is not a directory")
+    return absolute
+
+
+def require_unlinked_path(base: Path, relative: Path, label: str) -> Path:
+    current = base
+    for part in relative.parts:
+        current /= part
+        require(not current.is_symlink(), f"linked {label}: {relative}")
+    return current
+
+
 def committed_digest(repo: Path, commit: str, relative: str) -> str:
     content = subprocess.run(
         ["git", "show", f"{commit}:{relative}"], cwd=repo, check=True,
@@ -201,8 +220,8 @@ def verify_manifest(manifest: Path, base: Path, prefix: str = "") -> int:
                 f"unsafe manifest path: {name}")
         require(name not in seen, f"duplicate manifest path: {name}")
         seen.add(name)
-        path = base / relative
-        require(path.is_file() and not path.is_symlink(),
+        path = require_unlinked_path(base, relative, "evidence path")
+        require(path.is_file(),
                 f"missing or linked evidence file: {name}")
         require(path.stat().st_nlink == 1,
                 f"multiply linked evidence file: {name}")
@@ -256,9 +275,6 @@ def verify(repo: Path, contract: dict) -> None:
     for relative, expected in sorted(files.items()):
         require(bool(SHA256.fullmatch(expected)),
                 f"invalid source digest: {relative}")
-        path = repo / relative
-        require(path.is_file(), f"missing source file: {relative}")
-        require(digest(path) == expected, f"source drift: {relative}")
         require(committed_digest(repo, commit, relative) == expected,
                 f"committed source drift: {relative}")
 
@@ -326,6 +342,8 @@ def verify(repo: Path, contract: dict) -> None:
 
 
 def verify_external(q2rtx_dir: Path, sync_dir: Path) -> tuple[int, int]:
+    q2rtx_dir = checked_directory(q2rtx_dir, "Q2RTX evidence root")
+    sync_dir = checked_directory(sync_dir, "synchronization evidence root")
     q2_manifest = q2rtx_dir / "EVIDENCE.sha256"
     sync_manifest = sync_dir / "EVIDENCE.sha256"
     require(q2_manifest.is_file() and not q2_manifest.is_symlink() and
@@ -363,8 +381,8 @@ def main() -> int:
                 "both external evidence directories are required")
         if args.q2rtx_evidence_dir is not None:
             q2_count, sync_count = verify_external(
-                args.q2rtx_evidence_dir.resolve(),
-                args.sync_evidence_dir.resolve())
+                args.q2rtx_evidence_dir,
+                args.sync_evidence_dir)
     except (OSError, ValueError, subprocess.CalledProcessError,
             VerificationError) as error:
         print(f"EXEC09_QUALIFICATION_HOLD: {error}", file=sys.stderr)

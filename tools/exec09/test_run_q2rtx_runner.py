@@ -22,7 +22,7 @@ class Q2RtxRunner(unittest.TestCase):
 
     def run_inspection(self, *, pgrep_output="123456789", pgrep_rc=0,
                        ps_output="Z", ps_rc=0, redirect_full=False,
-                       noclobber=False):
+                       noclobber=False, capture_open_failure=False):
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)
             pgrep = temp_path / "pgrep"
@@ -35,6 +35,14 @@ class Q2RtxRunner(unittest.TestCase):
                 "exit \"$MOCK_PS_RC\"\n", encoding="utf-8")
             pgrep.chmod(0o755)
             ps.chmod(0o755)
+            if capture_open_failure:
+                poisoned = temp_path / "capture-directory"
+                poisoned.mkdir()
+                mktemp = temp_path / "mktemp"
+                mktemp.write_text(
+                    f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(str(poisoned))}\n",
+                    encoding="utf-8")
+                mktemp.chmod(0o755)
             command = f"run_dir={shlex.quote(str(temp_path))}\n"
             if noclobber:
                 command += "set -o noclobber\n"
@@ -94,6 +102,11 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "123456789\n")
 
+    def test_capture_open_failure_is_rejected(self):
+        result = self.run_inspection(capture_open_failure=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unable to open pgrep capture", result.stderr)
+
     def test_nul_suffix_in_pid_is_rejected(self):
         result = self.run_inspection(pgrep_output=r"123456789\0bad")
         self.assertNotEqual(result.returncode, 0)
@@ -128,6 +141,9 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertIn("[[ -f $console_log && ! -L $console_log ]]", self.source)
         self.assertIn("[[ -f $proton_log && ! -L $proton_log ]]", self.source)
         self.assertIn("-type f -links +1", self.source)
+        self.assertIn('stat -c %h -- "$console_log"', self.source)
+        self.assertIn("if ! find \"$run_dir\"", self.source)
+        self.assertIn("! -L $game_dir/baseq2/logs", self.source)
 
 
 if __name__ == "__main__":

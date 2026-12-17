@@ -131,6 +131,35 @@ class QualificationVerifier(unittest.TestCase):
                     VERIFY.VerificationError, "linked evidence"):
                 VERIFY.verify_manifest(manifest, evidence)
 
+    def test_external_manifest_rejects_symlink_parent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            outside = root / "outside"
+            outside.mkdir()
+            payload = outside / "payload"
+            payload.write_bytes(b"payload")
+            evidence = root / "evidence"
+            evidence.mkdir()
+            (evidence / "nested").symlink_to(outside, target_is_directory=True)
+            manifest = evidence / "SHA256SUMS"
+            manifest.write_text(
+                f"{VERIFY.digest(payload)}  nested/payload\n",
+                encoding="utf-8")
+            with self.assertRaisesRegex(
+                    VERIFY.VerificationError, "linked evidence path"):
+                VERIFY.verify_manifest(manifest, evidence)
+
+    def test_checked_directory_rejects_symlink_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            actual = root / "actual"
+            actual.mkdir()
+            linked = root / "linked"
+            linked.symlink_to(actual, target_is_directory=True)
+            with self.assertRaisesRegex(
+                    VERIFY.VerificationError, "contains a symlink"):
+                VERIFY.checked_directory(linked, "evidence root")
+
 
 if __name__ == "__main__":
     unittest.main()

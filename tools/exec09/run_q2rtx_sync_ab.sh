@@ -33,6 +33,10 @@ run_id=$(printf '%02d-%s' "$ordinal" "$variant")
 [[ -S /tmp/.X11-unix/X1 ]]
 [[ -d /run/user/$player_uid ]]
 [[ -d $prefix ]]
+[[ $game_dir == /* && -d $game_dir && ! -L $game_dir ]]
+[[ $(readlink -f -- "$game_dir") == "$game_dir" ]]
+[[ -d $game_dir/baseq2/logs && ! -L $game_dir/baseq2/logs ]]
+[[ $(cd "$game_dir/baseq2/logs" && pwd -P) == "$game_dir/baseq2/logs" ]]
 [[ $(sha256sum "$game" | awk '{print $1}') == 2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 ]]
 [[ $(sha256sum "$game_dll" | awk '{print $1}') == 53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48 ]]
 [[ $(sha256sum "$proton" | awk '{print $1}') == 6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97 ]]
@@ -56,14 +60,22 @@ fi
 
 live_q2_pids()
 {
-    local pid stat rc pgrep_file ps_file diagnostic
+    local pid stat rc pgrep_file ps_file diagnostic capture_fd
     local -a pids=() states=()
     local -A seen=()
     pgrep_file=$(mktemp "$run_dir/.pgrep.XXXXXX") || return 70
+    if ! exec {capture_fd}>|"$pgrep_file"; then
+        echo 'HOLD unable to open pgrep capture' >&2
+        return 70
+    fi
     set +e
-    pgrep -f '[q]2rtx.exe' >|"$pgrep_file" 2>&1
+    pgrep -f '[q]2rtx.exe' >&"$capture_fd" 2>&1
     rc=$?
     set -e
+    if ! exec {capture_fd}>&-; then
+        echo 'HOLD unable to close pgrep capture' >&2
+        return 70
+    fi
     if ! python3 - "$pgrep_file" <<'PY'
 from pathlib import Path
 import sys
@@ -102,10 +114,18 @@ PY
         fi
         seen[$pid]=1
         ps_file=$(mktemp "$run_dir/.ps.$pid.XXXXXX") || return 70
+        if ! exec {capture_fd}>|"$ps_file"; then
+            echo "HOLD unable to open ps capture for pid $pid" >&2
+            return 70
+        fi
         set +e
-        ps -p "$pid" -o stat= >|"$ps_file" 2>&1
+        ps -p "$pid" -o stat= >&"$capture_fd" 2>&1
         rc=$?
         set -e
+        if ! exec {capture_fd}>&-; then
+            echo "HOLD unable to close ps capture for pid $pid" >&2
+            return 70
+        fi
         if ! python3 - "$ps_file" <<'PY'
 from pathlib import Path
 import sys
@@ -210,6 +230,8 @@ printf 'PROCESS_RC=%s\n' "$rc"
 
 [[ -f $console_log && ! -L $console_log ]]
 [[ -f $proton_log && ! -L $proton_log ]]
+[[ $(stat -c %h -- "$console_log") == 1 ]]
+[[ $(stat -c %h -- "$proton_log") == 1 ]]
 mv "$console_log" "$run_dir/q2rtx-console.log"
 for ((i = 0; i < 30; ++i)); do
     if ! live_after=$(live_q2_pids); then
@@ -236,11 +258,17 @@ grep -E '[0-9.]+ seconds \([0-9.]+ fps\)' \
 grep -F 'wineserver: using server-side synchronization.' \
     "$run_dir/steam-1089130.log" >"$run_dir/sync-proof.txt"
 
-if find "$run_dir" -maxdepth 1 \( -type l -o -type f -links +1 \) \
-        -print -quit | grep -q .; then
+linked_inventory=$(mktemp "$run_dir/.links.XXXXXX")
+if ! find "$run_dir" -maxdepth 1 \( -type l -o -type f -links +1 \) \
+        -print -quit >"$linked_inventory"; then
+    echo 'HOLD unable to inspect evidence links' >&2
+    exit 5
+fi
+if [[ -s $linked_inventory ]]; then
     echo 'HOLD linked evidence entry' >&2
     exit 5
 fi
+rm -f -- "$linked_inventory"
 
 find "$run_dir" -maxdepth 1 -type f \
     ! -name harness.log ! -name SHA256SUMS -print0 | sort -z | \

@@ -16,12 +16,16 @@ class ValidationError(RuntimeError):
 
 
 FAULT = re.compile(
-    r"VK_ERROR_DEVICE_LOST|device lost|fatal error", re.IGNORECASE)
+    r"VK_ERROR_DEVICE_\s*LOST|device\s+lost|fatal\s+error", re.IGNORECASE)
 TIMESTAMP_PREFIX = re.compile(
-    r"^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\]\s+")
+    r"^\[[0-9]{4}-[0-9]{2}-[0-9]{2} "
+    r"[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\]\s+")
 TIMESTAMP_TOKEN = re.compile(
-    r"\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\]\s*")
-TIMESTAMP = r"(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\]\s+)?"
+    r"\[[0-9]{4}-[0-9]{2}-[0-9]{2} "
+    r"[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\]\s*")
+TIMESTAMP = (
+    r"(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2} "
+    r"[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\]\s+)?")
 TIMEREFRESH = re.compile(
     TIMESTAMP +
     r"(?P<seconds>[0-9]+(?:\.[0-9]+)?) seconds "
@@ -57,6 +61,8 @@ def validate(console: str, proton: str, process: str,
              requested_sync: str) -> dict:
     if requested_sync not in {"server", "esync"}:
         raise ValidationError("invalid requested synchronization")
+    if any("\0" in content for content in (console, proton, process)):
+        raise ValidationError("NUL byte in workload evidence")
     console_lines = console.splitlines()
     console_semantic = semantic(console)
     marker_positions = []
