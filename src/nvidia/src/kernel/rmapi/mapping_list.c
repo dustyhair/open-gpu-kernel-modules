@@ -294,6 +294,39 @@ intermapRegisterDmaMapping
 
 #if defined(NV_SUNOS)
 NV_STATUS
+intermapQuarantineDmaMapping
+(
+    VirtualMemory        *pVirtualMemory,
+    CLI_DMA_MAPPING_INFO *pDmaMapping
+)
+{
+    PNODE pNode;
+    NvU32 index;
+    NV_STATUS status = NV_ERR_INSUFFICIENT_RESOURCES;
+
+    if (pVirtualMemory == NULL || pDmaMapping == NULL ||
+        pDmaMapping->pRegistrationNode == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+    pNode = pDmaMapping->pRegistrationNode;
+    pNode->Data = pDmaMapping;
+    for (index = 0; index < VMM_RECOVERY_PENDING_COUNT; index++)
+    {
+        NvU64 key = VMM_RECOVERY_PENDING_BASE + index;
+
+        pNode->keyStart = key;
+        pNode->keyEnd = key;
+        status = btreeInsert(pNode, &pVirtualMemory->pDmaMappingList);
+        if (status == NV_OK)
+        {
+            pDmaMapping->pRegistrationNode = NULL;
+            pDmaMapping->checkedKey = key;
+            return NV_OK;
+        }
+    }
+    return status;
+}
+
+NV_STATUS
 intermapMoveDmaMapping
 (
     VirtualMemory         *pVirtualMemory,
@@ -439,6 +472,40 @@ intermapGetDmaMapping
 
     return pDmaMapping;
 }
+
+#if defined(NV_SUNOS)
+/* Range lookup is the public historical behavior.  Recovery paths that choose
+ * between a completed owner and an incomplete transaction need the exact
+ * registration key and exact GPU mask instead. */
+CLI_DMA_MAPPING_INFO *
+intermapGetDmaMappingExact
+(
+    VirtualMemory *pVirtualMemory,
+    NvU64          dmaOffset,
+    NvU32          gpuMask
+)
+{
+    PNODE pNode;
+    CLI_DMA_MAPPING_INFO *pDmaMapping;
+
+    if (btreeSearch(dmaOffset, &pNode,
+                    pVirtualMemory->pDmaMappingList) != NV_OK)
+        return NULL;
+    pDmaMapping = pNode->Data;
+    while (pDmaMapping != NULL)
+    {
+        NvU64 registeredKey =
+            (pDmaMapping->checkedPhase != 0 ||
+             pDmaMapping->map40Experimental) ?
+            pDmaMapping->checkedKey : pDmaMapping->DmaOffset;
+
+        if (registeredKey == dmaOffset && pDmaMapping->gpuMask == gpuMask)
+            return pDmaMapping;
+        pDmaMapping = pDmaMapping->pNext;
+    }
+    return NULL;
+}
+#endif
 
 /*!
  * @brief Lookup mapping info in VA space

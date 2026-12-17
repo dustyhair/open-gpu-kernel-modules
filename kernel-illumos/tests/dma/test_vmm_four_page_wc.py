@@ -102,7 +102,7 @@ struct NODE { void *Data; NODE *next; };
 typedef struct { PNODE pDmaMappingList; } VirtualMemory;
 
 static CLI_DMA_MAPPING_INFO *exact_owner;
-static CLI_DMA_MAPPING_INFO *intermapGetDmaMapping(
+static CLI_DMA_MAPPING_INFO *intermapGetDmaMappingExact(
     VirtualMemory *vm, NvU64 key, NvU32 mask)
 {
     (void)vm;
@@ -148,6 +148,169 @@ int main(void)
         with tempfile.TemporaryDirectory() as temp:
             c_file = Path(temp) / "map40_lookup.c"
             binary = Path(temp) / "map40_lookup"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_exact_lookup_rejects_interval_only_matches(self):
+        helper = function_body(
+            self.mapping_source,
+            "CLI_DMA_MAPPING_INFO *\nintermapGetDmaMappingExact\n(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef uint32_t NvU32;
+typedef uint64_t NvU64;
+typedef int NV_STATUS;
+typedef struct CLI_DMA_MAPPING_INFO CLI_DMA_MAPPING_INFO;
+typedef struct NODE NODE;
+typedef NODE *PNODE;
+struct CLI_DMA_MAPPING_INFO {
+    NvU64 DmaOffset;
+    NvU64 checkedKey;
+    NvU32 gpuMask;
+    NvU32 checkedPhase;
+    int map40Experimental;
+    CLI_DMA_MAPPING_INFO *pNext;
+};
+struct NODE {
+    NvU64 keyStart;
+    NvU64 keyEnd;
+    void *Data;
+};
+typedef struct { PNODE pDmaMappingList; } VirtualMemory;
+
+#define NV_OK 0
+static NV_STATUS btreeSearch(NvU64 key, PNODE *node, PNODE root)
+{
+    if (root == NULL || key < root->keyStart || key > root->keyEnd)
+        return 1;
+    *node = root;
+    return NV_OK;
+}
+
+''' + helper + r'''
+
+static void expect(const char *name, const void *actual, const void *wanted)
+{
+    if (actual != wanted) {
+        fprintf(stderr, "%s: got %p, wanted %p\n", name, actual, wanted);
+        exit(1);
+    }
+}
+
+int main(void)
+{
+    CLI_DMA_MAPPING_INFO map = {0x8000, 0, 1, 0, 0, NULL};
+    NODE node = {0x8000, 0xbfff, &map};
+    VirtualMemory vm = {&node};
+
+    expect("registration key", intermapGetDmaMappingExact(
+        &vm, 0x8000, 1), &map);
+    expect("interior address", intermapGetDmaMappingExact(
+        &vm, 0x9000, 1), NULL);
+    expect("wrong mask", intermapGetDmaMappingExact(
+        &vm, 0x8000, 2), NULL);
+    map.checkedPhase = 1;
+    map.checkedKey = 0x7000000000000001ULL;
+    node.keyStart = node.keyEnd = map.checkedKey;
+    expect("checked registration key", intermapGetDmaMappingExact(
+        &vm, map.checkedKey, 1), &map);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "exact_lookup.c"
+            binary = Path(temp) / "exact_lookup"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_quarantine_consumes_preallocated_node_only_on_success(self):
+        helper = function_body(
+            self.mapping_source,
+            "NV_STATUS\nintermapQuarantineDmaMapping\n(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef uint32_t NvU32;
+typedef uint64_t NvU64;
+typedef int NV_STATUS;
+typedef struct NODE NODE;
+typedef NODE *PNODE;
+typedef struct CLI_DMA_MAPPING_INFO {
+    PNODE pRegistrationNode;
+    NvU64 checkedKey;
+} CLI_DMA_MAPPING_INFO;
+struct NODE {
+    NvU64 keyStart;
+    NvU64 keyEnd;
+    void *Data;
+};
+typedef struct { PNODE pDmaMappingList; } VirtualMemory;
+
+#define NV_OK 0
+#define NV_ERR_INSUFFICIENT_RESOURCES 1
+#define NV_ERR_INVALID_ARGUMENT 2
+#define VMM_RECOVERY_PENDING_BASE 0x7000000000010000ULL
+#define VMM_RECOVERY_PENDING_COUNT 256U
+static unsigned attempts;
+static unsigned succeed_at;
+static NV_STATUS btreeInsert(PNODE node, PNODE *root)
+{
+    attempts++;
+    if (attempts != succeed_at)
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    *root = node;
+    return NV_OK;
+}
+
+''' + helper + r'''
+
+static void expect(const char *name, NvU64 actual, NvU64 wanted)
+{
+    if (actual != wanted) {
+        fprintf(stderr, "%s: got %llu, wanted %llu\n", name,
+            (unsigned long long)actual, (unsigned long long)wanted);
+        exit(1);
+    }
+}
+
+int main(void)
+{
+    NODE node = {0};
+    CLI_DMA_MAPPING_INFO map = {&node, 0};
+    VirtualMemory vm = {NULL};
+
+    succeed_at = 3;
+    expect("quarantine", intermapQuarantineDmaMapping(&vm, &map), NV_OK);
+    expect("attempts", attempts, 3);
+    expect("key", map.checkedKey, VMM_RECOVERY_PENDING_BASE + 2);
+    expect("node consumed", map.pRegistrationNode == NULL, 1);
+    expect("owner retained", vm.pDmaMappingList == &node, 1);
+
+    attempts = 0;
+    succeed_at = VMM_RECOVERY_PENDING_COUNT + 1;
+    vm.pDmaMappingList = NULL;
+    map.pRegistrationNode = &node;
+    expect("exhaustion", intermapQuarantineDmaMapping(&vm, &map),
+        NV_ERR_INSUFFICIENT_RESOURCES);
+    expect("all slots", attempts, VMM_RECOVERY_PENDING_COUNT);
+    expect("node preserved", map.pRegistrationNode == &node, 1);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "quarantine.c"
+            binary = Path(temp) / "quarantine"
             c_file.write_text(harness)
             subprocess.run(
                 ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
@@ -279,6 +442,94 @@ int main(void)
                  str(c_file), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
+    def test_checked_teardown_is_limited_to_supported_shapes(self):
+        four_page = function_body(
+            self.allocator_source,
+            "static NvBool\n_dmaLocalSysFourPageWcTeardownShape(")
+        checked = function_body(
+            self.allocator_source,
+            "static NvBool\n_dmaCheckedPteTeardownShape(")
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef uint32_t NvU32;
+typedef uint64_t NvU64;
+typedef int NvBool;
+typedef struct {
+    NvU64 Size;
+    NvU32 cpuCache;
+} MEMORY_DESCRIPTOR;
+typedef struct {
+    NvU32 Flags;
+    NvU32 Flags2;
+    NvU64 checkedLength;
+    NvBool map40Experimental;
+} CLI_DMA_MAPPING_INFO;
+
+#define NV_FALSE 0
+#define NV_TRUE 1
+#define RM_PAGE_SIZE 0x1000ULL
+#define DMA_LOCAL_SYS_FOUR_PAGE_WC_LENGTH 0x4000ULL
+#define NV_MEMORY_CACHED 1U
+#define NV_MEMORY_WRITECOMBINED 2U
+#define _CACHE_SNOOP 1U
+#define _KERNEL_MAPPING 2U
+#define _PAGE_SIZE 4U
+#define DRF_DEF(domain, field, selector, value) (selector)
+static NvU32 memdescGetCpuCacheAttrib(MEMORY_DESCRIPTOR *desc)
+{ return desc->cpuCache; }
+
+''' + four_page + '\n' + checked + r'''
+
+static void expect(const char *name, int actual, int wanted)
+{
+    if (!!actual != !!wanted) {
+        fprintf(stderr, "%s: got %d, wanted %d\n", name, !!actual, !!wanted);
+        exit(1);
+    }
+}
+
+int main(void)
+{
+    MEMORY_DESCRIPTOR desc = {0x2000, NV_MEMORY_CACHED};
+    CLI_DMA_MAPPING_INFO map = {0, 0, 0x2000, NV_FALSE};
+
+    expect("ordinary map", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 0);
+    map.checkedLength = desc.Size = 0x40000;
+    desc.cpuCache = NV_MEMORY_WRITECOMBINED;
+    expect("wc 256k", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 1);
+    map.Flags = _CACHE_SNOOP | _KERNEL_MAPPING | _PAGE_SIZE;
+    map.checkedLength = desc.Size = RM_PAGE_SIZE;
+    desc.cpuCache = NV_MEMORY_CACHED;
+    expect("cached page", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 1);
+    map.Flags = _KERNEL_MAPPING | _PAGE_SIZE;
+    map.checkedLength = desc.Size = DMA_LOCAL_SYS_FOUR_PAGE_WC_LENGTH;
+    desc.cpuCache = NV_MEMORY_WRITECOMBINED;
+    expect("four page wc", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 1);
+    map.Flags = 0x8000;
+    expect("unsupported checked phase", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 0);
+    map.map40Experimental = NV_TRUE;
+    expect("experimental", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 1);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "checked_shapes.c"
+            binary = Path(temp) / "checked_shapes"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_map_and_unmap_use_the_same_wc_policy(self):
         map_body = function_body(self.source, "_virtmemLocalSysMapChecked(")
         unmap_body = function_body(
@@ -303,6 +554,10 @@ int main(void)
             map_body)
         self.assertIn("gvaspaceAdmitLeafChecked(", map_body)
         self.assertIn("stage=leaf-admission", map_body)
+        self.assertIn("if (!map->checkedDmaRetireRequired)", map_body)
+        self.assertIn("intermapDelDmaMapping(", map_body)
+        self.assertIn("memdescDestroy(view)", map_body)
+        self.assertIn("portAtomicDecrementU32(&vmmCheckedMappings)", map_body)
 
         self.assertIn("_vmmLocalSysFourPageWcShape(", unmap_body)
         self.assertIn(

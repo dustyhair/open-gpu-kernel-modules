@@ -147,6 +147,41 @@
 #define _MMUXLATEVADDR_FLAG_SHOW_INVALID        NVBIT(0)
 #define _MMUXLATEVADDR_FLAG_VALIDATE_ONLY       NVBIT(1) // incomplete
 #define _MMUXLATEVADDR_FLAG_VALIDATE_TERSELY    NVBIT(2) // incomplete
+
+#if defined(NV_SUNOS)
+static NvBool _dmaLocalSysFourPageWcTeardownShape(
+    NvU32 flags, NvU32 flags2, NvU64 length, NvU64 descSize,
+    NvU64 pageSize, NvU32 cpuCache);
+
+static NvBool
+_dmaCheckedPteTeardownShape(CLI_DMA_MAPPING_INFO *pMapping,
+                            MEMORY_DESCRIPTOR *pMemDesc,
+                            NvU64 pageSize)
+{
+    NvU32 cacheFlags = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
+    NvU32 kernelFlags = DRF_DEF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE);
+    NvU32 page4kFlags = DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
+    NvBool wcMapping;
+    NvBool page4kMapping;
+
+    if (pMapping == NULL || pMemDesc == NULL)
+        return NV_FALSE;
+    wcMapping = pMapping->Flags == 0 && pMapping->Flags2 == 0 &&
+        pMapping->checkedLength == 0x40000 &&
+        pMemDesc->Size == pMapping->checkedLength &&
+        memdescGetCpuCacheAttrib(pMemDesc) == NV_MEMORY_WRITECOMBINED;
+    page4kMapping =
+        pMapping->Flags == (cacheFlags | kernelFlags | page4kFlags) &&
+        pMapping->Flags2 == 0 &&
+        pMapping->checkedLength == RM_PAGE_SIZE &&
+        pMemDesc->Size == RM_PAGE_SIZE &&
+        memdescGetCpuCacheAttrib(pMemDesc) == NV_MEMORY_CACHED;
+    return pMapping->map40Experimental || wcMapping || page4kMapping ||
+        _dmaLocalSysFourPageWcTeardownShape(
+            pMapping->Flags, pMapping->Flags2, pMapping->checkedLength,
+            pMemDesc->Size, pageSize, memdescGetCpuCacheAttrib(pMemDesc));
+}
+#endif
 // no trace output
 #define _MMUXLATEVADDR_FLAG_XLATE_ONLY          _MMUXLATEVADDR_FLAG_VALIDATE_TERSELY
 
@@ -1439,8 +1474,9 @@ dmaAllocMapping_GM107
 
 #if defined(NV_SUNOS)
         if (pCliMapInfo != NULL &&
-            (pCliMapInfo->pDmaMappingInfo->map40Experimental ||
-             pCliMapInfo->pDmaMappingInfo->checkedPhase != 0))
+            _dmaCheckedPteTeardownShape(
+                pCliMapInfo->pDmaMappingInfo, pLocals->pTempMemDesc,
+                pLocals->pageSize))
         {
             OBJGVASPACE *pCheckedGVAS = dynamicCast(pVAS, OBJGVASPACE);
 
@@ -1475,8 +1511,7 @@ dmaAllocMapping_GM107
                                       pLocals->pageSize);
 #if defined(NV_SUNOS)
         if (pCliMapInfo != NULL &&
-            (pCliMapInfo->pDmaMappingInfo->map40Experimental ||
-             pCliMapInfo->pDmaMappingInfo->checkedPhase != 0) &&
+            pCliMapInfo->pDmaMappingInfo->checkedPteTeardown &&
             (status == NV_OK || status == NV_ERR_STATE_IN_USE))
         {
             /* NV_ERR_STATE_IN_USE is the illumos signal that the leaf map

@@ -199,6 +199,10 @@ NV_STATUS           intermapRegisterDmaMapping      (RsClient *, VirtualMemory *
 NV_STATUS           intermapDelDmaMapping           (RsClient *, VirtualMemory *, NvU64, NvU32);
 void                intermapFreeDmaMapping          (PCLI_DMA_MAPPING_INFO);
 CLI_DMA_MAPPING_INFO *intermapGetDmaMapping         (VirtualMemory *pVirtualMemory, NvU64 dmaOffset, NvU32 gpuMask);
+#if defined(NV_SUNOS)
+CLI_DMA_MAPPING_INFO *intermapGetDmaMappingExact    (VirtualMemory *pVirtualMemory, NvU64 dmaOffset, NvU32 gpuMask);
+NV_STATUS intermapQuarantineDmaMapping              (VirtualMemory *pVirtualMemory, CLI_DMA_MAPPING_INFO *pDmaMapping);
+#endif
 
 NvBool              CliGetDmaMappingInfo            (RsClient *, NvHandle, NvHandle, NvU64, NvU32, PCLI_DMA_MAPPING_INFO*);
 
@@ -209,6 +213,8 @@ enum { VMM_PHASE_PREPARED=1, VMM_PHASE_MAP_SENT, VMM_PHASE_MAPPED,
        VMM_PHASE_INVALID_VIEW, VMM_PHASE_ADDRESS_UNKNOWN,
        VMM_PHASE_LOCAL_MAPPED_NO_KERNEL };
 #define VMM_MAP40_PENDING_KEY 0x7000000000000001ULL
+#define VMM_RECOVERY_PENDING_BASE 0x7000000000010000ULL
+#define VMM_RECOVERY_PENDING_COUNT 256U
 NvBool virtmemCheckedMappingsPending(void);
 NvBool virtmemSelectedMapperChecked(RsResourceRef *);
 NvBool virtmemMap40ExperimentalInterMap(RsResourceRef *, RsResourceRef *,

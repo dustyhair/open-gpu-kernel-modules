@@ -1427,7 +1427,7 @@ static CLI_DMA_MAPPING_INFO *_virtmemMap40ByFinalOffset(
      * that is still registered at the pending key.  The mapping registered at
      * the requested key is the authoritative owner; only search selected VAs
      * when no exact CLI registration exists. */
-    map = intermapGetDmaMapping(vm, key, mask);
+    map = intermapGetDmaMappingExact(vm, key, mask);
     if (map != NULL)
         return map;
 
@@ -2248,11 +2248,24 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     map->checkedPhase = VMM_PHASE_MAP_SENT;
     status = dmaAllocMap(p->pGpu, GPU_GET_DMA(p->pGpu), scope, vm, source, map);
     if (status != NV_OK) {
+        NV_STATUS failedStatus = status;
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_SYSMEM_MAP L02 stage=dma-map status=0x%x base=0x%llx dma=0x%llx\n",
             status, expected, map->DmaOffset);
-        return status == NV_ERR_GPU_IN_FULLCHIP_RESET ?
-               NV_ERR_INVALID_STATE : status;
+        if (!map->checkedDmaRetireRequired) {
+            MEMORY_DESCRIPTOR *view = map->pMemDesc;
+            NV_STATUS cleanupStatus = intermapDelDmaMapping(
+                RES_GET_CLIENT(vm), vm, expected, p->gpuMask);
+
+            if (cleanupStatus != NV_OK)
+                return cleanupStatus;
+            memdescDestroy(view);
+            portAtomicDecrementU32(&vmmCheckedMappings);
+            --((nv_priv_t *)NV_GET_NV_PRIV(
+                NV_GET_NV_STATE(p->pGpu)))->vmm_mapping_count;
+        }
+        return failedStatus == NV_ERR_GPU_IN_FULLCHIP_RESET ?
+               NV_ERR_INVALID_STATE : failedStatus;
     }
     if (map->DmaOffset != expected) {
         map->checkedPhase = VMM_PHASE_ADDRESS_UNKNOWN;
@@ -3105,6 +3118,9 @@ virtmemMapTo_IMPL
 
     NvU32       tgtAddressSpace   = ADDR_UNKNOWN;
     NvBool      bDmaMappingRegistered = NV_FALSE;
+#if defined(NV_SUNOS)
+    NvBool      bDmaOwnerQuarantined = NV_FALSE;
+#endif
     NvBool      bFlaMapping           = pParams->bFlaMapping;
     NvBool      bIsIndirectPeer       = NV_FALSE;
     NvBool      bEncrypted;
@@ -3387,6 +3403,20 @@ virtmemMapTo_IMPL
                             _DEFER_TLB_INVALIDATION, _FALSE));
                     if (rollbackStatus != NV_OK)
                     {
+#if defined(NV_SUNOS)
+                        pDmaMappingInfo->checkedPhase = VMM_PHASE_MAP_SENT;
+                        pDmaMappingInfo->checkedAddressSpace = tgtAddressSpace;
+                        pDmaMappingInfo->checkedLength = length;
+                        pDmaMappingInfo->checkedMemory = pMemoryRef->hResource;
+                        pDmaMappingInfo->checkedDmaRetireRequired = NV_TRUE;
+                        if (intermapQuarantineDmaMapping(
+                                pVirtualMemory, pDmaMappingInfo) == NV_OK)
+                        {
+                            bDmaOwnerQuarantined = NV_TRUE;
+                            status = rollbackStatus;
+                            goto done;
+                        }
+#endif
                         /* The page-table outcome is still owned by this
                          * descriptor.  Fail-stop without destroying it; a
                          * dangling live PTE is less safe than a quarantined
@@ -3473,7 +3503,23 @@ virtmemMapTo_IMPL
                         DRF_DEF(OS47, _FLAGS,
                             _DEFER_TLB_INVALIDATION, _FALSE));
                     if (rollbackStatus != NV_OK)
+                    {
+#if defined(NV_SUNOS)
+                        pDmaMappingInfo->checkedPhase = VMM_PHASE_MAP_SENT;
+                        pDmaMappingInfo->checkedAddressSpace = tgtAddressSpace;
+                        pDmaMappingInfo->checkedLength = length;
+                        pDmaMappingInfo->checkedMemory = pMemoryRef->hResource;
+                        pDmaMappingInfo->checkedDmaRetireRequired = NV_TRUE;
+                        if (intermapQuarantineDmaMapping(
+                                pVirtualMemory, pDmaMappingInfo) == NV_OK)
+                        {
+                            bDmaOwnerQuarantined = NV_TRUE;
+                            status = rollbackStatus;
+                            goto done;
+                        }
+#endif
                         return rollbackStatus;
+                    }
                     goto done;
                 }
             }
@@ -3585,6 +3631,8 @@ done:
         if (pDmaMappingInfo != NULL)
         {
 #if defined(NV_SUNOS)
+            if (bDmaOwnerQuarantined)
+                return status;
             if (bMap40Experimental && bDmaMappingRegistered)
             {
                 /* dmaAllocMap was entered with a published owner.  Preserve
