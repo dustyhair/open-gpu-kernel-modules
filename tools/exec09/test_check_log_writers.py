@@ -138,6 +138,23 @@ class WriterCensus(unittest.TestCase):
                 "/proc/self", target_is_directory=True)
             self.assertEqual(CENSUS.find_writers(root, {(1, 2)}), [])
 
+    def test_scanner_detects_its_own_inherited_writer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = root / "log"
+            target.write_bytes(b"evidence")
+            descriptor = os.open(target, os.O_RDWR)
+            try:
+                (root / str(os.getpid())).symlink_to(
+                    "/proc/self", target_is_directory=True)
+                metadata = target.stat()
+                writers = CENSUS.find_writers(
+                    root, {(metadata.st_dev, metadata.st_ino)})
+                self.assertTrue(any(
+                    record.endswith(f"fd={descriptor}") for record in writers))
+            finally:
+                os.close(descriptor)
+
 
 if __name__ == "__main__":
     unittest.main()

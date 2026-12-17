@@ -83,7 +83,7 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertIn('exec >"$run_dir/harness.log" 2>&1', self.source)
 
     def test_process_log_inode_is_pinned_before_launch(self):
-        create = self.source.index('exec {process_write_fd}>"$process_pipe"')
+        create = self.source.index('exec {process_write_fd}>"$process_endpoint"')
         launch = self.source.index("set +e\n(")
         close = self.source.index('exec {process_write_fd}>&-')
         inspect = self.source.index('[[ -f $process_log && ! -L $process_log ]]')
@@ -91,17 +91,18 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertLess(launch, close)
         self.assertLess(close, inspect)
         self.assertIn(') >&"$process_write_fd" 2>&1', self.source)
-        self.assertIn('mkfifo -m 0600 "$process_pipe"', self.source)
         self.assertIn(
-            'exec cat -- "$process_pipe" >&"$process_capture_fd"',
+            'mkfifo -m 0600 "$console_endpoint" "$proton_endpoint" '
+            '"$process_endpoint"', self.source)
+        self.assertIn(
+            'exec cat -- "$process_endpoint" >&"$process_capture_fd"',
             self.source)
         self.assertIn(
             'process_created_identity=$(stat -Lc \'%d:%i\' -- '
             '"/proc/self/fd/$process_log_fd")', self.source)
         self.assertIn(
             '[[ $(stat -c %h -- "$process_log") == 1 ]]', self.source)
-        self.assertLess(
-            close, self.source.index('wait "$process_collector_pid"', close))
+        self.assertLess(close, self.source.index('if ! wait "$collector"', close))
 
     def test_zombie_is_accepted_without_output(self):
         result = self.run_inspection(ps_output="  Z+  ")
@@ -210,7 +211,9 @@ source_directories_unchanged
     def test_final_decision_revalidates_sealed_logs(self):
         self.assertGreaterEqual(
             self.source.count('validate_q2rtx_logs.py"'), 2)
-        self.assertIn('cmp -s -- "$run_dir/validation.json"', self.source)
+        self.assertIn(
+            '[[ $revalidation_digest == "$validation_digest" ]]',
+            self.source)
         self.assertGreaterEqual(
             self.source.count('regular_file.py" verify'), 3)
         self.assertIn(
@@ -246,13 +249,12 @@ source_directories_unchanged
 set -euo pipefail
 run_dir={shlex.quote(str(run_dir))}
 input_dir={shlex.quote(str(root / 'absent-input'))}
-revalidation={shlex.quote(str(pending))}
-manifest_pending=
+manifest_pending={shlex.quote(str(pending)) if fail_temporary else ''}
 decision_pending=
 linked_inventory=
 shim_exec_path={shlex.quote(str(shim))}
 shim_exec_created={1 if partial_shim else 0}
-published={1 if published else 0}
+completed=0
 {self.cleanup_function}
 trap cleanup_temporary EXIT
 exit {exit_code}
@@ -294,7 +296,7 @@ exit {exit_code}
             self.source.index('live_q2_pids >"$run_dir/live-pids.txt"'))
         self.assertIn('install -o root -g root -m 0444', self.source)
         self.assertIn('source_evidence_unchanged', self.source)
-        self.assertIn('process_log=$raw_dir/process.log', self.source)
+        self.assertIn('process_log=$raw_dir/process.capture', self.source)
         self.assertIn(
             'initial_process_log_digest=$(sha256_descriptor '
             '"/proc/self/fd/$process_log_fd")', self.source)
@@ -333,29 +335,30 @@ exit {exit_code}
 
     def test_logs_are_frozen_before_snapshot(self):
         self.assertIn(
-            'install -o "$player" -g "$player" -m 0600 /dev/null '
-            '"$console_log"', self.source)
-        self.assertIn('chmod 0444 "$console_log" "$proton_log"', self.source)
-        self.assertIn('chown root:root "$console_log" "$proton_log"', self.source)
-        self.assertIn('chmod 0444 "$process_log"', self.source)
-        self.assertIn('chown root:root "$process_log"', self.source)
+            'install -o root -g root -m 0600 /dev/null "$capture"',
+            self.source)
+        self.assertIn(
+            'mkfifo -m 0600 "$console_endpoint" "$proton_endpoint" '
+            '"$process_endpoint"', self.source)
+        self.assertIn(
+            'chmod 0444 "$console_log" "$proton_log" "$process_log"',
+            self.source)
         self.assertIn('check_log_writers.py', self.source)
         self.assertIn(
             '[[ $(stat -Lc %h -- "/proc/self/fd/$process_log_fd") == 0 ]]',
             self.source)
 
     def test_manifest_is_relative_and_seals_decision(self):
-        self.assertIn("printf 'RUN_PASS=%s\\n' \"$run_id\" >\"$decision_pending\"",
+        self.assertIn("printf 'RUN_PASS=%s\\n' \"$run_id\" | \\",
                       self.source)
-        self.assertIn('regular_file.py" build "$run_dir"', self.source)
         self.assertIn(
-            'install -o root -g root -m 0444 "$decision_pending"',
-            self.source)
-        self.assertIn('"$run_dir/.decision.pending"', self.source)
+            'regular_file.py" write "$decision_pending"', self.source)
+        self.assertIn('regular_file.py" build "$run_dir"', self.source)
+        self.assertIn('--synthetic "decision.txt=$decision_digest"', self.source)
         manifest_move = self.source.index(
-            'mv -- "$run_dir/.SHA256SUMS.pending" "$run_dir/SHA256SUMS"')
+            'mv -- "$manifest_pending" "$run_dir/SHA256SUMS"')
         decision_move = self.source.index(
-            'mv -- "$run_dir/.decision.pending" "$run_dir/decision.txt"')
+            'mv -- "$decision_pending" "$run_dir/decision.txt"')
         published = self.source.index("completed=1", decision_move)
         self.assertLess(manifest_move, decision_move)
         self.assertLess(decision_move, published)
@@ -502,7 +505,7 @@ printf fatalerror >&$writer_fd
             'install -o root -g root -m 0555 "$snapshot_shim" '
             '"$shim_exec_path"')
         removed = self.source.index('rm -- "$shim_exec_path"', install)
-        decision = self.source.index("decision_pending=$(mktemp", removed)
+        decision = self.source.index("decision_pending=$run_dir", removed)
         self.assertLess(armed, install)
         self.assertLess(install, removed)
         self.assertLess(removed, decision)

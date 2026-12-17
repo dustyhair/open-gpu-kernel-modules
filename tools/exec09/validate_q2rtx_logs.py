@@ -36,8 +36,8 @@ TIMEREFRESH = re.compile(
     r"(?P<seconds>[0-9]+(?:\.[0-9]+)?) seconds "
     r"\((?P<fps>[0-9]+(?:\.[0-9]+)?) fps\)")
 COMPACT_TIMEREFRESH = re.compile(
-    r"[+-]?[0-9]+(?:\.[0-9]+)?seconds"
-    r"\([+-]?[0-9]+(?:\.[0-9]+)?fps\)", re.IGNORECASE)
+    r"(?P<seconds>[+-]?[0-9]+(?:\.[0-9]+)?)seconds"
+    r"\((?P<fps>[+-]?[0-9]+(?:\.[0-9]+)?)fps\)", re.IGNORECASE)
 SYNC_SIGNAL = re.compile(
     r"(?:wineserver\s*:\s*using\s+.*synchronization\.?|"
     r"(?:e|f|nt)sync\s*:\s*.*up\s+and\s+running\.?)", re.IGNORECASE)
@@ -197,23 +197,23 @@ def validate(console: str, proton: str, process: str,
     # Exact line records above establish the required values.  Independently
     # count each field key after removing trusted timestamps and all
     # whitespace, so a contradictory record cannot hide across line breaks.
-    compact_sources = {
-        source: compact_semantic(content) for source, content in (
+    semantic_sources = {
+        source: semantic(content) for source, content in (
             ("console", console), ("proton", proton), ("process", process))
     }
     identity_keys = {
-        "engine version": r"engineversion:",
-        "map spawn": r"spawnserver:",
-        "map loading": r"loadingdemo",
-        "Proton version": r"proton:",
-        "Steam application ID": r"steamgameid:",
-        "Proton command": r"command:",
-        "FP16 support": r"fp16support:",
-        "loaded game library": r"loadedgamelibraryfrom",
+        "engine version": r"\bengine\s+version\s*:",
+        "map spawn": r"\bspawnserver\s*:",
+        "map loading": r"\bloading\s+[a-z0-9_.-]+",
+        "Proton version": r"\bproton\s*:",
+        "Steam application ID": r"\bsteamgameid\s*:",
+        "Proton command": r"\bcommand\s*:",
+        "FP16 support": r"\bfp16\s+support\s*:",
+        "loaded game library": r"\bloaded\s+game\s+library\s+from\b",
     }
     for label, pattern in identity_keys.items():
         count = sum(len(re.findall(pattern, content, re.IGNORECASE))
-                    for content in compact_sources.values())
+                    for content in semantic_sources.values())
         if count != 1:
             raise ValidationError(f"ambiguous split workload identity for {label}")
     command_lines = [identity_records["Proton command"][0][1]]
@@ -233,7 +233,7 @@ def validate(console: str, proton: str, process: str,
                     "cannotbepreloadedld_preload"))):
             raise ValidationError(f"graphics fault in {name} log")
 
-    compact_measurements = COMPACT_TIMEREFRESH.findall(console_compact)
+    compact_measurements = list(COMPACT_TIMEREFRESH.finditer(console_compact))
     # Count the semantic field names independently of the numeric grammar.
     # This rejects a third truncated, non-finite, or sign-split record instead
     # of silently selecting only the two well-formed measurements.
@@ -241,6 +241,16 @@ def validate(console: str, proton: str, process: str,
             console_compact.count("fps") != 2 or
             len(compact_measurements) != 2):
         raise ValidationError("expected exactly two semantic timerefresh measurements")
+    for match in compact_measurements:
+        try:
+            compact_seconds = Decimal(match.group("seconds"))
+            compact_fps = Decimal(match.group("fps"))
+        except InvalidOperation as error:
+            raise ValidationError("malformed semantic timerefresh decimal") from error
+        if (not compact_seconds.is_finite() or not compact_fps.is_finite() or
+                compact_seconds <= 0 or compact_fps <= 0):
+            raise ValidationError(
+                "semantic timerefresh values must be finite and positive")
     candidate_lines = [
         (index, line) for index, line in enumerate(console_lines)
         if re.search(r"seconds|fps", line, re.IGNORECASE)]

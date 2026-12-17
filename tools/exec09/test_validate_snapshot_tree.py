@@ -145,6 +145,29 @@ class SnapshotTree(unittest.TestCase):
             self.assertEqual(alias.read_bytes(), b"input")
             self.assertEqual(existing.read_bytes(), b"preserve")
 
+    def test_exact_runtime_fifo_can_be_allowed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            logs = root / "baseq2" / "logs"
+            logs.mkdir(parents=True)
+            console = logs / "console.log"
+            os.mkfifo(console)
+            SNAPSHOT.validate_root(
+                root, materialize=False,
+                allowed_fifos={Path("baseq2/logs/console.log")})
+
+    def test_unlisted_runtime_fifo_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            logs = root / "baseq2" / "logs"
+            logs.mkdir(parents=True)
+            os.mkfifo(logs / "other.pipe")
+            with self.assertRaisesRegex(SNAPSHOT.SnapshotError,
+                                        "special input object"):
+                SNAPSHOT.validate_root(
+                    root, materialize=False,
+                    allowed_fifos={Path("baseq2/logs/console.log")})
+
 
 if __name__ == "__main__":
     unittest.main()

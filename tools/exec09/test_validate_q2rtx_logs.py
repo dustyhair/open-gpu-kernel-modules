@@ -129,6 +129,7 @@ class Q2RtxLogValidator(unittest.TestCase):
             ("proton", "Command\n: ['other.exe']"),
             ("console", "Engine\nversion: other"),
             ("console", "loading\ndemo2"),
+            ("console", "loading\nbase1"),
         )
         for source, record in mutations:
             with self.subTest(source=source, record=record), \
@@ -138,6 +139,13 @@ class Q2RtxLogValidator(unittest.TestCase):
                     CONSOLE + ("\n" + record if source == "console" else ""),
                     PROTON + ("\n" + record if source == "proton" else ""),
                     "", "server")
+
+    def test_split_negative_required_measurement_is_rejected(self):
+        changed = CONSOLE.replace(
+            "0.728000 seconds", "-\n0.728000 seconds", 1)
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "finite and positive"):
+            VALIDATE.validate(changed, PROTON, "", "server")
 
     def test_conflicting_fp16_and_library_records_are_rejected(self):
         for record in (
@@ -387,7 +395,8 @@ class Q2RtxLogValidator(unittest.TestCase):
 
     def test_negative_elapsed_record_is_rejected(self):
         changed = CONSOLE.replace("0.728000 seconds", "-0.728000 seconds")
-        with self.assertRaisesRegex(VALIDATE.ValidationError, "malformed"):
+        with self.assertRaisesRegex(
+                VALIDATE.ValidationError, "malformed|positive"):
             VALIDATE.validate(changed, PROTON, "", "server")
 
     def test_extra_negative_fps_record_is_rejected(self):

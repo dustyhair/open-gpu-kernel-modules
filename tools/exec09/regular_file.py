@@ -77,12 +77,19 @@ def parse_manifest(content: bytes) -> list[tuple[str, str]]:
 
 def build_manifest(root: Path, excluded: set[str],
                    expected: dict[str, str],
-                   required: set[str] | None = None) -> bytes:
+                   required: set[str] | None = None,
+                   exact: bool = False,
+                   synthetic: dict[str, str] | None = None) -> bytes:
     required = set() if required is None else required
+    synthetic = {} if synthetic is None else synthetic
     if not root.is_dir() or root.is_symlink():
         raise RegularFileError("evidence root is not a real directory")
     names = sorted(entry.name for entry in root.iterdir()
                    if entry.name not in excluded)
+    collisions = sorted(set(names) & set(synthetic))
+    if collisions:
+        raise RegularFileError(
+            "synthetic evidence already exists: " + ", ".join(collisions))
     records = []
     for name in names:
         digest = digest_regular(root / name, f"evidence file {name}")
@@ -93,9 +100,43 @@ def build_manifest(root: Path, excluded: set[str],
     if missing:
         raise RegularFileError(
             "missing expected evidence: " + ", ".join(missing))
+    if exact:
+        unexpected = sorted(set(names) - (set(expected) | required))
+        if unexpected:
+            raise RegularFileError(
+                "unexpected evidence: " + ", ".join(unexpected))
+    for name, digest in synthetic.items():
+        records.append(f"{digest}  {name}\n")
+    records.sort(key=lambda record: record[66:])
     if not records:
         raise RegularFileError("empty evidence directory")
     return "".join(records).encode("utf-8")
+
+
+def write_existing_regular(path: Path, content: bytes, label: str) -> str:
+    flags = (os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) |
+             getattr(os, "O_NONBLOCK", 0))
+    descriptor = os.open(path, flags)
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise RegularFileError(f"{label} is not a regular file")
+        if before.st_nlink != 1:
+            raise RegularFileError(f"{label} is multiply linked")
+        offset = 0
+        while offset < len(content):
+            written = os.write(descriptor, content[offset:])
+            if written <= 0:
+                raise RegularFileError(f"cannot write {label}")
+            offset += written
+        os.fsync(descriptor)
+        after = os.fstat(descriptor)
+        if ((before.st_dev, before.st_ino, before.st_mode, before.st_nlink) !=
+                (after.st_dev, after.st_ino, after.st_mode, after.st_nlink)):
+            raise RegularFileError(f"{label} changed while being written")
+    finally:
+        os.close(descriptor)
+    return hashlib.sha256(content).hexdigest()
 
 
 def verify_manifest(root: Path, manifest: Path,
@@ -154,6 +195,8 @@ def main() -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
     hash_parser = subparsers.add_parser("hash")
     hash_parser.add_argument("path", type=Path)
+    write_parser = subparsers.add_parser("write")
+    write_parser.add_argument("path", type=Path)
     build_parser = subparsers.add_parser("build")
     build_parser.add_argument("root", type=Path)
     build_parser.add_argument("--exclude", action="append", default=[])
@@ -161,6 +204,10 @@ def main() -> int:
                               type=expected_digest, default=[])
     build_parser.add_argument("--required", action="append",
                               type=safe_name, default=[])
+    build_parser.add_argument("--synthetic", action="append",
+                              type=expected_digest, default=[])
+    build_parser.add_argument("--exact", action="store_true")
+    build_parser.add_argument("--output", type=Path)
     verify_parser = subparsers.add_parser("verify")
     verify_parser.add_argument("root", type=Path)
     verify_parser.add_argument("manifest", type=Path)
@@ -171,6 +218,9 @@ def main() -> int:
     try:
         if args.command == "hash":
             print(digest_regular(args.path, str(args.path)))
+        elif args.command == "write":
+            print(write_existing_regular(
+                args.path, sys.stdin.buffer.read(), "regular output"))
         elif args.command == "build":
             expected = dict(args.expected)
             if len(expected) != len(args.expected):
@@ -178,8 +228,17 @@ def main() -> int:
             required = set(args.required)
             if len(required) != len(args.required):
                 raise RegularFileError("duplicate required evidence name")
-            sys.stdout.buffer.write(build_manifest(
-                args.root, set(args.exclude), expected, required))
+            synthetic = dict(args.synthetic)
+            if len(synthetic) != len(args.synthetic):
+                raise RegularFileError("duplicate synthetic evidence name")
+            content = build_manifest(
+                args.root, set(args.exclude), expected, required, args.exact,
+                synthetic)
+            if args.output is None:
+                sys.stdout.buffer.write(content)
+            else:
+                print(write_existing_regular(
+                    args.output, content, "manifest output"))
         else:
             aliases = dict(args.alias)
             if len(aliases) != len(args.alias):

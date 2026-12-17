@@ -54,16 +54,17 @@ The contract-only verifier reports external evidence as unverified. To verify
 the retained evidence archives too, provide both directories as documented in
 `.smartos-integration/exec09/README.md`.
 
-The successor runner captures workload stdout and stderr through a
-non-seekable pipe whose trusted collector is the only process that owns the
-regular process-log descriptor. It waits for collector EOF with a bounded
-deadline before accepting the bytes. Reviewed input symlinks are materialized
-as independent regular copies before launch, then the tree is checked again
-after output creation and immediately before execution. Final log validation,
-relative-manifest generation, publication, and post-publication revalidation
-all use descriptor-first, nonblocking regular-file reads and require a single
-link. A complete process- and task-level `/proc` descriptor census fails
-closed if any required inventory or `fdinfo` record is unavailable.
+The successor runner captures the game console, Proton log, and workload
+stdout/stderr through three non-seekable FIFOs. Trusted collectors are the only
+writers to the corresponding root-owned regular capture files, and all three
+must reach EOF within a bounded deadline before their bytes are accepted.
+Reviewed input symlinks are materialized as independent regular copies before
+launch, then the tree is checked again after output creation and immediately
+before execution. Final log validation, exact-inventory relative-manifest
+generation, publication, and post-publication revalidation use
+descriptor-first, nonblocking regular-file reads and require a single link.
+An independent process- and task-level `/proc` descriptor census fails closed
+if any required inventory or `fdinfo` record is unavailable.
 
 ## External evidence custody
 

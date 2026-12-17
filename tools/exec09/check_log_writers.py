@@ -25,7 +25,7 @@ def _directories(path: Path, label: str, *, require_nonempty: bool) -> list[Path
 
 def _inspect_descriptor_table(process: Path, table: Path, label: str,
                               targets: set[tuple[int, int]],
-                              writers: set[str]) -> None:
+                              writers: set[str], *, volatile: bool = False) -> None:
     fd_root = table / "fd"
     fdinfo_root = table / "fdinfo"
     descriptors = _directories(
@@ -34,20 +34,25 @@ def _inspect_descriptor_table(process: Path, table: Path, label: str,
         fdinfo_root, f"fdinfo table {label}", require_nonempty=False)
     descriptor_names = {entry.name for entry in descriptors}
     info_names = {entry.name for entry in info_entries}
-    if descriptor_names != info_names:
+    if descriptor_names != info_names and not volatile:
         raise CensusError(f"incomplete descriptor/fdinfo inventory for {label}")
-    for descriptor in descriptors:
+    for descriptor in (entry for entry in descriptors
+                       if entry.name in info_names):
         if not descriptor.name.isdigit():
             raise CensusError(f"malformed descriptor entry: {descriptor}")
         try:
             metadata = descriptor.stat()
         except OSError as error:
+            if volatile and not descriptor.exists():
+                continue
             raise CensusError(
                 f"cannot inspect descriptor {descriptor}: {error}") from error
         info_path = fdinfo_root / descriptor.name
         try:
             info = info_path.read_text(encoding="ascii", errors="strict")
         except OSError as error:
+            if volatile and not info_path.exists():
+                continue
             raise CensusError(f"cannot inspect {info_path}: {error}") from error
         if (metadata.st_dev, metadata.st_ino) not in targets:
             continue
@@ -80,8 +85,9 @@ def find_writers(proc_root: Path,
         own_identity = None
     # Scan twice.  The first pass catches established writers; the second
     # catches descriptors or processes added while that inventory was read.
-    # The scanner itself is excluded because enumerating its descriptor table
-    # necessarily creates a short-lived directory descriptor.
+    # The scanner's own table is volatile because enumeration creates a
+    # short-lived descriptor.  Vanished entries are ignored there, while every
+    # stable descriptor -- including an inherited target writer -- is checked.
     for _ in range(2):
         processes = [entry for entry in _directories(
             proc_root, "process table", require_nonempty=True)
@@ -94,12 +100,12 @@ def find_writers(proc_root: Path,
             except OSError as error:
                 raise CensusError(
                     f"cannot inspect process {process}: {error}") from error
-            if (own_identity is not None and
-                    (process_metadata.st_dev, process_metadata.st_ino) ==
-                    own_identity):
-                continue
+            volatile = (own_identity is not None and
+                        (process_metadata.st_dev, process_metadata.st_ino) ==
+                        own_identity)
             _inspect_descriptor_table(
-                process, process, f"{process.name}/process", targets, writers)
+                process, process, f"{process.name}/process", targets, writers,
+                volatile=volatile)
             task_root = process / "task"
             tasks = _directories(
                 task_root, f"task table {process.name}", require_nonempty=True)
@@ -108,7 +114,7 @@ def find_writers(proc_root: Path,
                     raise CensusError(f"malformed task entry: {task}")
                 _inspect_descriptor_table(
                     process, task, f"{process.name}/task/{task.name}",
-                    targets, writers)
+                    targets, writers, volatile=volatile)
     return sorted(writers)
 
 

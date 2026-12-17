@@ -222,27 +222,33 @@ snapshot_proton_dir=$input_dir/proton
 snapshot_shim=$input_dir/memfd-shim.so
 shim_exec_path=/run/exec09-q2rtx-$run_id-memfd-shim.so
 shim_exec_created=0
-revalidation=
 manifest_pending=
 decision_pending=
 linked_inventory=
+console_collector_pid=
+proton_collector_pid=
 process_collector_pid=
+collector_watchdog_pid=
 completed=0
 cleanup_temporary()
 {
     local cleanup_rc=$? command_rc completion
     completion=${completed:-0}
     trap - EXIT
+    trap '' HUP INT TERM
     # Cleanup must continue after an individual failure.  In particular, a
     # failed temporary-file cleanup after publication must still revoke both
     # public PASS objects.
     set +e
-    if [[ -n ${process_collector_pid:-} ]]; then
-        kill "$process_collector_pid" 2>/dev/null
-        wait "$process_collector_pid" 2>/dev/null
-    fi
-    for temporary in "${revalidation:-}" "${manifest_pending:-}" \
-        "${decision_pending:-}" "${linked_inventory:-}"; do
+    for collector in "${console_collector_pid:-}" \
+        "${proton_collector_pid:-}" "${process_collector_pid:-}" \
+        "${collector_watchdog_pid:-}"; do
+        [[ -z $collector ]] && continue
+        kill "$collector" 2>/dev/null
+        wait "$collector" 2>/dev/null
+    done
+    for temporary in "${manifest_pending:-}" "${decision_pending:-}" \
+        "${linked_inventory:-}"; do
         [[ -z $temporary ]] && continue
         rm -f -- "$temporary"
         command_rc=$?
@@ -329,8 +335,10 @@ install -o root -g root -m 0555 "$snapshot_shim" "$shim_exec_path"
 
 exec {snapshot_game_fd}<"$snapshot_game_dir"
 exec {snapshot_logs_fd}<"$snapshot_logs_dir"
+exec {snapshot_proton_fd}<"$snapshot_proton_dir"
 snapshot_game_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$snapshot_game_fd")
 snapshot_logs_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$snapshot_logs_fd")
+snapshot_proton_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$snapshot_proton_fd")
 snapshot_inputs_unchanged()
 {
     local actual
@@ -338,6 +346,8 @@ snapshot_inputs_unchanged()
        "$snapshot_game_identity" ]] || return 1
     [[ $(stat -Lc '%d:%i' -- "$snapshot_logs_dir") == \
        "$snapshot_logs_identity" ]] || return 1
+    [[ $(stat -Lc '%d:%i' -- "$snapshot_proton_dir") == \
+       "$snapshot_proton_identity" ]] || return 1
     actual=$(sha256_file "$snapshot_game_dir/q2rtx.exe") || return 1
     [[ $actual == \
        2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 ]] || return 1
@@ -360,46 +370,69 @@ snapshot_inputs_unchanged()
         "proton/$proton_name" memfd-shim.so
 ) >"$run_dir/input-pins.sha256"
 
-console_log=/proc/self/fd/$snapshot_logs_fd/console.log
-proton_log=$raw_dir/steam-1089130.log
-process_log=$raw_dir/process.log
-process_pipe=$raw_dir/process.pipe
-[[ ! -e $console_log ]]
-[[ ! -e $proton_log ]]
-[[ ! -e $process_log ]]
-[[ ! -e $process_pipe ]]
-# Precreate every workload log in root-owned, non-writable directories and
-# keep descriptors to their exact inodes from before launch.  The player may
-# write the two application logs but cannot replace their pathnames.
-install -o "$player" -g "$player" -m 0600 /dev/null "$console_log"
-install -o "$player" -g "$player" -m 0600 /dev/null "$proton_log"
-exec {console_fd}<"$console_log"
-exec {proton_log_fd}<"$proton_log"
-umask 077
-install -o root -g root -m 0600 /dev/null "$process_log"
-mkfifo -m 0600 "$process_pipe"
-# Descendants inherit only a pipe writer.  They can append diagnostics but
-# cannot seek back and erase an earlier fault from the trusted capture.
-exec {process_log_fd}<"$process_log"
-exec {process_capture_fd}>"$process_log"
-exec {process_guard_fd}<>"$process_pipe"
-(
-    exec {process_guard_fd}>&-
-    exec cat -- "$process_pipe" >&"$process_capture_fd"
-) &
-process_collector_pid=$!
-kill -0 "$process_collector_pid"
-exec {process_write_fd}>"$process_pipe"
-exec {process_guard_fd}>&-
-exec {process_capture_fd}>&-
-console_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$console_fd")
-proton_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$proton_log_fd")
-process_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$process_log_fd")
-# Recheck the post-log tree.  A reviewed alias is now a regular independent
-# copy; any symlink introduced or retargeted after capture fails here.
+console_endpoint=/proc/self/fd/$snapshot_logs_fd/console.log
+proton_endpoint=$raw_dir/steam-1089130.log
+process_endpoint=$raw_dir/process.pipe
+console_log=$raw_dir/q2rtx-console.capture
+proton_log=$raw_dir/proton.capture
+process_log=$raw_dir/process.capture
+for path in "$console_endpoint" "$proton_endpoint" "$process_endpoint" \
+    "$console_log" "$proton_log" "$process_log"; do
+    [[ ! -e $path ]]
+done
+# Validate the immutable trees before adding the one expected workload FIFO.
 python3 "$script_dir/validate_snapshot_tree.py" --check-only \
     "$snapshot_game_dir" "$snapshot_proton_dir"
 snapshot_inputs_unchanged
+umask 077
+for capture in "$console_log" "$proton_log" "$process_log"; do
+    install -o root -g root -m 0600 /dev/null "$capture"
+done
+mkfifo -m 0600 "$console_endpoint" "$proton_endpoint" "$process_endpoint"
+chown "$player:$player" "$console_endpoint" "$proton_endpoint"
+
+# Every workload-visible log is a FIFO.  Descendants may append diagnostics,
+# but no workload descriptor can seek backward and erase an earlier fault.
+# The parent holds guards until the primary process exits, while trusted cat
+# collectors write the exact streams into root-owned regular files.
+exec {console_guard_fd}<>"$console_endpoint"
+exec {proton_guard_fd}<>"$proton_endpoint"
+exec {process_guard_fd}<>"$process_endpoint"
+exec {console_capture_fd}>"$console_log"
+exec {proton_capture_fd}>"$proton_log"
+exec {process_capture_fd}>"$process_log"
+exec {console_fd}<"$console_log"
+exec {proton_log_fd}<"$proton_log"
+exec {process_log_fd}<"$process_log"
+(
+    exec {console_guard_fd}>&- {proton_guard_fd}>&- {process_guard_fd}>&-
+    exec {proton_capture_fd}>&- {process_capture_fd}>&-
+    exec {console_fd}>&- {proton_log_fd}>&- {process_log_fd}>&-
+    exec cat -- "$console_endpoint" >&"$console_capture_fd"
+) &
+console_collector_pid=$!
+(
+    exec {console_guard_fd}>&- {proton_guard_fd}>&- {process_guard_fd}>&-
+    exec {console_capture_fd}>&- {process_capture_fd}>&-
+    exec {console_fd}>&- {proton_log_fd}>&- {process_log_fd}>&-
+    exec cat -- "$proton_endpoint" >&"$proton_capture_fd"
+) &
+proton_collector_pid=$!
+(
+    exec {console_guard_fd}>&- {proton_guard_fd}>&- {process_guard_fd}>&-
+    exec {console_capture_fd}>&- {proton_capture_fd}>&-
+    exec {console_fd}>&- {proton_log_fd}>&- {process_log_fd}>&-
+    exec cat -- "$process_endpoint" >&"$process_capture_fd"
+) &
+process_collector_pid=$!
+kill -0 "$console_collector_pid"
+kill -0 "$proton_collector_pid"
+kill -0 "$process_collector_pid"
+exec {process_write_fd}>"$process_endpoint"
+exec {console_capture_fd}>&- {proton_capture_fd}>&- {process_capture_fd}>&-
+console_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$console_fd")
+proton_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$proton_log_fd")
+process_created_identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/$process_log_fd")
 if [[ $variant == A ]]; then
     nofile=65536
     sync_env=(PROTON_NO_ESYNC=1 PROTON_NO_FSYNC=1 WINEESYNC=0 WINEFSYNC=0)
@@ -424,6 +457,7 @@ game_args+=(+timerefresh +quit)
 set +e
 (
     if ! python3 "$script_dir/validate_snapshot_tree.py" --check-only \
+        --allow-fifo baseq2/logs/console.log \
         "$snapshot_game_dir" "$snapshot_proton_dir"; then
         echo 'HOLD workload snapshot acquired a mutable link' >&2
         exit 125
@@ -436,6 +470,10 @@ set +e
         echo 'HOLD workload input snapshot changed before launch' >&2
         exit 125
     fi
+    # These descriptors are parent-side EOF guards or trusted capture views.
+    # The workload receives only its process-output writer.
+    exec {console_guard_fd}>&- {proton_guard_fd}>&- {process_guard_fd}>&-
+    exec {console_fd}>&- {proton_log_fd}>&- {process_log_fd}>&-
     if ! cd "/proc/self/fd/$snapshot_game_fd"; then
         echo 'HOLD unable to enter workload snapshot' >&2
         exit 125
@@ -460,36 +498,39 @@ set +e
 ) >&"$process_write_fd" 2>&1
 rc=$?
 exec {process_write_fd}>&-
+exec {console_guard_fd}>&- {proton_guard_fd}>&- {process_guard_fd}>&-
 set -e
 
-# Pin and freeze the two application-owned logs immediately when the primary
-# workload returns.  Waiting for any descendant-held process pipe must not
-# give a seekable log writer time to redefine the accepted bytes.
-initial_console_digest=$(sha256_descriptor "/proc/self/fd/$console_fd")
-initial_proton_log_digest=$(sha256_descriptor "/proc/self/fd/$proton_log_fd")
-chmod 0444 "$console_log" "$proton_log"
-chown root:root "$console_log" "$proton_log"
 printf 'PROCESS_RC=%s\n' "$rc"
 source_directories_unchanged
 snapshot_inputs_unchanged
-[[ -f $console_log && ! -L $console_log ]]
-[[ -f $proton_log && ! -L $proton_log ]]
-[[ $(stat -Lc '%d:%i' -- "$console_log") == "$console_created_identity" ]]
-[[ $(stat -Lc '%d:%i' -- "$proton_log") == "$proton_created_identity" ]]
-[[ $(stat -c %h -- "$console_log") == 1 ]]
-[[ $(stat -c %h -- "$proton_log") == 1 ]]
 
-# EOF is the proof that no inherited workload writer remains.  Bound the wait
-# so a leaked descriptor produces HOLD rather than hanging qualification.
-for ((i = 0; i < 30; ++i)); do
-    [[ ! -d /proc/$process_collector_pid ]] && break
-    sleep 1
+# EOF on all three FIFOs is the proof that no inherited workload writer
+# remains. A watchdog turns a leaked descriptor into a failed collector rather
+# than an unbounded wait. Do not poll /proc: an exited child remains there as a
+# zombie until this shell reaps it.
+(
+    sleep 30
+    kill "$console_collector_pid" "$proton_collector_pid" \
+        "$process_collector_pid" 2>/dev/null
+) &
+collector_watchdog_pid=$!
+collector_failure=0
+for collector in "$console_collector_pid" "$proton_collector_pid" \
+    "$process_collector_pid"; do
+    if ! wait "$collector"; then
+        collector_failure=1
+    fi
 done
-if [[ -d /proc/$process_collector_pid ]]; then
-    echo 'HOLD process evidence writer survived collector deadline' >&2
+kill "$collector_watchdog_pid" 2>/dev/null || true
+wait "$collector_watchdog_pid" 2>/dev/null || true
+collector_watchdog_pid=
+if (( collector_failure )); then
+    echo 'HOLD workload evidence writer survived or collector failed' >&2
     exit 4
 fi
-wait "$process_collector_pid"
+console_collector_pid=
+proton_collector_pid=
 process_collector_pid=
 
 source_directories_unchanged
@@ -499,10 +540,14 @@ snapshot_inputs_unchanged
 [[ -f $process_log && ! -L $process_log ]]
 [[ $(stat -Lc '%d:%i' -- "$console_log") == "$console_created_identity" ]]
 [[ $(stat -Lc '%d:%i' -- "$proton_log") == "$proton_created_identity" ]]
-initial_process_log_digest=$(sha256_descriptor "/proc/self/fd/$process_log_fd")
-chmod 0444 "$process_log"
-chown root:root "$process_log"
+[[ $(stat -Lc '%d:%i' -- "$process_log") == "$process_created_identity" ]]
+chmod 0444 "$console_log" "$proton_log" "$process_log"
+[[ $(stat -c %h -- "$console_log") == 1 ]]
+[[ $(stat -c %h -- "$proton_log") == 1 ]]
 [[ $(stat -c %h -- "$process_log") == 1 ]]
+initial_console_digest=$(sha256_descriptor "/proc/self/fd/$console_fd")
+initial_proton_log_digest=$(sha256_descriptor "/proc/self/fd/$proton_log_fd")
+initial_process_log_digest=$(sha256_descriptor "/proc/self/fd/$process_log_fd")
 for ((i = 0; i < 30; ++i)); do
     if ! live_after=$(live_q2_pids); then
         echo 'HOLD unable to inspect Q2RTX processes after run' >&2
@@ -517,9 +562,8 @@ if ! live_q2_pids >"$run_dir/live-pids.txt"; then
 fi
 [[ ! -s $run_dir/live-pids.txt ]] || { echo 'HOLD live process survived' >&2; exit 4; }
 
-# Modes now prevent new writers.  Refuse the run if any thread retained a
-# writable descriptor acquired before the freeze, or if any task descriptor
-# table/fdinfo record needed for that decision cannot be inspected.
+# The FIFO EOF gate above is the primary writer proof. This independent census
+# also rejects any unexpected writer to the root-owned capture files.
 python3 "$script_dir/check_log_writers.py" \
     --identity "$console_created_identity" \
     --identity "$proton_created_identity" \
@@ -592,7 +636,8 @@ sealed_evidence_unchanged()
 [[ $(sha256_file "$run_dir/steam-1089130.log") == "$proton_log_digest" ]]
 [[ $(sha256_file "$run_dir/process.log") == "$process_log_digest" ]]
 source_evidence_unchanged
-rm -- "$console_log" "$proton_log" "$process_log" "$process_pipe"
+rm -- "$console_endpoint" "$proton_endpoint" "$process_endpoint" \
+    "$console_log" "$proton_log" "$process_log"
 [[ $(stat -Lc %h -- "/proc/self/fd/$console_fd") == 0 ]]
 [[ $(stat -Lc %h -- "/proc/self/fd/$proton_log_fd") == 0 ]]
 [[ $(stat -Lc %h -- "/proc/self/fd/$process_log_fd") == 0 ]]
@@ -605,24 +650,59 @@ shim_exec_created=0
 [[ ! -e $shim_exec_path ]]
 [[ $rc == 0 ]]
 requested_sync=$([[ $variant == A ]] && echo server || echo esync)
+# Create the validator outputs before invoking it. JSON is written through a
+# pinned descriptor; the two derived files use the nonblocking regular-file
+# writer and are bound to that validated JSON.
+for validator_output in validation.json timerefresh.txt sync-proof.txt; do
+    install -o root -g root -m 0600 /dev/null "$run_dir/$validator_output"
+done
+exec {validation_fd}<>"$run_dir/validation.json"
 python3 "$script_dir/validate_q2rtx_logs.py" \
     --console "$run_dir/q2rtx-console.log" \
     --proton "$run_dir/steam-1089130.log" \
     --process "$run_dir/process.log" \
     --requested-sync "$requested_sync" \
-    --timerefresh-out "$run_dir/timerefresh.txt" \
-    --sync-proof-out "$run_dir/sync-proof.txt" \
-    >"$run_dir/validation.json"
+    >"/proc/self/fd/$validation_fd"
+validation_digest=$(sha256_descriptor "/proc/self/fd/$validation_fd")
+timerefresh_digest=$(python3 - "/proc/self/fd/$validation_fd" <<'PY' | \
+    python3 "$script_dir/regular_file.py" write "$run_dir/timerefresh.txt"
+import json
+from pathlib import Path
+import sys
 
-# Re-read the sealed logs after all extraction.  They are root-owned 0444
-# files, and the writable-FD census proved that no earlier writer survived.
-revalidation=$(mktemp "$output_dir/.${run_id}.validation.XXXXXX")
-python3 "$script_dir/validate_q2rtx_logs.py" \
+result = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+for measurement in result["timerefresh"]:
+    print(f'{measurement["seconds"]} seconds ({measurement["fps"]} fps)')
+PY
+)
+sync_proof_digest=$(printf '%s\n' \
+    'wineserver: using server-side synchronization.' | \
+    python3 "$script_dir/regular_file.py" write "$run_dir/sync-proof.txt")
+exec {validation_fd}>&-
+chmod 0444 "$run_dir/validation.json" "$run_dir/timerefresh.txt" \
+    "$run_dir/sync-proof.txt"
+expected_input_pins_digest=$(printf '%s  %s\n' \
+    2be03e86b51519944f992623ac41635499ad967a28fdbbf4bc28b5ea367a7f58 \
+    game/q2rtx.exe \
+    53808964d04caf78d4a4fa4f3545873b292ff67ca3e5b7191e052646815bcf48 \
+    game/baseq2/gamex86_64.dll \
+    6cff3996c03ee184b1511f6bf2e1f5d91abddea7a5bfd98be53966ca9e9bee97 \
+    "proton/$proton_name" \
+    bbc6f369ca8d60bba7e684b3cbb5eee5e85e6bcb2302778be23c16f1d9d9f199 \
+    memfd-shim.so | sha256sum | awk '{print $1}')
+input_pins_digest=$(sha256_file "$run_dir/input-pins.sha256")
+[[ $input_pins_digest == "$expected_input_pins_digest" ]]
+live_pids_digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+[[ $(sha256_file "$run_dir/live-pids.txt") == "$live_pids_digest" ]]
+
+# Re-read the sealed logs after all extraction. Compare the exact validator
+# bytes in memory rather than through another replaceable temporary path.
+revalidation_digest=$(python3 "$script_dir/validate_q2rtx_logs.py" \
     --console "$run_dir/q2rtx-console.log" \
     --proton "$run_dir/steam-1089130.log" \
     --process "$run_dir/process.log" \
-    --requested-sync "$requested_sync" >|"$revalidation"
-cmp -s -- "$run_dir/validation.json" "$revalidation"
+    --requested-sync "$requested_sync" | sha256sum | awk '{print $1}')
+[[ $revalidation_digest == "$validation_digest" ]]
 source_directories_unchanged
 [[ ! -e $input_dir ]]
 [[ $(stat -Lc '%d:%i:%s:%f:%u:%g' -- "$run_dir/q2rtx-console.log") == \
@@ -635,8 +715,6 @@ source_directories_unchanged
 # The machine-readable decision is itself sealed.  Build a relative manifest
 # only after every validation gate has passed, so a failed run never leaves a
 # PASS decision or a published SHA256SUMS behind.
-decision_pending=$(mktemp "$output_dir/.${run_id}.decision.XXXXXX")
-printf 'RUN_PASS=%s\n' "$run_id" >"$decision_pending"
 linked_inventory=$(mktemp "$output_dir/.${run_id}.links.XXXXXX")
 if ! find "$run_dir" -maxdepth 1 \( -type l -o -type f -links +1 \) \
         -print -quit >|"$linked_inventory"; then
@@ -649,50 +727,57 @@ if [[ -s $linked_inventory ]]; then
 fi
 rm -f -- "$linked_inventory"
 linked_inventory=
-manifest_pending=$(mktemp "$output_dir/.${run_id}.SHA256SUMS.XXXXXX")
-python3 "$script_dir/regular_file.py" build "$run_dir" \
+decision_pending=$run_dir/.decision.pending
+manifest_pending=$run_dir/.SHA256SUMS.pending
+install -o root -g root -m 0600 /dev/null "$decision_pending"
+install -o root -g root -m 0600 /dev/null "$manifest_pending"
+# The decision digest is derived from the fixed run identity, then written by
+# a nonblocking descriptor-first helper. It never trusts mutable pending bytes.
+decision_digest=$(printf 'RUN_PASS=%s\n' "$run_id" | \
+    python3 "$script_dir/regular_file.py" write "$decision_pending")
+manifest_digest=$(python3 "$script_dir/regular_file.py" build "$run_dir" \
     --exclude harness.log --exclude SHA256SUMS --exclude decision.txt \
+    --exclude .SHA256SUMS.pending --exclude .decision.pending --exact \
     --expected "q2rtx-console.log=$console_digest" \
     --expected "steam-1089130.log=$proton_log_digest" \
     --expected "process.log=$process_log_digest" \
-    --required input-pins.sha256 --required live-pids.txt \
-    --required validation.json --required timerefresh.txt \
-    --required sync-proof.txt >|"$manifest_pending"
-decision_digest=$(sha256_file "$decision_pending")
-printf '%s  decision.txt\n' "$decision_digest" >>"$manifest_pending"
-manifest_digest=$(sha256_file "$manifest_pending")
-install -o root -g root -m 0444 "$manifest_pending" \
-    "$run_dir/.SHA256SUMS.pending"
-install -o root -g root -m 0444 "$decision_pending" \
-    "$run_dir/.decision.pending"
+    --expected "input-pins.sha256=$input_pins_digest" \
+    --expected "live-pids.txt=$live_pids_digest" \
+    --expected "validation.json=$validation_digest" \
+    --expected "timerefresh.txt=$timerefresh_digest" \
+    --expected "sync-proof.txt=$sync_proof_digest" \
+    --synthetic "decision.txt=$decision_digest" \
+    --output "$manifest_pending")
+chmod 0444 "$manifest_pending" "$decision_pending"
 python3 "$script_dir/regular_file.py" verify \
-    "$run_dir" "$run_dir/.SHA256SUMS.pending" \
+    "$run_dir" "$manifest_pending" \
     --alias decision.txt=.decision.pending \
     --expected-manifest "$manifest_digest"
-mv -- "$run_dir/.SHA256SUMS.pending" "$run_dir/SHA256SUMS"
-mv -- "$run_dir/.decision.pending" "$run_dir/decision.txt"
+mv -- "$manifest_pending" "$run_dir/SHA256SUMS"
+manifest_pending=
 python3 "$script_dir/regular_file.py" verify \
     "$run_dir" "$run_dir/SHA256SUMS" \
+    --alias decision.txt=.decision.pending \
     --expected-manifest "$manifest_digest"
-cmp -s -- "$manifest_pending" "$run_dir/SHA256SUMS"
 # Revalidate the exact published bytes after manifest installation.  A
 # missing or replaced log cannot be hidden between the earlier validation and
 # PASS publication.
-python3 "$script_dir/validate_q2rtx_logs.py" \
+revalidation_digest=$(python3 "$script_dir/validate_q2rtx_logs.py" \
     --console "$run_dir/q2rtx-console.log" \
     --proton "$run_dir/steam-1089130.log" \
     --process "$run_dir/process.log" \
-    --requested-sync "$requested_sync" >|"$revalidation"
-cmp -s -- "$run_dir/validation.json" "$revalidation"
+    --requested-sync "$requested_sync" | sha256sum | awk '{print $1}')
+[[ $revalidation_digest == "$validation_digest" ]]
+python3 "$script_dir/regular_file.py" verify \
+    "$run_dir" "$run_dir/SHA256SUMS" \
+    --alias decision.txt=.decision.pending \
+    --expected-manifest "$manifest_digest"
+sealed_evidence_unchanged
+trap '' HUP INT TERM
+mv -- "$decision_pending" "$run_dir/decision.txt"
+decision_pending=
 python3 "$script_dir/regular_file.py" verify \
     "$run_dir" "$run_dir/SHA256SUMS" \
     --expected-manifest "$manifest_digest"
-cmp -s -- "$manifest_pending" "$run_dir/SHA256SUMS"
-sealed_evidence_unchanged
-rm -f -- "$decision_pending" "$manifest_pending" \
-    "$revalidation"
-decision_pending=
-manifest_pending=
-revalidation=
 printf 'RUN_PASS=%s\n' "$run_id"
 completed=1

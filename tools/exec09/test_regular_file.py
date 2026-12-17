@@ -99,6 +99,45 @@ class RegularFiles(unittest.TestCase):
                 REGULAR.build_manifest(
                     root, set(), {}, {"payload", "input-pins.sha256"})
 
+    def test_exact_manifest_rejects_extra_inventory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            payload = root / "payload"
+            payload.write_bytes(b"evidence")
+            (root / "unexpected").write_bytes(b"extra")
+            digest = REGULAR.digest_regular(payload, "payload")
+            with self.assertRaisesRegex(REGULAR.RegularFileError,
+                                        "unexpected evidence"):
+                REGULAR.build_manifest(
+                    root, set(), {"payload": digest}, exact=True)
+
+    def test_synthetic_record_is_bound_without_existing_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            payload = root / "payload"
+            payload.write_bytes(b"evidence")
+            payload_digest = REGULAR.digest_regular(payload, "payload")
+            decision_digest = hashlib.sha256(b"RUN_PASS=01-A\n").hexdigest()
+            content = REGULAR.build_manifest(
+                root, set(), {"payload": payload_digest}, exact=True,
+                synthetic={"decision.txt": decision_digest})
+            self.assertIn(
+                f"{decision_digest}  decision.txt\n".encode(), content)
+            (root / "decision.txt").write_bytes(b"RUN_PASS=01-A\n")
+            manifest = root / "manifest"
+            manifest.write_bytes(content)
+            REGULAR.verify_manifest(root, manifest)
+
+    def test_synthetic_record_cannot_shadow_existing_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "decision.txt").write_bytes(b"RUN_PASS=01-A\n")
+            digest = hashlib.sha256(b"RUN_PASS=01-A\n").hexdigest()
+            with self.assertRaisesRegex(REGULAR.RegularFileError,
+                                        "already exists"):
+                REGULAR.build_manifest(
+                    root, set(), {}, synthetic={"decision.txt": digest})
+
     def test_published_manifest_is_bound_to_original_bytes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

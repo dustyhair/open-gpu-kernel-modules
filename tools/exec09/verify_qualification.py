@@ -213,12 +213,16 @@ def open_checked_directory(path: Path, label: str) -> tuple[Path, int, tuple[int
     flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
              getattr(os, "O_NOFOLLOW", 0))
     descriptor = os.open(checked, flags)
-    metadata = os.fstat(descriptor)
-    identity = (metadata.st_dev, metadata.st_ino)
-    require(stat.S_ISDIR(metadata.st_mode), f"{label} is not a directory")
-    require(identity == (before.st_dev, before.st_ino),
-            f"{label} changed while opening")
-    return checked, descriptor, identity
+    try:
+        metadata = os.fstat(descriptor)
+        identity = (metadata.st_dev, metadata.st_ino)
+        require(stat.S_ISDIR(metadata.st_mode), f"{label} is not a directory")
+        require(identity == (before.st_dev, before.st_ino),
+                f"{label} changed while opening")
+        return checked, descriptor, identity
+    except Exception:
+        os.close(descriptor)
+        raise
 
 
 def require_directory_identity(path: Path, identity: tuple[int, int],

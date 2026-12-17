@@ -38,14 +38,14 @@ are separate deployment and recovery responsibilities. The runner requires a
 fresh per-run directory and absent source logs, takes a host-wide workload
 lock, and never overwrites an earlier run. It executes root-controlled private
 copies of the game tree, Proton tree, and shim, then removes those copies after
-recording the exact four pinned inputs. All workload logs are precreated in
-root-controlled directories. Workload stdout and stderr go through a
-non-seekable pipe to a trusted collector, so descendants cannot seek backward
-and erase a diagnostic from the regular process log. The collector must reach
+recording the exact four pinned inputs. The game console, Proton log, and
+workload stdout/stderr each go through a dedicated FIFO to a trusted collector
+whose regular capture is root-owned. Workload descendants therefore cannot
+seek backward and erase an earlier diagnostic. All three collectors must reach
 EOF within a bounded deadline. Reviewed input symlinks are replaced by
 independent regular copies, and the resulting tree is checked again after log
-creation and immediately before launch. Logs are frozen to root/0444 after
-execution and accepted only after a complete process- and task-level `/proc`
+creation and immediately before launch. Captures are frozen to root/0444 after
+EOF and accepted only after an independent process- and task-level `/proc`
 census finds no surviving writable descriptor and no missing descriptor or
 `fdinfo` inventory.
 Its log validator pins the unique Proton version, application, complete
@@ -54,8 +54,10 @@ map loading before either measurement. The realized display geometry is not
 present in the workload logs and is reported explicitly as unobserved. The
 validator rejects ambiguous synchronization signals, preload failures,
 graphics faults, and nonpositive or extra measurements. A successful run
-publishes a portable relative `SHA256SUMS` containing `decision.txt` only
-after both hidden candidates verify. The manifest and final validator use
+publishes a portable relative `SHA256SUMS` containing the exact eight-file
+inventory plus `decision.txt` only after both hidden candidates verify. The
+decision bytes are derived from the fixed run ID rather than read back from a
+mutable candidate. The manifest and final validator use
 descriptor-first, nonblocking regular-file reads, require single-link files,
 bind the exact captured log digests, and revalidate the published bytes before
 PASS. Any missing file, late write, cleanup failure, or publication failure
