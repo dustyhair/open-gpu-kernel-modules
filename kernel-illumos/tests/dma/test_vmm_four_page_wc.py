@@ -77,6 +77,83 @@ class FourPageWriteCombinedShape(unittest.TestCase):
         self.assertIn("status = vaspaceFree(pVAS, vaLo)", release)
         self.assertIn("pMapping->checkedVaReleased = NV_TRUE", release)
 
+    def test_final_offset_prefers_exact_registered_owner(self):
+        lookup = function_body(
+            self.source,
+            "static CLI_DMA_MAPPING_INFO *_virtmemMap40ByFinalOffset(")
+        harness = r'''
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef uint32_t NvU32;
+typedef uint64_t NvU64;
+typedef struct CLI_DMA_MAPPING_INFO CLI_DMA_MAPPING_INFO;
+typedef struct NODE NODE;
+typedef NODE *PNODE;
+struct CLI_DMA_MAPPING_INFO {
+    int map40Experimental;
+    NvU64 DmaOffset;
+    NvU32 gpuMask;
+    CLI_DMA_MAPPING_INFO *pNext;
+};
+struct NODE { void *Data; NODE *next; };
+typedef struct { PNODE pDmaMappingList; } VirtualMemory;
+
+static CLI_DMA_MAPPING_INFO *exact_owner;
+static CLI_DMA_MAPPING_INFO *intermapGetDmaMapping(
+    VirtualMemory *vm, NvU64 key, NvU32 mask)
+{
+    (void)vm;
+    return exact_owner != NULL && exact_owner->DmaOffset == key &&
+        exact_owner->gpuMask == mask ? exact_owner : NULL;
+}
+#define btreeEnumStart(key, node, root) \
+    do { (void)(key); *(node) = (root); } while (0)
+#define btreeEnumNext(node, root) \
+    do { (void)(root); *(node) = (*(node))->next; } while (0)
+
+''' + lookup + r'''
+
+static void expect(const char *name, const void *actual, const void *wanted)
+{
+    if (actual != wanted) {
+        fprintf(stderr, "%s: got %p, wanted %p\n", name, actual, wanted);
+        exit(1);
+    }
+}
+
+int main(void)
+{
+    CLI_DMA_MAPPING_INFO original = {0, 0x8000, 1, NULL};
+    CLI_DMA_MAPPING_INFO failed_a = {1, 0x8000, 1, NULL};
+    CLI_DMA_MAPPING_INFO failed_b = {1, 0x8000, 1, NULL};
+    NODE second = {&failed_b, NULL};
+    NODE first = {&failed_a, &second};
+    VirtualMemory vm = {&first};
+
+    exact_owner = &original;
+    expect("exact owner", _virtmemMap40ByFinalOffset(&vm, 0x8000, 1),
+           &original);
+    exact_owner = NULL;
+    expect("ambiguous fallback", _virtmemMap40ByFinalOffset(&vm, 0x8000, 1),
+           NULL);
+    first.next = NULL;
+    expect("unique fallback", _virtmemMap40ByFinalOffset(&vm, 0x8000, 1),
+           &failed_a);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            c_file = Path(temp) / "map40_lookup.c"
+            binary = Path(temp) / "map40_lookup"
+            c_file.write_text(harness)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(c_file), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_exact_predicates_compile_and_reject_near_misses(self):
         descriptor = function_body(
             self.source, "static NvBool\n_vmmLocalSysFourPageWcShape(")

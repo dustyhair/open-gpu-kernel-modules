@@ -1422,6 +1422,15 @@ static CLI_DMA_MAPPING_INFO *_virtmemMap40ByFinalOffset(
 
     if (vm == NULL || vm->pDmaMappingList == NULL)
         return NULL;
+
+    /* An address may also appear as the selected VA of a failed transaction
+     * that is still registered at the pending key.  The mapping registered at
+     * the requested key is the authoritative owner; only search selected VAs
+     * when no exact CLI registration exists. */
+    map = intermapGetDmaMapping(vm, key, mask);
+    if (map != NULL)
+        return map;
+
     btreeEnumStart(0, &node, vm->pDmaMappingList);
     while (node != NULL)
     {
