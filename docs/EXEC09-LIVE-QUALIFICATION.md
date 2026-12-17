@@ -46,12 +46,24 @@ python3 tools/exec09/test_validate_q2rtx_logs.py
 python3 tools/exec09/test_run_q2rtx_runner.py
 python3 tools/exec09/test_validate_snapshot_tree.py
 python3 tools/exec09/test_check_log_writers.py
+python3 tools/exec09/test_regular_file.py
 bash -n tools/exec09/run_q2rtx_sync_ab.sh
 ```
 
 The contract-only verifier reports external evidence as unverified. To verify
 the retained evidence archives too, provide both directories as documented in
 `.smartos-integration/exec09/README.md`.
+
+The successor runner captures workload stdout and stderr through a
+non-seekable pipe whose trusted collector is the only process that owns the
+regular process-log descriptor. It waits for collector EOF with a bounded
+deadline before accepting the bytes. Reviewed input symlinks are materialized
+as independent regular copies before launch, then the tree is checked again
+after output creation and immediately before execution. Final log validation,
+relative-manifest generation, publication, and post-publication revalidation
+all use descriptor-first, nonblocking regular-file reads and require a single
+link. A complete process- and task-level `/proc` descriptor census fails
+closed if any required inventory or `fdinfo` record is unavailable.
 
 ## External evidence custody
 

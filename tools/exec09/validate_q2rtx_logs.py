@@ -75,6 +75,8 @@ def read_regular_text(path: Path, label: str) -> str:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode):
             raise ValidationError(f"{label} is not a regular file")
+        if metadata.st_nlink != 1:
+            raise ValidationError(f"{label} is multiply linked")
         chunks = []
         while True:
             chunk = os.read(descriptor, 1024 * 1024)
@@ -129,29 +131,44 @@ def validate(console: str, proton: str, process: str,
         marker_positions.append(matches[0])
     if marker_positions != sorted(marker_positions):
         raise ValidationError("console markers are out of order")
-    identity_prefixes = {
-        "Engine version:": MARKERS[0],
-        "SpawnServer:": "SpawnServer: demo1",
-        "loading ": "loading demo1",
+    identity_patterns = {
+        "engine version": (re.compile(
+            r"^\s*Engine\s+version\s*:", re.IGNORECASE),
+            "console", MARKERS[0]),
+        "map spawn": (re.compile(
+            r"^\s*SpawnServer\s*:", re.IGNORECASE),
+            "console", "SpawnServer: demo1"),
+        "map loading": (re.compile(
+            r"^\s*loading\s+", re.IGNORECASE),
+            "console", "loading demo1"),
+        "Proton version": (re.compile(
+            r"^\s*Proton\s*:", re.IGNORECASE),
+            "proton", PROTON_VERSION),
+        "Steam application ID": (re.compile(
+            r"^\s*SteamGameId\s*:", re.IGNORECASE),
+            "proton", "SteamGameId: 1089130"),
+        "Proton command": (re.compile(
+            r"^\s*Command\s*:", re.IGNORECASE),
+            "proton", f"Command: {EXPECTED_COMMAND!r}"),
     }
     payload_lines = [payload(line) for line in console_lines]
-    for prefix, expected in identity_prefixes.items():
-        records = [line for line in payload_lines if line.startswith(prefix)]
-        if records != [expected]:
-            raise ValidationError(
-                f"ambiguous console workload identity for {prefix}")
     proton_lines = proton.splitlines()
-    proton_records = [line for line in proton_lines
-                      if line.startswith("Proton: ")]
-    if proton_records != [PROTON_VERSION]:
-        raise ValidationError("unexpected Proton version")
-    app_records = [line for line in proton_lines
-                   if line.startswith("SteamGameId: ")]
-    if app_records != ["SteamGameId: 1089130"]:
-        raise ValidationError("unexpected Steam application ID")
-    command_lines = [line for line in proton_lines if line.startswith("Command: ")]
-    if len(command_lines) != 1:
-        raise ValidationError("expected one Proton command record")
+    identity_sources = {
+        "console": payload_lines,
+        "proton": proton_lines,
+        "process": process.splitlines(),
+    }
+    identity_records: dict[str, list[tuple[str, str]]] = {}
+    for label, (pattern, expected_source, expected) in identity_patterns.items():
+        records = [
+            (source, line) for source, lines in identity_sources.items()
+            for line in lines
+            if pattern.match(TIMESTAMP_TOKEN.sub("", line))
+        ]
+        if records != [(expected_source, expected)]:
+            raise ValidationError(f"ambiguous workload identity for {label}")
+        identity_records[label] = records
+    command_lines = [identity_records["Proton command"][0][1]]
     try:
         observed_command = ast.literal_eval(command_lines[0][len("Command: "):])
     except (SyntaxError, ValueError) as error:

@@ -73,6 +73,42 @@ class Q2RtxLogValidator(unittest.TestCase):
                     self.assertRaises(VALIDATE.ValidationError):
                 VALIDATE.validate(console, proton, "", "esync")
 
+    def test_whitespace_obfuscated_identity_is_rejected(self):
+        cases = (
+            ("console", "\tEngine version:\tconflicting"),
+            ("console", "  SpawnServer:\tdemo2"),
+            ("console", "\tloading\tdemo2"),
+            ("proton", "\tProton:\tconflicting"),
+            ("proton", "  SteamGameId:\t999"),
+            ("proton", "\tCommand:\t['./other.exe']"),
+        )
+        for source, record in cases:
+            console, proton = CONSOLE, PROTON
+            if source == "console":
+                console += record + "\n"
+            else:
+                proton += record + "\n"
+            with self.subTest(source=source, record=record), \
+                    self.assertRaises(VALIDATE.ValidationError):
+                VALIDATE.validate(console, proton, "", "server")
+
+    def test_identity_records_in_wrong_log_are_rejected(self):
+        cases = (
+            ("process", "\tProton\t: conflicting"),
+            ("process", "  SteamGameId \t: 999"),
+            ("process", "\tCommand : ['./other.exe']"),
+            ("proton", "\tEngine\tversion : other"),
+            ("proton", "  SpawnServer \t: demo2"),
+            ("process", "[2026-12-16 22:48:31] \tloading\tdemo2"),
+        )
+        for source, record in cases:
+            logs = {"console": CONSOLE, "proton": PROTON, "process": ""}
+            logs[source] += record + "\n"
+            with self.subTest(source=source, record=record), \
+                    self.assertRaises(VALIDATE.ValidationError):
+                VALIDATE.validate(logs["console"], logs["proton"],
+                                  logs["process"], "server")
+
     def test_loading_must_precede_measurements(self):
         changed = CONSOLE.replace("loading demo1\n", "")
         changed = changed.replace(
@@ -105,6 +141,32 @@ class Q2RtxLogValidator(unittest.TestCase):
                 with self.subTest(process=process):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("not a regular file", result.stderr)
+
+    def test_hardlinked_standalone_logs_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths = {
+                "console": root / "console",
+                "proton": root / "proton",
+                "process": root / "process",
+            }
+            paths["console"].write_text(CONSOLE, encoding="utf-8")
+            paths["proton"].write_text(PROTON, encoding="utf-8")
+            paths["process"].write_text("", encoding="utf-8")
+            for name, path in paths.items():
+                link = root / f"{name}.link"
+                link.hardlink_to(path)
+                result = subprocess.run(
+                    [sys.executable, str(MODULE_PATH),
+                     "--console", str(paths["console"]),
+                     "--proton", str(paths["proton"]),
+                     "--process", str(paths["process"]),
+                     "--requested-sync", "server"],
+                    text=True, capture_output=True, timeout=2, check=False)
+                with self.subTest(name=name):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("multiply linked", result.stderr)
+                link.unlink()
 
     def test_additional_ntsync_signal_is_rejected(self):
         with self.assertRaisesRegex(

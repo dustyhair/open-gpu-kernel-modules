@@ -26,8 +26,11 @@ class Q2RtxRunner(unittest.TestCase):
         end = cls.source.index("\n}\nsource_directories_unchanged", start) + 2
         cls.source_evidence_function = cls.source[start:end]
         start = cls.source.index("sha256_file()\n{")
-        end = cls.source.index("\n}\n\n[[ -d $output_dir", start) + 2
+        end = cls.source.index("\n}\n\nsha256_descriptor", start) + 2
         cls.sha256_function = cls.source[start:end]
+        start = cls.source.index("sha256_descriptor()\n{")
+        end = cls.source.index("\n}\n\n[[ -d $output_dir", start) + 2
+        cls.sha256_descriptor_function = cls.source[start:end]
         start = cls.source.index("cleanup_temporary()\n{")
         end = cls.source.index("\n}\ntrap cleanup_temporary EXIT", start) + 2
         cls.cleanup_function = cls.source[start:end]
@@ -80,7 +83,7 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertIn('exec >"$run_dir/harness.log" 2>&1', self.source)
 
     def test_process_log_inode_is_pinned_before_launch(self):
-        create = self.source.index('exec {process_write_fd}>"$process_log"')
+        create = self.source.index('exec {process_write_fd}>"$process_pipe"')
         launch = self.source.index("set +e\n(")
         close = self.source.index('exec {process_write_fd}>&-')
         inspect = self.source.index('[[ -f $process_log && ! -L $process_log ]]')
@@ -88,11 +91,12 @@ class Q2RtxRunner(unittest.TestCase):
         self.assertLess(launch, close)
         self.assertLess(close, inspect)
         self.assertIn(') >&"$process_write_fd" 2>&1', self.source)
+        self.assertIn('mkfifo -m 0600 "$process_pipe"', self.source)
+        self.assertIn('cat -- "$process_pipe" >"$process_log" &', self.source)
         self.assertIn(
             '[[ $(stat -c %h -- "$process_log") == 1 ]]', self.source)
-        self.assertIn(
-            '[[ $(stat -Lc \'%d:%i\' -- "$process_log") == '
-            '"$process_created_identity" ]]', self.source)
+        self.assertLess(
+            close, self.source.index('wait "$process_collector_pid"', close))
 
     def test_zombie_is_accepted_without_output(self):
         result = self.run_inspection(ps_output="  Z+  ")
@@ -202,7 +206,10 @@ source_directories_unchanged
         self.assertGreaterEqual(
             self.source.count('validate_q2rtx_logs.py"'), 2)
         self.assertIn('cmp -s -- "$run_dir/validation.json"', self.source)
-        self.assertIn('sha256sum -c SHA256SUMS', self.source)
+        self.assertGreaterEqual(
+            self.source.count('regular_file.py" verify'), 3)
+        self.assertIn(
+            '--expected "q2rtx-console.log=$console_digest"', self.source)
         self.assertIn('-print -quit >|"$linked_inventory"', self.source)
 
     def run_cleanup(self, *, published, fail_temporary=False,
@@ -284,7 +291,7 @@ exit {exit_code}
         self.assertIn('source_evidence_unchanged', self.source)
         self.assertIn('process_log=$raw_dir/process.log', self.source)
         self.assertIn(
-            'initial_process_log_digest=$(sha256_file '
+            'initial_process_log_digest=$(sha256_descriptor '
             '"/proc/self/fd/$process_log_fd")', self.source)
         self.assertIn(
             '[[ $(sha256_file "$run_dir/process.log") == '
@@ -315,6 +322,7 @@ exit {exit_code}
         self.assertIn('mkdir -m 0700 "$input_dir"', self.source)
         self.assertIn('chmod 0555 "$input_dir"', self.source)
         self.assertIn('validate_snapshot_tree.py', self.source)
+        self.assertIn('validate_snapshot_tree.py" --check-only', launch)
         self.assertIn(
             "if ! snapshot_inputs_unchanged; then", launch)
 
@@ -322,12 +330,10 @@ exit {exit_code}
         self.assertIn(
             'install -o "$player" -g "$player" -m 0600 /dev/null '
             '"$console_log"', self.source)
-        self.assertIn(
-            'chmod 0444 "$console_log" "$proton_log" "$process_log"',
-            self.source)
-        self.assertIn(
-            'chown root:root "$console_log" "$proton_log" "$process_log"',
-            self.source)
+        self.assertIn('chmod 0444 "$console_log" "$proton_log"', self.source)
+        self.assertIn('chown root:root "$console_log" "$proton_log"', self.source)
+        self.assertIn('chmod 0444 "$process_log"', self.source)
+        self.assertIn('chown root:root "$process_log"', self.source)
         self.assertIn('check_log_writers.py', self.source)
         self.assertIn(
             '[[ $(stat -Lc %h -- "/proc/self/fd/$process_log_fd") == 0 ]]',
@@ -336,9 +342,7 @@ exit {exit_code}
     def test_manifest_is_relative_and_seals_decision(self):
         self.assertIn("printf 'RUN_PASS=%s\\n' \"$run_id\" >\"$decision_pending\"",
                       self.source)
-        self.assertIn("-printf '%P\\0'", self.source)
-        self.assertIn('(cd "$run_dir" && sha256sum -c SHA256SUMS)',
-                      self.source)
+        self.assertIn('regular_file.py" build "$run_dir"', self.source)
         self.assertIn(
             'install -o root -g root -m 0444 "$decision_pending"',
             self.source)
@@ -379,6 +383,7 @@ console_digest=$(sha256sum "/proc/self/fd/$console_fd" | awk '{{print $1}}')
 proton_log_digest=$(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{{print $1}}')
 process_log_digest=$(sha256sum "/proc/self/fd/$process_log_fd" | awk '{{print $1}}')
 {self.sha256_function}
+{self.sha256_descriptor_function}
 {self.source_evidence_function}
 source_evidence_unchanged
 printf fatalerror >"$console_log"
@@ -412,6 +417,7 @@ console_digest=$(sha256sum "/proc/self/fd/$console_fd" | awk '{{print $1}}')
 proton_log_digest=$(sha256sum "/proc/self/fd/$proton_log_fd" | awk '{{print $1}}')
 process_log_digest=$(sha256sum "/proc/self/fd/$process_log_fd" | awk '{{print $1}}')
 {self.sha256_function}
+{self.sha256_descriptor_function}
 {self.source_evidence_function}
 source_evidence_unchanged
 ln "$process_log" {shlex.quote(str(root / 'retained-process.log'))}
@@ -441,23 +447,47 @@ printf fatalerror >&$writer_fd
                 check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_inherited_process_writer_cannot_seek_or_erase_fault(self):
+        with tempfile.TemporaryDirectory() as temp:
+            capture = Path(temp) / "process.log"
+            reader, writer = os.pipe()
+            with capture.open("wb") as output:
+                collector = subprocess.Popen(
+                    ["cat"], stdin=reader, stdout=output, close_fds=True)
+                os.close(reader)
+                program = (
+                    "import errno,os\n"
+                    "os.write(2,b'fatal error\\n')\n"
+                    "try:\n"
+                    " os.lseek(2,0,os.SEEK_SET)\n"
+                    " raise SystemExit(90)\n"
+                    "except OSError as e:\n"
+                    " assert e.errno == errno.ESPIPE\n"
+                    "os.write(2,b'clean line\\n')\n")
+                child = subprocess.run(
+                    ["python3", "-c", program], stderr=writer,
+                    close_fds=True, check=False)
+                os.close(writer)
+                self.assertEqual(child.returncode, 0)
+                self.assertEqual(collector.wait(timeout=2), 0)
+            self.assertEqual(
+                capture.read_bytes(), b"fatal error\nclean line\n")
+
     def test_checksum_output_with_failed_status_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             payload = root / "payload"
             payload.write_bytes(b"payload")
-            fake = root / "sha256sum"
+            fake = root / "regular_file.py"
             fake.write_text(
-                "#!/bin/sh\n"
-                "printf '%064d  %s\\n' 0 \"$2\"\n"
+                "#!/bin/sh\nprintf '%064d\\n' 0\n"
                 "exit 73\n", encoding="utf-8")
             fake.chmod(0o755)
-            command = self.sha256_function + "\nsha256_file \"$1\"\n"
-            environment = os.environ.copy()
-            environment["PATH"] = f"{root}:{environment['PATH']}"
+            command = (f"script_dir={shlex.quote(str(root))}\n" +
+                       self.sha256_function + "\nsha256_file \"$1\"\n")
             result = subprocess.run(
                 ["bash", "-c", command, "bash", str(payload)],
-                text=True, capture_output=True, env=environment, check=False)
+                text=True, capture_output=True, check=False)
             self.assertNotEqual(result.returncode, 0)
 
     def test_partial_shim_install_is_cleanup_armed(self):

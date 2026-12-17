@@ -19,6 +19,7 @@ python3 tools/exec09/test_validate_q2rtx_logs.py
 python3 tools/exec09/test_run_q2rtx_runner.py
 python3 tools/exec09/test_validate_snapshot_tree.py
 python3 tools/exec09/test_check_log_writers.py
+python3 tools/exec09/test_regular_file.py
 ```
 
 That first command validates the immutable offline contract and reports
@@ -38,8 +39,15 @@ fresh per-run directory and absent source logs, takes a host-wide workload
 lock, and never overwrites an earlier run. It executes root-controlled private
 copies of the game tree, Proton tree, and shim, then removes those copies after
 recording the exact four pinned inputs. All workload logs are precreated in
-root-controlled directories, frozen to root/0444 after execution, and accepted
-only after a complete `/proc` census finds no surviving writable descriptor.
+root-controlled directories. Workload stdout and stderr go through a
+non-seekable pipe to a trusted collector, so descendants cannot seek backward
+and erase a diagnostic from the regular process log. The collector must reach
+EOF within a bounded deadline. Reviewed input symlinks are replaced by
+independent regular copies, and the resulting tree is checked again after log
+creation and immediately before launch. Logs are frozen to root/0444 after
+execution and accepted only after a complete process- and task-level `/proc`
+census finds no surviving writable descriptor and no missing descriptor or
+`fdinfo` inventory.
 Its log validator pins the unique Proton version, application, complete
 command (including requested geometry), Q2RTX version and map, and requires
 map loading before either measurement. The realized display geometry is not
@@ -47,7 +55,10 @@ present in the workload logs and is reported explicitly as unobserved. The
 validator rejects ambiguous synchronization signals, preload failures,
 graphics faults, and nonpositive or extra measurements. A successful run
 publishes a portable relative `SHA256SUMS` containing `decision.txt` only
-after both hidden candidates verify. Any later write or cleanup failure
+after both hidden candidates verify. The manifest and final validator use
+descriptor-first, nonblocking regular-file reads, require single-link files,
+bind the exact captured log digests, and revalidate the published bytes before
+PASS. Any missing file, late write, cleanup failure, or publication failure
 revokes both public files. Raw failure evidence stays in the fresh run
 directory. Host Xid review and the recovery checklist remain separate
 evidence.

@@ -21,6 +21,8 @@ class SnapshotTree(unittest.TestCase):
             (root / "target").write_bytes(b"input")
             (root / "alias").symlink_to("target")
             SNAPSHOT.validate_root(root)
+            self.assertFalse((root / "alias").is_symlink())
+            self.assertEqual((root / "alias").read_bytes(), b"input")
 
     def test_dangling_link_after_valid_link_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -30,6 +32,43 @@ class SnapshotTree(unittest.TestCase):
             (root / "99-future-console").symlink_to("baseq2/logs/console.log")
             with self.assertRaisesRegex(SNAPSHOT.SnapshotError, "dangling"):
                 SNAPSHOT.validate_root(root)
+
+    def test_alias_retargeted_after_validation_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            game = root / "q2rtx.exe"
+            game.write_bytes(b"game")
+            alias = root / "alias"
+            alias.symlink_to(game)
+            SNAPSHOT.validate_root(root)
+            self.assertFalse(alias.is_symlink())
+            logs = root / "baseq2" / "logs"
+            logs.mkdir(parents=True)
+            console = logs / "console.log"
+            console.write_bytes(b"log")
+            alias.unlink()
+            alias.symlink_to(console)
+            with self.assertRaisesRegex(
+                    SNAPSHOT.SnapshotError, "workload logs"):
+                SNAPSHOT.validate_root(root, materialize=False)
+
+    def test_alias_through_future_console_becomes_independent_copy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            game = root / "q2rtx.exe"
+            game.write_bytes(b"pinned game")
+            logs = root / "baseq2" / "logs"
+            logs.mkdir(parents=True)
+            console = logs / "console.log"
+            console.symlink_to("../../q2rtx.exe")
+            alias = root / "alias"
+            alias.symlink_to("baseq2/logs/console.log")
+            SNAPSHOT.validate_root(root)
+            self.assertFalse(alias.is_symlink())
+            self.assertEqual(alias.read_bytes(), b"pinned game")
+            console.unlink()
+            console.write_bytes(b"writable workload log")
+            self.assertEqual(alias.read_bytes(), b"pinned game")
 
     def test_missing_external_target_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -58,6 +97,14 @@ class SnapshotTree(unittest.TestCase):
             (root / "alias").symlink_to(logs / "console.log")
             with self.assertRaisesRegex(
                     SNAPSHOT.SnapshotError, "workload logs"):
+                SNAPSHOT.validate_root(root)
+
+    def test_ancestor_directory_alias_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "alias").symlink_to(root)
+            with self.assertRaisesRegex(
+                    SNAPSHOT.SnapshotError, "targets an ancestor"):
                 SNAPSHOT.validate_root(root)
 
 

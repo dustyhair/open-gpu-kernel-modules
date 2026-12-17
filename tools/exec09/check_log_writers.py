@@ -13,70 +13,84 @@ class CensusError(RuntimeError):
     pass
 
 
-def _directories(path: Path, owner: Path, label: str) -> list[Path]:
+def _directories(path: Path, label: str, *, require_nonempty: bool) -> list[Path]:
     try:
-        return list(path.iterdir())
-    except FileNotFoundError:
-        if owner.exists():
-            raise CensusError(f"{label} disappeared while owner remained")
-        return []
+        entries = list(path.iterdir())
     except OSError as error:
         raise CensusError(f"cannot enumerate {label}: {error}") from error
+    if require_nonempty and not entries:
+        raise CensusError(f"empty {label}")
+    return entries
+
+
+def _inspect_descriptor_table(process: Path, table: Path, label: str,
+                              targets: set[tuple[int, int]],
+                              writers: set[str]) -> None:
+    fd_root = table / "fd"
+    fdinfo_root = table / "fdinfo"
+    descriptors = _directories(
+        fd_root, f"descriptor table {label}", require_nonempty=False)
+    info_entries = _directories(
+        fdinfo_root, f"fdinfo table {label}", require_nonempty=False)
+    descriptor_names = {entry.name for entry in descriptors}
+    info_names = {entry.name for entry in info_entries}
+    if descriptor_names != info_names:
+        raise CensusError(f"incomplete descriptor/fdinfo inventory for {label}")
+    for descriptor in descriptors:
+        if not descriptor.name.isdigit():
+            raise CensusError(f"malformed descriptor entry: {descriptor}")
+        try:
+            metadata = descriptor.stat()
+        except OSError as error:
+            raise CensusError(
+                f"cannot inspect descriptor {descriptor}: {error}") from error
+        info_path = fdinfo_root / descriptor.name
+        try:
+            info = info_path.read_text(encoding="ascii", errors="strict")
+        except OSError as error:
+            raise CensusError(f"cannot inspect {info_path}: {error}") from error
+        if (metadata.st_dev, metadata.st_ino) not in targets:
+            continue
+        flags_records = [line for line in info.splitlines()
+                         if line.startswith("flags:")]
+        if len(flags_records) != 1:
+            raise CensusError(f"malformed matching {info_path}")
+        fields = flags_records[0].split()
+        if len(fields) != 2:
+            raise CensusError(f"malformed matching {info_path}")
+        try:
+            flags = int(fields[1], 8)
+        except ValueError as error:
+            raise CensusError(f"malformed matching {info_path}") from error
+        if flags & os.O_ACCMODE:
+            writers.add(
+                f"pid={process.name} table={label} fd={descriptor.name}")
 
 
 def find_writers(proc_root: Path,
                  targets: set[tuple[int, int]]) -> list[str]:
     """Return writers, raising when a complete task/fdinfo census is impossible."""
-    writers: list[str] = []
-    for process in _directories(proc_root, proc_root, "process table"):
-        if not process.name.isdigit():
-            continue
+    if not proc_root.is_dir():
+        raise CensusError(f"process root is absent: {proc_root}")
+    processes = [entry for entry in _directories(
+        proc_root, "process table", require_nonempty=True)
+        if entry.name.isdigit()]
+    if not processes:
+        raise CensusError("empty numeric process inventory")
+    writers: set[str] = set()
+    for process in processes:
+        _inspect_descriptor_table(
+            process, process, f"{process.name}/process", targets, writers)
         task_root = process / "task"
-        tasks = _directories(task_root, process, f"task table {process.name}")
+        tasks = _directories(
+            task_root, f"task table {process.name}", require_nonempty=True)
         for task in tasks:
             if not task.name.isdigit():
                 raise CensusError(f"malformed task entry: {task}")
-            fd_root = task / "fd"
-            descriptors = _directories(
-                fd_root, task, f"descriptor table {process.name}/{task.name}")
-            for descriptor in descriptors:
-                if not descriptor.name.isdigit():
-                    raise CensusError(f"malformed descriptor entry: {descriptor}")
-                try:
-                    metadata = descriptor.stat()
-                except FileNotFoundError:
-                    # A descriptor may close between enumeration and stat.
-                    continue
-                except OSError as error:
-                    raise CensusError(
-                        f"cannot inspect descriptor {descriptor}: {error}") from error
-                if (metadata.st_dev, metadata.st_ino) not in targets:
-                    continue
-                info_path = task / "fdinfo" / descriptor.name
-                try:
-                    info = info_path.read_text(encoding="ascii", errors="strict")
-                except OSError as error:
-                    # Once a target descriptor has been observed, missing fdinfo is
-                    # ambiguous.  It cannot be treated as a closed descriptor.
-                    raise CensusError(
-                        f"cannot inspect matching {info_path}: {error}") from error
-                flags_records = [line for line in info.splitlines()
-                                 if line.startswith("flags:")]
-                if len(flags_records) != 1:
-                    raise CensusError(f"malformed matching {info_path}")
-                fields = flags_records[0].split()
-                if len(fields) != 2:
-                    raise CensusError(f"malformed matching {info_path}")
-                try:
-                    flags = int(fields[1], 8)
-                except ValueError as error:
-                    raise CensusError(
-                        f"malformed matching {info_path}") from error
-                if flags & os.O_ACCMODE:
-                    writers.append(
-                        f"pid={process.name} tid={task.name} "
-                        f"fd={descriptor.name}")
-    return writers
+            _inspect_descriptor_table(
+                process, task, f"{process.name}/task/{task.name}",
+                targets, writers)
+    return sorted(writers)
 
 
 def identity(value: str) -> tuple[int, int]:
