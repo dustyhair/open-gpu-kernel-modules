@@ -147,6 +147,13 @@ intermapCreateDmaMapping
 
     // initialize the dma mapping info (not registered yet)
     portMemSet(pDmaMapping, 0, sizeof(CLI_DMA_MAPPING_INFO));
+    pDmaMapping->pRegistrationNode = portMemAllocNonPaged(sizeof(NODE));
+    if (pDmaMapping->pRegistrationNode == NULL)
+    {
+        portMemFree(pDmaMapping);
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+    portMemSet(pDmaMapping->pRegistrationNode, 0, sizeof(NODE));
     pDmaMapping->DmaOffset          = 0;
     pDmaMapping->bP2P               = NV_FALSE;
     pDmaMapping->Flags              = flags; // NV0S46_FLAGS_*
@@ -244,13 +251,11 @@ intermapRegisterDmaMapping
         alignment = 1;
     }
 
-    // create the node for this dmaOffset
-    pNode = portMemAllocNonPaged(sizeof(NODE));
-    if (NULL == pNode)
-    {
-        return NV_ERR_INSUFFICIENT_RESOURCES;
-    }
-    portMemSet(pNode, 0, sizeof(NODE));
+    // The node was allocated with the mapping record, before any caller can
+    // publish GPU state. Registration therefore cannot introduce a late
+    // allocation failure after PTE installation.
+    pNode = pDmaMapping->pRegistrationNode;
+    NV_ASSERT_OR_RETURN(pNode != NULL, NV_ERR_INVALID_STATE);
 
     //
     // For normal GPU devices, track the mapping over its entire
@@ -280,9 +285,9 @@ intermapRegisterDmaMapping
                   "Failed to insert new mapping node for range 0x%llX-0x%llX!\n",
                   pNode->keyStart, pNode->keyEnd);
         DBG_BREAKPOINT();
-        portMemFree(pNode);
         return rmStatus;
     }
+    pDmaMapping->pRegistrationNode = NULL;
 
     return NV_OK;
 }
@@ -400,6 +405,7 @@ intermapFreeDmaMapping
     NV_ASSERT(pDmaMapping != NULL);
 
     // free the list element
+    portMemFree(pDmaMapping->pRegistrationNode);
     portMemFree(pDmaMapping);
 }
 

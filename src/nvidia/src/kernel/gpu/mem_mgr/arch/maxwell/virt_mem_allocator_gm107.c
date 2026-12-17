@@ -1437,6 +1437,24 @@ dmaAllocMapping_GM107
 
         pDma = GPU_GET_DMA(pGpu);
 
+#if defined(NV_SUNOS)
+        if (pCliMapInfo != NULL &&
+            (pCliMapInfo->pDmaMappingInfo->map40Experimental ||
+             pCliMapInfo->pDmaMappingInfo->checkedPhase != 0))
+        {
+            OBJGVASPACE *pCheckedGVAS = dynamicCast(pVAS, OBJGVASPACE);
+
+            status = gvaspaceAdmitLeafChecked(pCheckedGVAS, pGpu,
+                pLocals->vaLo, pLocals->vaHi, pLocals->pageSize);
+            if (status != NV_OK)
+                SLI_LOOP_BREAK;
+            pCliMapInfo->pDmaMappingInfo->DmaOffset =
+                pLocals->vaLo + pLocals->pageOffset;
+            pCliMapInfo->pDmaMappingInfo->mapPageSize = pLocals->pageSize;
+            pCliMapInfo->pDmaMappingInfo->checkedPteTeardown = NV_TRUE;
+        }
+#endif
+
         status = dmaUpdateVASpace_HAL(pGpu, pDma,
                                       pVAS,
                                       pLocals->pTempMemDesc,
@@ -1455,6 +1473,18 @@ dmaAllocMapping_GM107
                                       pLocals->deferInvalidate,
                                       NV_FALSE,
                                       pLocals->pageSize);
+#if defined(NV_SUNOS)
+        if (pCliMapInfo != NULL &&
+            (pCliMapInfo->pDmaMappingInfo->map40Experimental ||
+             pCliMapInfo->pDmaMappingInfo->checkedPhase != 0) &&
+            (status == NV_OK || status == NV_ERR_STATE_IN_USE))
+        {
+            /* NV_ERR_STATE_IN_USE is the illumos signal that the leaf map
+             * completed but its TLB acknowledgement failed.  In both cases
+             * the VA/tree/PTE state now requires checked retirement. */
+            pCliMapInfo->pDmaMappingInfo->checkedDmaRetireRequired = NV_TRUE;
+        }
+#endif
         if (NV_OK != status)
         {
             NV_PRINTF(LEVEL_ERROR,
@@ -1490,6 +1520,16 @@ dmaAllocMapping_GM107
     else
     {
 fail_post_register:
+#if defined(NV_SUNOS)
+        if (pCliMapInfo != NULL &&
+            pCliMapInfo->pDmaMappingInfo->checkedDmaRetireRequired)
+        {
+            /* The allocator registered this VA range before attempting the
+             * PTE/TLB update.  Preserve both the map node and VA allocation;
+             * the transaction owner will drive checked retirement. */
+            goto cleanup;
+        }
+#endif
         if (pLocals->pMapNode)
             btreeUnlink(pLocals->pMapNode, &pLocals->pVASInfo->pMapTree);
 
@@ -1603,7 +1643,15 @@ dmaFreeMapping_GM107
     deferInvalidate = DRF_VAL(OS47, _FLAGS, _DEFER_TLB_INVALIDATION, flags) ? DMA_DEFER_TLB_INVALIDATE : DMA_TLB_INVALIDATE;
 
     // Handle NV50_MEMORY_VIRTUAL use case
-    if ((pVirtualMemory != NULL) && pVirtualMemory->bReserveVaOnAlloc)
+    if ((pVirtualMemory != NULL) &&
+        (pVirtualMemory->bReserveVaOnAlloc ||
+#if defined(NV_SUNOS)
+         (pCliMapInfo != NULL &&
+          pCliMapInfo->pDmaMappingInfo->checkedPteTeardown)
+#else
+         NV_FALSE
+#endif
+        ))
     {
         SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY | SLI_LOOP_FLAGS_IGNORE_REENTRANCY)
         {
@@ -1669,6 +1717,9 @@ dmaFreeMapping_GM107
                         pMapping->Flags, pMapping->Flags2,
                         pMapping->checkedLength, pTempMemDesc->Size,
                         pageSize, memdescGetCpuCacheAttrib(pTempMemDesc));
+                NvBool experimentalMapping =
+                    pMapping->map40Experimental &&
+                    pMapping->checkedLength == pTempMemDesc->Size;
 
                 NV_PRINTF(LEVEL_ERROR,
                     "RTX615_CACHE47 C00 flags=0x%x flags2=0x%x wc=%u "
@@ -1685,7 +1736,8 @@ dmaFreeMapping_GM107
                     pMapping->checkedTlbInvalidated);
 
                 if (pGVAS == NULL || p2p != NVOS46_FLAGS_P2P_ENABLE_NONE ||
-                    (!wcMapping && !page4kMapping && !fourPageWcMapping) ||
+                    (!wcMapping && !page4kMapping && !fourPageWcMapping &&
+                     !experimentalMapping) ||
                     pageOffset != 0 || mapLength != pMapping->checkedLength ||
                     vaLo != vAddr || vaHi < vaLo ||
                     pMapping->checkedPteWriteUncertain)
@@ -1728,6 +1780,15 @@ dmaFreeMapping_GM107
                     }
                     pMapping->checkedTlbInvalidated = NV_TRUE;
                 }
+                if (!pVirtualMemory->bReserveVaOnAlloc &&
+                    !pMapping->checkedVaReleased)
+                {
+                    status = vaspaceFree(pVAS, vaLo);
+                    if (status != NV_OK)
+                        return status;
+                    pMapping->checkedVaReleased = NV_TRUE;
+                }
+                pMapping->checkedDmaRetireRequired = NV_FALSE;
             }
             else
 #endif
@@ -2697,7 +2758,11 @@ done:
                                         BUS_FLUSH_SYSTEM_MEMORY);
         tlbStatus = gvaspaceInvalidateTlb(pGVAS, pGpu, update_type);
         if (status == NV_OK)
+#if defined(NV_SUNOS)
+            status = tlbStatus == NV_OK ? NV_OK : NV_ERR_STATE_IN_USE;
+#else
             status = tlbStatus;
+#endif
     }
 
 #if NV_PRINTF_LEVEL_ENABLED(LEVEL_INFO)

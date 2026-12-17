@@ -2233,6 +2233,7 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         intermapFreeDmaMapping(map);
         return status;
     }
+    map->checkedKey = expected;
     portAtomicIncrementU32(&vmmCheckedMappings);
     ++((nv_priv_t *)NV_GET_NV_PRIV(NV_GET_NV_STATE(p->pGpu)))->vmm_mapping_count;
     map->checkedPhase = VMM_PHASE_MAP_SENT;
@@ -2711,6 +2712,7 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
           map->Flags != cacheFlags &&
           map->Flags != (cacheFlags | kernelFlags))) ||
         (map->checkedPhase != VMM_PHASE_MAPPED &&
+         map->checkedPhase != VMM_PHASE_MAP_SENT &&
          map->checkedPhase != VMM_PHASE_LOCAL_MAPPED_NO_KERNEL &&
          map->checkedPhase != VMM_PHASE_UNMAP_SENT &&
          map->checkedPhase != VMM_PHASE_REMOTE_UNMAPPED &&
@@ -2798,7 +2800,19 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
         gpumgrGetParentGPU(p->pGpu));
     if (subdevInst >= NV_MAX_SUBDEVICES)
         return NV_ERR_INVALID_STATE;
-    if (map->checkedPhase == VMM_PHASE_MAPPED) {
+    if (map->checkedPhase == VMM_PHASE_MAP_SENT) {
+        if (!checkedPteMapping || !map->checkedDmaRetireRequired ||
+            map->KernelPriv != NULL)
+            return NV_ERR_INVALID_STATE;
+        status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
+            p->hBroadcastDevice, vm->hVASpace, &scope);
+        if (status != NV_OK)
+            return status;
+        status = _vmmLocalSysAdmitTeardownChecked(
+            RES_GET_CLIENT(vm), p->pGpu, scope, map, NV_TRUE);
+        if (status != NV_OK)
+            return status;
+    } else if (map->checkedPhase == VMM_PHASE_MAPPED) {
         if (needKernel != (map->KernelVAddr[subdevInst] != NULL) ||
             (!needKernel && map->KernelPriv != NULL))
             return NV_ERR_INVALID_STATE;
@@ -2848,7 +2862,8 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
             }
         }
     }
-    if (map->checkedPhase == VMM_PHASE_MAPPED ||
+    if (map->checkedPhase == VMM_PHASE_MAP_SENT ||
+        map->checkedPhase == VMM_PHASE_MAPPED ||
         map->checkedPhase == VMM_PHASE_LOCAL_MAPPED_NO_KERNEL ||
         map->checkedPhase == VMM_PHASE_UNMAP_SENT) {
         if (map->KernelVAddr[subdevInst] != NULL) {
@@ -2869,6 +2884,7 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
                    NV_ERR_INVALID_STATE : status;
         }
         map->checkedPhase = VMM_PHASE_REMOTE_UNMAPPED;
+        map->checkedDmaRetireRequired = NV_FALSE;
     }
     if (map->checkedPhase == VMM_PHASE_REMOTE_UNMAPPED) {
         status = _vmmReleaseLocalSysViewCheckedPolicy(&map->pMemDesc,
@@ -3333,7 +3349,9 @@ virtmemMapTo_IMPL
             {
 #if defined(NV_SUNOS)
                 if (bMap40Experimental)
-                    pDmaMappingInfo->checkedPhase = VMM_PHASE_PREPARED;
+                    pDmaMappingInfo->checkedPhase =
+                        pDmaMappingInfo->checkedDmaRetireRequired ?
+                        VMM_PHASE_MAP_SENT : VMM_PHASE_PREPARED;
 #endif
                 goto done;
             }
@@ -3354,10 +3372,18 @@ virtmemMapTo_IMPL
                     pDmaMappingInfo, pDmaMappingInfo->DmaOffset, gpuMask);
                 if (status != NV_OK)
                 {
-                    dmaFreeMap(pGpu, pDma, pVas, pVirtualMemory,
-                               pDmaMappingInfo,
-                               DRF_DEF(OS47, _FLAGS,
-                                   _DEFER_TLB_INVALIDATION, _FALSE));
+                    NV_STATUS rollbackStatus = dmaFreeMap(pGpu, pDma, pVas,
+                        pVirtualMemory, pDmaMappingInfo,
+                        DRF_DEF(OS47, _FLAGS,
+                            _DEFER_TLB_INVALIDATION, _FALSE));
+                    if (rollbackStatus != NV_OK)
+                    {
+                        /* The page-table outcome is still owned by this
+                         * descriptor.  Fail-stop without destroying it; a
+                         * dangling live PTE is less safe than a quarantined
+                         * allocation retained for host recovery. */
+                        return rollbackStatus;
+                    }
                     goto done;
                 }
             }
@@ -3408,7 +3434,9 @@ virtmemMapTo_IMPL
             {
 #if defined(NV_SUNOS)
                 if (bMap40Experimental)
-                    pDmaMappingInfo->checkedPhase = VMM_PHASE_PREPARED;
+                    pDmaMappingInfo->checkedPhase =
+                        pDmaMappingInfo->checkedDmaRetireRequired ?
+                        VMM_PHASE_MAP_SENT : VMM_PHASE_PREPARED;
 #endif
                 goto done;
             }
@@ -3431,10 +3459,12 @@ virtmemMapTo_IMPL
                     pDmaMappingInfo, pDmaMappingInfo->DmaOffset, gpuMask);
                 if (status != NV_OK)
                 {
-                    dmaFreeMap(pGpu, pDma, pVas, pVirtualMemory,
-                               pDmaMappingInfo,
-                               DRF_DEF(OS47, _FLAGS,
-                                   _DEFER_TLB_INVALIDATION, _FALSE));
+                    NV_STATUS rollbackStatus = dmaFreeMap(pGpu, pDma, pVas,
+                        pVirtualMemory, pDmaMappingInfo,
+                        DRF_DEF(OS47, _FLAGS,
+                            _DEFER_TLB_INVALIDATION, _FALSE));
+                    if (rollbackStatus != NV_OK)
+                        return rollbackStatus;
                     goto done;
                 }
             }
@@ -3811,6 +3841,10 @@ virtmemUnmapFrom_IMPL
     if ((!pMemory->bRpcAlloc || gpuIsSplitVasManagementServerClientRmEnabled(pGpu)) &&
         !bMap40DmaRetired && !bMap40PreparedOnly)
     {
+#if defined(NV_SUNOS)
+        if (pDmaMappingInfo->map40Experimental)
+            pDmaMappingInfo->checkedPteTeardown = NV_TRUE;
+#endif
         // free mapping in context dma
         status = dmaFreeMap(pGpu, GPU_GET_DMA(pGpu), pVas, pVirtualMemory,
                             pDmaMappingInfoUnmap, pParams->flags);
@@ -3825,7 +3859,10 @@ virtmemUnmapFrom_IMPL
         if (pDmaMappingInfo->map40Experimental && status != NV_OK)
             goto failed;
         if (pDmaMappingInfo->map40Experimental)
+        {
+            pDmaMappingInfo->checkedDmaRetireRequired = NV_FALSE;
             pDmaMappingInfo->checkedPhase = VMM_PHASE_REMOTE_UNMAPPED;
+        }
 #endif
 
         if ((memdescGetAddressSpace(memdescGetMemDescFromGpu(pDmaMappingInfo->pMemDesc, pGpu)) == ADDR_FBMEM) &&

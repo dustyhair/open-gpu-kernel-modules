@@ -15,6 +15,7 @@ ALLOCATOR_SOURCE = ROOT / (
     "src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/"
     "virt_mem_allocator_gm107.c")
 GVASPACE_SOURCE = ROOT / "src/nvidia/src/kernel/mem_mgr/gpu_vaspace.c"
+MAPPING_SOURCE = ROOT / "src/nvidia/src/kernel/rmapi/mapping_list.c"
 
 
 def function_body(source: str, signature: str) -> str:
@@ -37,6 +38,44 @@ class FourPageWriteCombinedShape(unittest.TestCase):
         cls.source = SOURCE.read_text()
         cls.allocator_source = ALLOCATOR_SOURCE.read_text()
         cls.gvaspace_source = GVASPACE_SOURCE.read_text()
+        cls.mapping_source = MAPPING_SOURCE.read_text()
+
+    def test_tracking_node_precedes_gpu_publication(self):
+        create = function_body(
+            self.mapping_source, "intermapCreateDmaMapping\n(")
+        register = function_body(
+            self.mapping_source, "intermapRegisterDmaMapping\n(")
+        release = function_body(
+            self.mapping_source, "intermapFreeDmaMapping\n(")
+
+        self.assertIn(
+            "pDmaMapping->pRegistrationNode = "
+            "portMemAllocNonPaged(sizeof(NODE))", create)
+        self.assertNotIn("portMemAllocNonPaged", register)
+        self.assertIn("pNode = pDmaMapping->pRegistrationNode", register)
+        self.assertIn("pDmaMapping->pRegistrationNode = NULL", register)
+        self.assertIn(
+            "portMemFree(pDmaMapping->pRegistrationNode)", release)
+
+    def test_partial_map_failure_retains_checked_owner(self):
+        allocate = function_body(
+            self.allocator_source, "dmaAllocMapping_GM107\n(")
+        update = function_body(
+            self.allocator_source, "dmaUpdateVASpace_GF100\n(")
+        release = function_body(
+            self.allocator_source, "dmaFreeMapping_GM107\n(")
+
+        self.assertIn("checkedDmaRetireRequired = NV_TRUE", allocate)
+        self.assertIn("status == NV_ERR_STATE_IN_USE", allocate)
+        self.assertIn(
+            "pCliMapInfo->pDmaMappingInfo->checkedDmaRetireRequired)\n"
+            "        {", allocate)
+        self.assertIn(
+            "status = tlbStatus == NV_OK ? NV_OK : "
+            "NV_ERR_STATE_IN_USE", update)
+        self.assertIn("!pMapping->checkedVaReleased", release)
+        self.assertIn("status = vaspaceFree(pVAS, vaLo)", release)
+        self.assertIn("pMapping->checkedVaReleased = NV_TRUE", release)
 
     def test_exact_predicates_compile_and_reject_near_misses(self):
         descriptor = function_body(
@@ -206,7 +245,7 @@ int main(void)
             "                                                       "
             "writeCombinedMapping)", unmap_body)
         self.assertEqual(
-            unmap_body.count("_vmmLocalSysAdmitTeardownChecked("), 3)
+            unmap_body.count("_vmmLocalSysAdmitTeardownChecked("), 4)
         self.assertIn("stage=rollback-channel", unmap_body)
         self.assertIn("stage=retry-channel", unmap_body)
         self.assertIn(
@@ -217,7 +256,8 @@ int main(void)
         self.assertIn(
             "_dmaLocalSysFourPageWcTeardownShape(", allocator_unmap)
         self.assertIn(
-            "(!wcMapping && !page4kMapping && !fourPageWcMapping)",
+            "(!wcMapping && !page4kMapping && !fourPageWcMapping &&\n"
+            "                     !experimentalMapping)",
             allocator_unmap)
         self.assertIn("return NV_ERR_NOT_SUPPORTED;", allocator_unmap)
         self.assertIn("checkedPteTeardown", allocator_unmap)
@@ -808,12 +848,11 @@ int main(void)
         self.assertEqual(map_body.count("_virtmemMap40PublishPending("), 2)
         self.assertEqual(map_body.count("_virtmemMap40PublishFinal("), 2)
         self.assertEqual(
-            map_body.count(
-                "pDmaMappingInfo->checkedPhase = VMM_PHASE_PREPARED;"), 2)
+            map_body.count("pDmaMappingInfo->checkedDmaRetireRequired ?"), 2)
         self.assertEqual(
-            map_body.count(
-                "dmaFreeMap(pGpu, pDma, pVas, pVirtualMemory,\n"
-                "                               pDmaMappingInfo,"), 2)
+            map_body.count("VMM_PHASE_MAP_SENT : VMM_PHASE_PREPARED"), 2)
+        self.assertEqual(
+            map_body.count("NV_STATUS rollbackStatus = dmaFreeMap("), 2)
         self.assertIn(
             "bMap40Experimental && bDmaMappingRegistered", map_body)
         self.assertIn(

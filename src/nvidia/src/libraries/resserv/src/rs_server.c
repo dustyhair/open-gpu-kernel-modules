@@ -2418,8 +2418,8 @@ serverInterMap
     NvBool        bRestoreCallContext = NV_FALSE;
     NvBool        bClientInterMapped = NV_FALSE;
     NvBool        bMappingAdded = NV_FALSE;
-    NvBool        bCheckedPrelinked = NV_FALSE;
 #if defined(NV_SUNOS) && !RS_STANDALONE
+    NvBool        bCheckedPrelinked = NV_FALSE;
     NvU64         checkedMapKey = 0;
     NvU64         checkedPendingKey = 0;
     NvBool        bMap40Experimental = NV_FALSE;
@@ -2567,6 +2567,7 @@ serverInterMap
         goto done;
     bClientInterMapped = NV_TRUE;
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
     if (bCheckedPrelinked)
     {
         if (pParams->dmaOffset != checkedMapKey)
@@ -2592,6 +2593,7 @@ serverInterMap
         pMapping->pMemDesc = pParams->pMemDesc;
         goto done;
     }
+#endif
     NV_ASSERT_OK_OR_GOTO(status, refCreateInterMapping(pMapperRef, &pMapping), done);
 
     pMapping->size = pParams->length;
@@ -2669,7 +2671,9 @@ done:
         }
     }
 
+#if defined(NV_SUNOS) && !RS_STANDALONE
 checked_map_epilogue:
+#endif
     serverInterMap_Epilogue(pServer, pParams, &releaseFlags);
 
     if (bRestoreCallContext)

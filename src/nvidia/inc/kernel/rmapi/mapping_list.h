@@ -73,6 +73,8 @@ struct _def_client_dma_mapping_info
     NvBool checkedPteWriteUncertain;
     NvBool checkedVasLedgerRemoved;
     NvBool checkedTlbInvalidated;
+    NvBool checkedDmaRetireRequired;
+    NvBool checkedVaReleased;
     void *checkedOwnerToken;
 #endif
     NvU64                 DmaOffset;
@@ -88,6 +90,7 @@ struct _def_client_dma_mapping_info
     NvU64                 mapPageSize;                      // Page size at which the memory is mapped.
     GMMU_APERTURE         aperture;
     NvBool                bNeedL2InvalidateAtUnmap;
+    PNODE                 pRegistrationNode;               // allocated before GPU state changes
     ADDRESS_TRANSLATION   addressTranslation;
     MEMORY_DESCRIPTOR    *pBar1P2PVirtMemDesc;              // The peer GPU mapped BAR1 region
     MEMORY_DESCRIPTOR    *pBar1P2PPhysMemDesc;              // The peer GPU vidmem sub region
