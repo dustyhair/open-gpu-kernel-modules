@@ -66,7 +66,9 @@ class FourPageWriteCombinedShape(unittest.TestCase):
             self.allocator_source, "dmaFreeMapping_GM107\n(")
 
         self.assertIn("checkedDmaRetireRequired = NV_TRUE", allocate)
-        self.assertIn("status == NV_ERR_STATE_IN_USE", allocate)
+        self.assertLess(
+            allocate.index("checkedDmaRetireRequired = NV_TRUE"),
+            allocate.index("status = dmaUpdateVASpace_HAL("))
         self.assertIn(
             "pCliMapInfo->pDmaMappingInfo->checkedDmaRetireRequired)\n"
             "        {", allocate)
@@ -232,90 +234,33 @@ int main(void)
                  str(c_file), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
-    def test_quarantine_consumes_preallocated_node_only_on_success(self):
-        helper = function_body(
-            self.mapping_source,
-            "NV_STATUS\nintermapQuarantineDmaMapping\n(")
-        harness = r'''
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
+    def test_selected_maps_bind_exact_owner_and_checked_retirement(self):
+        fb_map = function_body(self.source, "_virtmemFbMapChecked(")
+        fixed_map = function_body(self.source, "_virtmemMapChecked(")
+        local_map = function_body(self.source, "_virtmemLocalSysMapChecked(")
+        fb_unmap = function_body(self.source, "_virtmemFbUnmapChecked(")
+        use_gate = function_body(self.source, "virtmemCheckUseChecked(")
+        generic_unmap = function_body(self.source, "virtmemUnmapFrom_IMPL\n(")
+        allocate = function_body(
+            self.allocator_source, "dmaAllocMapping_GM107\n(")
 
-typedef uint32_t NvU32;
-typedef uint64_t NvU64;
-typedef int NV_STATUS;
-typedef struct NODE NODE;
-typedef NODE *PNODE;
-typedef struct CLI_DMA_MAPPING_INFO {
-    PNODE pRegistrationNode;
-    NvU64 checkedKey;
-} CLI_DMA_MAPPING_INFO;
-struct NODE {
-    NvU64 keyStart;
-    NvU64 keyEnd;
-    void *Data;
-};
-typedef struct { PNODE pDmaMappingList; } VirtualMemory;
-
-#define NV_OK 0
-#define NV_ERR_INSUFFICIENT_RESOURCES 1
-#define NV_ERR_INVALID_ARGUMENT 2
-#define VMM_RECOVERY_PENDING_BASE 0x7000000000010000ULL
-#define VMM_RECOVERY_PENDING_COUNT 256U
-static unsigned attempts;
-static unsigned succeed_at;
-static NV_STATUS btreeInsert(PNODE node, PNODE *root)
-{
-    attempts++;
-    if (attempts != succeed_at)
-        return NV_ERR_INSUFFICIENT_RESOURCES;
-    *root = node;
-    return NV_OK;
-}
-
-''' + helper + r'''
-
-static void expect(const char *name, NvU64 actual, NvU64 wanted)
-{
-    if (actual != wanted) {
-        fprintf(stderr, "%s: got %llu, wanted %llu\n", name,
-            (unsigned long long)actual, (unsigned long long)wanted);
-        exit(1);
-    }
-}
-
-int main(void)
-{
-    NODE node = {0};
-    CLI_DMA_MAPPING_INFO map = {&node, 0};
-    VirtualMemory vm = {NULL};
-
-    succeed_at = 3;
-    expect("quarantine", intermapQuarantineDmaMapping(&vm, &map), NV_OK);
-    expect("attempts", attempts, 3);
-    expect("key", map.checkedKey, VMM_RECOVERY_PENDING_BASE + 2);
-    expect("node consumed", map.pRegistrationNode == NULL, 1);
-    expect("owner retained", vm.pDmaMappingList == &node, 1);
-
-    attempts = 0;
-    succeed_at = VMM_RECOVERY_PENDING_COUNT + 1;
-    vm.pDmaMappingList = NULL;
-    map.pRegistrationNode = &node;
-    expect("exhaustion", intermapQuarantineDmaMapping(&vm, &map),
-        NV_ERR_INSUFFICIENT_RESOURCES);
-    expect("all slots", attempts, VMM_RECOVERY_PENDING_COUNT);
-    expect("node preserved", map.pRegistrationNode == &node, 1);
-    return 0;
-}
-'''
-        with tempfile.TemporaryDirectory() as temp:
-            c_file = Path(temp) / "quarantine.c"
-            binary = Path(temp) / "quarantine"
-            c_file.write_text(harness)
-            subprocess.run(
-                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                 str(c_file), "-o", str(binary)], check=True)
-            subprocess.run([str(binary)], check=True)
+        self.assertIn("map->checkedKey = map->DmaOffset", fb_map)
+        self.assertIn("map->checkedKey = map->DmaOffset", fixed_map)
+        self.assertIn("map->checkedKey = expected", local_map)
+        self.assertIn("map->checkedAddressSpace = ADDR_FBMEM", fb_map)
+        self.assertIn("map->checkedAddressSpace = ADDR_SYSMEM", fixed_map)
+        self.assertIn("map->checkedAddressSpace = ADDR_SYSMEM", local_map)
+        self.assertIn(
+            "pCliMapInfo->pDmaMappingInfo->checkedDmaRetireRequired = "
+            "NV_TRUE", allocate)
+        self.assertIn(
+            "phase == VMM_PHASE_MAP_SENT || phase == VMM_PHASE_MAPPED ||\n"
+            "        phase == VMM_PHASE_UNMAP_SENT", fb_unmap)
+        self.assertIn(
+            "map->checkedPhase == VMM_PHASE_MAPPED ?", use_gate)
+        self.assertIn(
+            "pDmaMappingInfo->checkedPhase = VMM_PHASE_UNMAP_SENT",
+            generic_unmap)
 
     def test_exact_predicates_compile_and_reject_near_misses(self):
         descriptor = function_body(
@@ -465,6 +410,8 @@ typedef struct {
     NvU32 Flags;
     NvU32 Flags2;
     NvU64 checkedLength;
+    NvU32 checkedPhase;
+    NvU32 checkedAddressSpace;
     NvBool map40Experimental;
 } CLI_DMA_MAPPING_INFO;
 
@@ -474,6 +421,8 @@ typedef struct {
 #define DMA_LOCAL_SYS_FOUR_PAGE_WC_LENGTH 0x4000ULL
 #define NV_MEMORY_CACHED 1U
 #define NV_MEMORY_WRITECOMBINED 2U
+#define ADDR_SYSMEM 1U
+#define ADDR_FBMEM 2U
 #define _CACHE_SNOOP 1U
 #define _KERNEL_MAPPING 2U
 #define _PAGE_SIZE 4U
@@ -494,7 +443,7 @@ static void expect(const char *name, int actual, int wanted)
 int main(void)
 {
     MEMORY_DESCRIPTOR desc = {0x2000, NV_MEMORY_CACHED};
-    CLI_DMA_MAPPING_INFO map = {0, 0, 0x2000, NV_FALSE};
+    CLI_DMA_MAPPING_INFO map = {0, 0, 0x2000, 0, 0, NV_FALSE};
 
     expect("ordinary map", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 0);
@@ -514,6 +463,16 @@ int main(void)
         &map, &desc, RM_PAGE_SIZE), 1);
     map.Flags = 0x8000;
     expect("unsupported checked phase", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 0);
+    map.checkedPhase = 1;
+    map.checkedAddressSpace = ADDR_SYSMEM;
+    expect("selected sysmem", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 1);
+    map.checkedAddressSpace = ADDR_FBMEM;
+    expect("selected fbmem", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 1);
+    map.checkedAddressSpace = 0;
+    expect("selected unknown address space", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 0);
     map.map40Experimental = NV_TRUE;
     expect("experimental", _dmaCheckedPteTeardownShape(
@@ -564,8 +523,7 @@ int main(void)
             "writeCombinedMapping = wcMapping || fourPageWcMapping",
             unmap_body)
         self.assertIn(
-            "checkedPteMapping = wcMapping || page4kMapping || "
-            "fourPageWcMapping", unmap_body)
+            "checkedPteMapping = map->checkedPteTeardown", unmap_body)
         self.assertIn(
             "_vmmLocalSysPageRangeValid(p->dmaOffset, p->size)", unmap_body)
         self.assertIn(
@@ -588,9 +546,9 @@ int main(void)
         self.assertIn(
             "_dmaLocalSysFourPageWcTeardownShape(", allocator_unmap)
         self.assertIn(
-            "(!wcMapping && !page4kMapping && !fourPageWcMapping &&\n"
-            "                     !experimentalMapping)",
+            "supportedMapping = _dmaCheckedPteTeardownShape(",
             allocator_unmap)
+        self.assertIn("!supportedMapping", allocator_unmap)
         self.assertIn("return NV_ERR_NOT_SUPPORTED;", allocator_unmap)
         self.assertIn("checkedPteTeardown", allocator_unmap)
         self.assertIn(

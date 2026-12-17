@@ -163,6 +163,7 @@ _dmaCheckedPteTeardownShape(CLI_DMA_MAPPING_INFO *pMapping,
     NvU32 page4kFlags = DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
     NvBool wcMapping;
     NvBool page4kMapping;
+    NvBool selectedMapping;
 
     if (pMapping == NULL || pMemDesc == NULL)
         return NV_FALSE;
@@ -176,7 +177,13 @@ _dmaCheckedPteTeardownShape(CLI_DMA_MAPPING_INFO *pMapping,
         pMapping->checkedLength == RM_PAGE_SIZE &&
         pMemDesc->Size == RM_PAGE_SIZE &&
         memdescGetCpuCacheAttrib(pMemDesc) == NV_MEMORY_CACHED;
-    return pMapping->map40Experimental || wcMapping || page4kMapping ||
+    selectedMapping = pMapping->checkedPhase != 0 &&
+        pMapping->checkedLength != 0 &&
+        pMapping->checkedLength == pMemDesc->Size &&
+        (pMapping->checkedAddressSpace == ADDR_SYSMEM ||
+         pMapping->checkedAddressSpace == ADDR_FBMEM);
+    return pMapping->map40Experimental || selectedMapping ||
+        wcMapping || page4kMapping ||
         _dmaLocalSysFourPageWcTeardownShape(
             pMapping->Flags, pMapping->Flags2, pMapping->checkedLength,
             pMemDesc->Size, pageSize, memdescGetCpuCacheAttrib(pMemDesc));
@@ -1488,6 +1495,10 @@ dmaAllocMapping_GM107
                 pLocals->vaLo + pLocals->pageOffset;
             pCliMapInfo->pDmaMappingInfo->mapPageSize = pLocals->pageSize;
             pCliMapInfo->pDmaMappingInfo->checkedPteTeardown = NV_TRUE;
+            /* From this point onward any mapper error may follow a partial
+             * leaf publication.  Preserve ownership until checked teardown
+             * proves both PTE and VAS-ledger retirement. */
+            pCliMapInfo->pDmaMappingInfo->checkedDmaRetireRequired = NV_TRUE;
         }
 #endif
 
@@ -1509,17 +1520,6 @@ dmaAllocMapping_GM107
                                       pLocals->deferInvalidate,
                                       NV_FALSE,
                                       pLocals->pageSize);
-#if defined(NV_SUNOS)
-        if (pCliMapInfo != NULL &&
-            pCliMapInfo->pDmaMappingInfo->checkedPteTeardown &&
-            (status == NV_OK || status == NV_ERR_STATE_IN_USE))
-        {
-            /* NV_ERR_STATE_IN_USE is the illumos signal that the leaf map
-             * completed but its TLB acknowledgement failed.  In both cases
-             * the VA/tree/PTE state now requires checked retirement. */
-            pCliMapInfo->pDmaMappingInfo->checkedDmaRetireRequired = NV_TRUE;
-        }
-#endif
         if (NV_OK != status)
         {
             NV_PRINTF(LEVEL_ERROR,
@@ -1752,9 +1752,8 @@ dmaFreeMapping_GM107
                         pMapping->Flags, pMapping->Flags2,
                         pMapping->checkedLength, pTempMemDesc->Size,
                         pageSize, memdescGetCpuCacheAttrib(pTempMemDesc));
-                NvBool experimentalMapping =
-                    pMapping->map40Experimental &&
-                    pMapping->checkedLength == pTempMemDesc->Size;
+                NvBool supportedMapping = _dmaCheckedPteTeardownShape(
+                    pMapping, pTempMemDesc, pageSize);
 
                 NV_PRINTF(LEVEL_ERROR,
                     "RTX615_CACHE47 C00 flags=0x%x flags2=0x%x wc=%u "
@@ -1771,8 +1770,7 @@ dmaFreeMapping_GM107
                     pMapping->checkedTlbInvalidated);
 
                 if (pGVAS == NULL || p2p != NVOS46_FLAGS_P2P_ENABLE_NONE ||
-                    (!wcMapping && !page4kMapping && !fourPageWcMapping &&
-                     !experimentalMapping) ||
+                    !supportedMapping ||
                     pageOffset != 0 || mapLength != pMapping->checkedLength ||
                     vaLo != vAddr || vaHi < vaLo ||
                     pMapping->checkedPteWriteUncertain)

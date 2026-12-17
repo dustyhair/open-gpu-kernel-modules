@@ -294,39 +294,6 @@ intermapRegisterDmaMapping
 
 #if defined(NV_SUNOS)
 NV_STATUS
-intermapQuarantineDmaMapping
-(
-    VirtualMemory        *pVirtualMemory,
-    CLI_DMA_MAPPING_INFO *pDmaMapping
-)
-{
-    PNODE pNode;
-    NvU32 index;
-    NV_STATUS status = NV_ERR_INSUFFICIENT_RESOURCES;
-
-    if (pVirtualMemory == NULL || pDmaMapping == NULL ||
-        pDmaMapping->pRegistrationNode == NULL)
-        return NV_ERR_INVALID_ARGUMENT;
-    pNode = pDmaMapping->pRegistrationNode;
-    pNode->Data = pDmaMapping;
-    for (index = 0; index < VMM_RECOVERY_PENDING_COUNT; index++)
-    {
-        NvU64 key = VMM_RECOVERY_PENDING_BASE + index;
-
-        pNode->keyStart = key;
-        pNode->keyEnd = key;
-        status = btreeInsert(pNode, &pVirtualMemory->pDmaMappingList);
-        if (status == NV_OK)
-        {
-            pDmaMapping->pRegistrationNode = NULL;
-            pDmaMapping->checkedKey = key;
-            return NV_OK;
-        }
-    }
-    return status;
-}
-
-NV_STATUS
 intermapMoveDmaMapping
 (
     VirtualMemory         *pVirtualMemory,

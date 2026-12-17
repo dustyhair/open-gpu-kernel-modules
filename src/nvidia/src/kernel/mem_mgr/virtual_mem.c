@@ -1458,9 +1458,10 @@ NV_STATUS virtmemCheckUseChecked(RsResourceRef *ref)
     vm = dynamicCast(ref->pResource, VirtualMemory);
     if (vm->pDmaMappingList == NULL) return NV_OK;
     map = vm->pDmaMappingList->Data;
-    if (map != NULL && map->map40Experimental &&
-        !map->map40PendingFinalize)
-        return NV_OK;
+    /* A finalized experimental mapping is usable only while it remains fully
+     * mapped.  UNMAP_SENT deliberately stays visible to the teardown retry,
+     * but must never be admitted to ordinary consumers after the PTE or VAS
+     * ledger has already been removed and before TLB acknowledgement. */
     return map != NULL && map->checkedPhase == VMM_PHASE_MAPPED ?
            NV_OK : NV_ERR_STATE_IN_USE;
 }
@@ -1940,6 +1941,7 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
     if (status != NV_OK) return status;
     /* Build and validate the borrowed view before publishing ownership. */
     map->DmaOffset = *p->pDmaOffset; map->checkedLength = p->length;
+    map->checkedKey = map->DmaOffset;
     map->checkedMemory = p->pMemoryRef->hResource;
     map->checkedOwnerToken = p->ppMemDesc;
     map->checkedPhase = VMM_PHASE_PREPARED;
@@ -2020,9 +2022,11 @@ static NV_STATUS _virtmemFbUnmapChecked(VirtualMemory *vm, RS_RES_UNMAP_FROM_PAR
         status = _vmmFbViewCheck(map->pMemDesc);
         if (status != NV_OK) return status;
     }
-    if (phase == VMM_PHASE_MAP_SENT || phase == VMM_PHASE_UNMAP_SENT)
-        return NV_ERR_STATE_IN_USE;
-    if (phase == VMM_PHASE_MAPPED) {
+    if (phase == VMM_PHASE_MAP_SENT &&
+        !map->checkedDmaRetireRequired)
+        return NV_ERR_INVALID_STATE;
+    if (phase == VMM_PHASE_MAP_SENT || phase == VMM_PHASE_MAPPED ||
+        phase == VMM_PHASE_UNMAP_SENT) {
         status = vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(vm),
             p->hBroadcastDevice, vm->hVASpace, &scope);
         if (status != NV_OK) return status;
@@ -2039,6 +2043,7 @@ static NV_STATUS _virtmemFbUnmapChecked(VirtualMemory *vm, RS_RES_UNMAP_FROM_PAR
         /* The enum name is historical. For this selected borrowed-FB path,
          * REMOTE_UNMAPPED means the checked local PTE/TLB operation finished. */
         map->checkedPhase = VMM_PHASE_REMOTE_UNMAPPED;
+        map->checkedDmaRetireRequired = NV_FALSE;
     }
     if (map->checkedPhase == VMM_PHASE_REMOTE_UNMAPPED) {
         status = _vmmReleaseFbViewChecked(&map->pMemDesc);
@@ -2564,9 +2569,11 @@ static NV_STATUS _virtmemMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
      * The temporary root pointer is not owned and is cleared after insertion. */
     map->pMemDesc = root;
     map->DmaOffset = *p->pDmaOffset; map->checkedLength = p->length;
+    map->checkedKey = map->DmaOffset;
     map->checkedMemory = p->pMemoryRef->hResource;
     map->checkedOwnerToken = p->ppMemDesc;
     map->checkedPhase = VMM_PHASE_PREPARED;
+    map->checkedAddressSpace = ADDR_SYSMEM;
     status = intermapRegisterDmaMapping(RES_GET_CLIENT(vm), vm, map, map->DmaOffset, p->gpuMask);
     if (status != NV_OK) { map->pMemDesc = NULL; intermapFreeDmaMapping(map); return status; }
     map->pMemDesc = NULL;
@@ -2692,7 +2699,7 @@ static NV_STATUS _virtmemLocalSysUnmapChecked(VirtualMemory *vm,
               map->pMemDesc->Size,
               memdescGetCpuCacheAttrib(map->pMemDesc))));
     writeCombinedMapping = wcMapping || fourPageWcMapping;
-    checkedPteMapping = wcMapping || page4kMapping || fourPageWcMapping;
+    checkedPteMapping = map->checkedPteTeardown;
     NV_PRINTF(LEVEL_ERROR,
         "RTX615_CACHE48 H00 client=0x%x mapper=0x%x hmem=0x%x "
         "sub=%u mask=0x%x expected=0x%x next=%u p2p=%u as=%u "
@@ -3118,9 +3125,6 @@ virtmemMapTo_IMPL
 
     NvU32       tgtAddressSpace   = ADDR_UNKNOWN;
     NvBool      bDmaMappingRegistered = NV_FALSE;
-#if defined(NV_SUNOS)
-    NvBool      bDmaOwnerQuarantined = NV_FALSE;
-#endif
     NvBool      bFlaMapping           = pParams->bFlaMapping;
     NvBool      bIsIndirectPeer       = NV_FALSE;
     NvBool      bEncrypted;
@@ -3403,20 +3407,6 @@ virtmemMapTo_IMPL
                             _DEFER_TLB_INVALIDATION, _FALSE));
                     if (rollbackStatus != NV_OK)
                     {
-#if defined(NV_SUNOS)
-                        pDmaMappingInfo->checkedPhase = VMM_PHASE_MAP_SENT;
-                        pDmaMappingInfo->checkedAddressSpace = tgtAddressSpace;
-                        pDmaMappingInfo->checkedLength = length;
-                        pDmaMappingInfo->checkedMemory = pMemoryRef->hResource;
-                        pDmaMappingInfo->checkedDmaRetireRequired = NV_TRUE;
-                        if (intermapQuarantineDmaMapping(
-                                pVirtualMemory, pDmaMappingInfo) == NV_OK)
-                        {
-                            bDmaOwnerQuarantined = NV_TRUE;
-                            status = rollbackStatus;
-                            goto done;
-                        }
-#endif
                         /* The page-table outcome is still owned by this
                          * descriptor.  Fail-stop without destroying it; a
                          * dangling live PTE is less safe than a quarantined
@@ -3504,20 +3494,6 @@ virtmemMapTo_IMPL
                             _DEFER_TLB_INVALIDATION, _FALSE));
                     if (rollbackStatus != NV_OK)
                     {
-#if defined(NV_SUNOS)
-                        pDmaMappingInfo->checkedPhase = VMM_PHASE_MAP_SENT;
-                        pDmaMappingInfo->checkedAddressSpace = tgtAddressSpace;
-                        pDmaMappingInfo->checkedLength = length;
-                        pDmaMappingInfo->checkedMemory = pMemoryRef->hResource;
-                        pDmaMappingInfo->checkedDmaRetireRequired = NV_TRUE;
-                        if (intermapQuarantineDmaMapping(
-                                pVirtualMemory, pDmaMappingInfo) == NV_OK)
-                        {
-                            bDmaOwnerQuarantined = NV_TRUE;
-                            status = rollbackStatus;
-                            goto done;
-                        }
-#endif
                         return rollbackStatus;
                     }
                     goto done;
@@ -3631,8 +3607,6 @@ done:
         if (pDmaMappingInfo != NULL)
         {
 #if defined(NV_SUNOS)
-            if (bDmaOwnerQuarantined)
-                return status;
             if (bMap40Experimental && bDmaMappingRegistered)
             {
                 /* dmaAllocMap was entered with a published owner.  Preserve
@@ -3900,7 +3874,10 @@ virtmemUnmapFrom_IMPL
     {
 #if defined(NV_SUNOS)
         if (pDmaMappingInfo->map40Experimental)
+        {
             pDmaMappingInfo->checkedPteTeardown = NV_TRUE;
+            pDmaMappingInfo->checkedPhase = VMM_PHASE_UNMAP_SENT;
+        }
 #endif
         // free mapping in context dma
         status = dmaFreeMap(pGpu, GPU_GET_DMA(pGpu), pVas, pVirtualMemory,
