@@ -54,6 +54,7 @@ struct _def_client_dma_mapping_info
     NvU32 checkedPhase;
     NvU32 checkedAddressSpace;
     NvU64 checkedLength;
+    NvU64 checkedMappedLength;
     NvHandle checkedMemory;
     NvU64 checkedKey;
     NvU64 checkedRemoteOffset;

@@ -329,6 +329,8 @@ int main(void)
             "static NvBool\n_vmmLocalSysFourPageWcRequestShape(")
         exact_range = function_body(
             self.source, "static NvBool\n_vmmLocalSysExactLeafRange(")
+        leaf_span = function_body(
+            self.source, "static NvBool\n_vmmLocalSysLeafSpan(")
         address_range = function_body(
             self.source, "static NvBool\n_vmmLocalSysPageRangeValid(")
         teardown = function_body(
@@ -345,6 +347,8 @@ typedef int NvBool;
 
 #define RM_PAGE_SIZE 0x1000ULL
 #define NV_U64_MAX UINT64_MAX
+#define NV_FALSE 0
+#define NV_TRUE 1
 #define NV_MEMORY_WRITECOMBINED 2U
 #define VMM_LOCAL_SYS_FOUR_PAGE_WC_LENGTH 0x4000ULL
 #define DMA_LOCAL_SYS_FOUR_PAGE_WC_LENGTH 0x4000ULL
@@ -354,7 +358,7 @@ typedef int NvBool;
     ((selector) == _KERNEL_MAPPING ? 0x20U : \
      (selector) == _PAGE_SIZE ? 0x100U : 0xffffffffU)
 
-''' + descriptor + '\n' + request + '\n' + exact_range + '\n' + address_range + '\n' + teardown + r'''
+''' + descriptor + '\n' + request + '\n' + exact_range + '\n' + leaf_span + '\n' + address_range + '\n' + teardown + r'''
 
 static void expect(const char *name, int actual, int wanted)
 {
@@ -366,6 +370,7 @@ static void expect(const char *name, int actual, int wanted)
 
 int main(void)
 {
+    NvU64 span = 0;
     /* The retained WC46 request is exactly 0x120, not 0x130. */
     expect("exact request", _vmmLocalSysFourPageWcRequestShape(
         0x120, 0, 0, 0, 0x4000, 0x4000, 0x4000, 2), 1);
@@ -446,6 +451,16 @@ int main(void)
         0x10000, 0x20000, 0x10000), 1);
     expect("invalid leaf size", _vmmLocalSysExactLeafRange(
         0x1000, 0x1000, 0x1800), 0);
+    expect("live notifier 6c008", _vmmLocalSysLeafSpan(
+        0x120000000, 0x6c008, 0x1000, &span), 1);
+    expect("live notifier 6c008 span", span == 0x6d000, 1);
+    expect("live notifier 30", _vmmLocalSysLeafSpan(
+        0x220000000, 0x30, 0x1000, &span), 1);
+    expect("live notifier 30 span", span == 0x1000, 1);
+    expect("misaligned partial base", _vmmLocalSysLeafSpan(
+        0x220000030, 0x30, 0x1000, &span), 0);
+    expect("rounded overflow", _vmmLocalSysLeafSpan(
+        UINT64_MAX - 0xfff, 0x1001, 0x1000, &span), 0);
     return 0;
 }
 '''
@@ -481,6 +496,7 @@ typedef struct {
     NvU32 Flags;
     NvU32 Flags2;
     NvU64 checkedLength;
+    NvU64 checkedMappedLength;
     NvU32 checkedPhase;
     NvU32 checkedAddressSpace;
     NvBool map40Experimental;
@@ -513,22 +529,25 @@ static void expect(const char *name, int actual, int wanted)
 int main(void)
 {
     MEMORY_DESCRIPTOR desc = {0x2000, NV_MEMORY_CACHED};
-    CLI_DMA_MAPPING_INFO map = {0, 0, 0x2000, 0, 0, NV_FALSE, NV_FALSE};
+    CLI_DMA_MAPPING_INFO map = {
+        0, 0, 0x2000, 0x2000, 0, 0, NV_FALSE, NV_FALSE
+    };
 
     expect("ordinary not selected", _dmaCheckedPteTeardownRequested(&map), 0);
     expect("ordinary map", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 0);
-    map.checkedLength = desc.Size = 0x40000;
+    map.checkedLength = map.checkedMappedLength = desc.Size = 0x40000;
     desc.cpuCache = NV_MEMORY_WRITECOMBINED;
     expect("wc 256k", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 0);
     map.Flags = _CACHE_SNOOP | _KERNEL_MAPPING | _PAGE_SIZE;
-    map.checkedLength = desc.Size = RM_PAGE_SIZE;
+    map.checkedLength = map.checkedMappedLength = desc.Size = RM_PAGE_SIZE;
     desc.cpuCache = NV_MEMORY_CACHED;
     expect("cached page", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 0);
     map.Flags = _KERNEL_MAPPING | _PAGE_SIZE;
-    map.checkedLength = desc.Size = DMA_LOCAL_SYS_FOUR_PAGE_WC_LENGTH;
+    map.checkedLength = map.checkedMappedLength = desc.Size =
+        DMA_LOCAL_SYS_FOUR_PAGE_WC_LENGTH;
     desc.cpuCache = NV_MEMORY_WRITECOMBINED;
     expect("four page wc", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 0);
@@ -540,10 +559,11 @@ int main(void)
     expect("checked phase selected", _dmaCheckedPteTeardownRequested(&map), 1);
     expect("selected sysmem", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 1);
-    map.checkedLength = desc.Size = 0x800;
+    map.checkedLength = map.checkedMappedLength = desc.Size = 0x800;
     expect("partial page rejected", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 0);
-    map.checkedLength = desc.Size = DMA_LOCAL_SYS_FOUR_PAGE_WC_LENGTH;
+    map.checkedLength = map.checkedMappedLength = desc.Size =
+        DMA_LOCAL_SYS_FOUR_PAGE_WC_LENGTH;
     map.checkedAddressSpace = ADDR_FBMEM;
     expect("selected fbmem", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 1);
@@ -559,11 +579,25 @@ int main(void)
     expect("experimental", _dmaCheckedPteTeardownShape(
         &map, &desc, RM_PAGE_SIZE), 1);
     map.checkedLength = 0x10000;
+    map.checkedMappedLength = 0x10000;
     desc.Size = 0x200000;
     expect("selected 64K on 2M descriptor", _dmaCheckedPteTeardownRequested(
         &map), 1);
     expect("selected 64K on 2M unsupported", _dmaCheckedPteTeardownShape(
         &map, &desc, 0x200000), 0);
+    map.checkedLength = 0x6c008;
+    map.checkedMappedLength = desc.Size = 0x6d000;
+    map.checkedAddressSpace = ADDR_SYSMEM;
+    map.map40Experimental = NV_FALSE;
+    expect("live partial logical span", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 1);
+    map.checkedLength = 0x30;
+    map.checkedMappedLength = desc.Size = RM_PAGE_SIZE;
+    expect("live short notifier span", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 1);
+    map.checkedMappedLength = 0x800;
+    expect("unaligned mapped span", _dmaCheckedPteTeardownShape(
+        &map, &desc, RM_PAGE_SIZE), 0);
     map.checkedPhase = 0;
     map.map40Experimental = NV_FALSE;
     expect("ordinary mismatch not selected", _dmaCheckedPteTeardownRequested(
@@ -602,8 +636,11 @@ int main(void)
             "if (vaspaceGetFlags(scope) & VASPACE_FLAGS_SPARSIFIED)",
             map_body)
         self.assertIn(
-            "_vmmLocalSysExactLeafRange(base, p->length, leafPageSize)",
+            "_vmmLocalSysLeafSpan(base, p->length, leafPageSize, &mappedLength)",
             map_body)
+        self.assertIn("map->checkedMappedLength = mappedLength", map_body)
+        self.assertIn(
+            "expected + mappedLength - 1", map_body)
         self.assertIn("gvaspaceAdmitLeafChecked(", map_body)
         self.assertIn("stage=leaf-admission", map_body)
         self.assertIn("if (!map->checkedDmaRetireRequired)", map_body)

@@ -1651,6 +1651,24 @@ _vmmLocalSysExactLeafRange(NvU64 base, NvU64 length, NvU64 pageSize)
 }
 
 static NvBool
+_vmmLocalSysLeafSpan(NvU64 base, NvU64 length, NvU64 pageSize,
+                     NvU64 *mappedLength)
+{
+    NvU64 rounded;
+
+    if (mappedLength == NULL || pageSize == 0 ||
+        (pageSize & (pageSize - 1)) != 0 || length == 0 ||
+        (base & (pageSize - 1)) != 0 ||
+        length > NV_U64_MAX - (pageSize - 1))
+        return NV_FALSE;
+    rounded = (length + pageSize - 1) & ~(pageSize - 1);
+    if (rounded == 0 || base > NV_U64_MAX - rounded)
+        return NV_FALSE;
+    *mappedLength = rounded;
+    return NV_TRUE;
+}
+
+static NvBool
 _vmmLocalSysPageRangeValid(NvU64 base, NvU64 length)
 {
     return _vmmLocalSysExactLeafRange(base, length, RM_PAGE_SIZE);
@@ -1961,6 +1979,7 @@ static NV_STATUS _virtmemFbMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p
     if (status != NV_OK) return status;
     /* Build and validate the borrowed view before publishing ownership. */
     map->DmaOffset = *p->pDmaOffset; map->checkedLength = p->length;
+    map->checkedMappedLength = p->length;
     map->checkedKey = map->DmaOffset;
     map->checkedMemory = p->pMemoryRef->hResource;
     map->checkedOwnerToken = p->ppMemDesc;
@@ -2089,7 +2108,7 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     CLI_DMA_MAPPING_INFO *map = NULL;
     OBJVASPACE *scope = NULL;
     NV_STATUS status = _vmmFbShapeObserveContract(p->pGpu, memory);
-    NvU64 base, expected, leafPageSize;
+    NvU64 base, expected, leafPageSize, mappedLength;
     NvU32 cacheFlags = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
     NvU32 kernelFlags = DRF_DEF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE);
     NvU32 page4kFlags = DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
@@ -2187,11 +2206,12 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         return NV_ERR_INVALID_OFFSET;
     leafPageSize = (page4kKernelRequest || fourPageWcKernelRequest) ?
                    RM_PAGE_SIZE : memdescGetPageSize(root, AT_GPU);
-    /* Checked teardown retires the exact PTE span that mapping published.
-     * Reject a partial first/last page before ownership or a ledger entry can
-     * be created; otherwise unmap would round the span and could never match
-     * checkedLength. */
-    if (!_vmmLocalSysExactLeafRange(base, p->length, leafPageSize))
+    /* Resource Server owns the client's logical byte range.  The GPU page
+     * tables own complete leaves.  Keep those lengths separate so ordinary
+     * notifier/error buffers can publish and retire their final partial page
+     * without weakening exact RS ownership or checked leaf teardown. */
+    if (!_vmmLocalSysLeafSpan(base, p->length, leafPageSize, &mappedLength) ||
+        mappedLength > root->Size || mappedLength > memory->pMemDesc->Size)
         return NV_ERR_NOT_SUPPORTED;
     if (fourPageWcKernelRequest &&
         !_vmmLocalSysPageRangeValid(base, p->length))
@@ -2218,7 +2238,7 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
         if (gvas == NULL)
             return NV_ERR_NOT_SUPPORTED;
         status = gvaspaceAdmitLeafChecked(gvas, p->pGpu, expected,
-                                          expected + p->length - 1,
+                                          expected + mappedLength - 1,
                                           leafPageSize);
         if (status != NV_OK) {
             NV_PRINTF(LEVEL_ERROR,
@@ -2237,11 +2257,13 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     }
     map->DmaOffset = *p->pDmaOffset;
     map->checkedLength = p->length;
+    map->checkedMappedLength = mappedLength;
     map->checkedMemory = p->pMemoryRef->hResource;
     map->checkedOwnerToken = p->ppMemDesc;
     map->checkedPhase = VMM_PHASE_PREPARED;
     map->checkedAddressSpace = ADDR_SYSMEM;
-    status = memdescCreateSubMem(&map->pMemDesc, root, p->pGpu, 0, p->length);
+    status = memdescCreateSubMem(&map->pMemDesc, root, p->pGpu, 0,
+                                 mappedLength);
     if (status != NV_OK) {
         NV_PRINTF(LEVEL_ERROR,
             "RTX615_SYSMEM_MAP L02 stage=submem status=0x%x base=0x%llx\n",
@@ -2338,8 +2360,9 @@ static NV_STATUS _virtmemLocalSysMapChecked(VirtualMemory *vm,
     }
     map->checkedPhase = VMM_PHASE_MAPPED;
     NV_PRINTF(LEVEL_ERROR,
-        "RTX615_SYSMEM_MAP L00 mapped dma=0x%llx len=0x%llx kernel=%u\n",
-        map->DmaOffset, map->checkedLength, needKernel);
+        "RTX615_SYSMEM_MAP L00 mapped dma=0x%llx len=0x%llx span=0x%llx kernel=%u\n",
+        map->DmaOffset, map->checkedLength, map->checkedMappedLength,
+        needKernel);
     return NV_OK;
 }
 
@@ -2408,6 +2431,7 @@ _virtmemWatchdogHybridMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
     map->checkedKey = ILLUMOS_WATCHDOG_PENDING_KEY;
     map->checkedRemoteOffset = ILLUMOS_WATCHDOG_PENDING_KEY;
     map->checkedLength = p->length;
+    map->checkedMappedLength = p->length;
     map->checkedMemory = p->pMemoryRef->hResource;
     map->checkedOwnerToken = p->ppMemDesc;
     map->checkedAddressSpace = ADDR_SYSMEM;
@@ -2596,6 +2620,7 @@ static NV_STATUS _virtmemMapChecked(VirtualMemory *vm, RS_RES_MAP_TO_PARAMS *p)
      * The temporary root pointer is not owned and is cleared after insertion. */
     map->pMemDesc = root;
     map->DmaOffset = *p->pDmaOffset; map->checkedLength = p->length;
+    map->checkedMappedLength = p->length;
     map->checkedKey = map->DmaOffset;
     map->checkedMemory = p->pMemoryRef->hResource;
     map->checkedOwnerToken = p->ppMemDesc;
@@ -3232,6 +3257,7 @@ virtmemMapTo_IMPL
         pDmaMappingInfo->map40PendingFinalize = NV_TRUE;
         pDmaMappingInfo->checkedKey = VMM_MAP40_PENDING_KEY;
         pDmaMappingInfo->checkedLength = pParams->length;
+        pDmaMappingInfo->checkedMappedLength = pParams->length;
         pDmaMappingInfo->checkedMemory = pParams->pMemoryRef->hResource;
         pDmaMappingInfo->checkedOwnerToken = pParams->ppMemDesc;
     }

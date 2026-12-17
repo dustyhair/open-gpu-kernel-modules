@@ -172,12 +172,13 @@ _dmaCheckedPteTeardownShape(CLI_DMA_MAPPING_INFO *pMapping,
         return NV_FALSE;
     selectedMapping = pMapping->checkedPhase != 0 &&
         pMapping->checkedLength != 0 &&
-        pMapping->checkedLength == pMemDesc->Size &&
+        pMapping->checkedMappedLength != 0 &&
+        pMapping->checkedMappedLength == pMemDesc->Size &&
         (pMapping->checkedAddressSpace == ADDR_SYSMEM ||
          pMapping->checkedAddressSpace == ADDR_FBMEM);
     pageAligned = pageSize != 0 && (pageSize & (pageSize - 1)) == 0 &&
-        pMapping->checkedLength != 0 &&
-        (pMapping->checkedLength & (pageSize - 1)) == 0;
+        pMapping->checkedMappedLength != 0 &&
+        (pMapping->checkedMappedLength & (pageSize - 1)) == 0;
     return pageAligned &&
         (pMapping->map40Experimental || selectedMapping);
 }
@@ -1799,7 +1800,8 @@ dmaFreeMapping_GM107
 
                 if (pGVAS == NULL || p2p != NVOS46_FLAGS_P2P_ENABLE_NONE ||
                     !supportedMapping ||
-                    pageOffset != 0 || mapLength != pMapping->checkedLength ||
+                    pageOffset != 0 ||
+                    mapLength != pMapping->checkedMappedLength ||
                     vaLo != vAddr || vaHi < vaLo ||
                     pMapping->checkedPteWriteUncertain)
                     return pMapping->checkedPteWriteUncertain ?
